@@ -323,7 +323,7 @@
 - **背景**：要让 Android（真机和模拟器）支持同样的 MCP 工具。iPhone 守护进程（`ictl-daemon` 约 37k 行）正在生产使用，而本仓库是个人 fork，要继续从上游拉 iOS 更新。设计见 [android-support-design](superpowers/specs/2026-12-19-android-support-design.md)。
 - **决定**（用户 2026-12-19 定）：
   - Android 用独立的守护进程，协议和 MCP 不变（D19：一台设备一个守护进程）；
-  - 不改 iOS 路径（`ictl-daemon`、`ictl-device`、`ictl-wda`、`ictl-ax`、`ictl-sign`、`ictl-unlock`、`ictl-webinspector`、`ictl-video`），CI 的 `ios-boundary` 工作流检查，唯一例外和 `ios-change` 标签见设计文档 5.0；
+  - 不改 iOS 路径（`ictl-daemon`、`ictl-device`、`ictl-wda`、`ictl-ax`、`ictl-sign`、`ictl-unlock`、`ictl-webinspector`、`ictl-video`），CI 的 `ios-boundary` 工作流检查（`ios-change` 标签由这个工作流定义，计划 B6）；唯一例外见设计文档 5.0；
   - 新增 `crates/ictl-behavior`，放 iOS 决策层（selector、settle、notes、wait、scroll、target）的**拷贝**；`ios-sources.json` 记录每个原件的哈希，`tests/check_behavior_sync.py` 在原件变了时给警告（CI 里只警告，不挡合入）。
 - **理由**：
   - 保护正在运行的 iPhone：iOS 代码一行不动，就不会有回归；
