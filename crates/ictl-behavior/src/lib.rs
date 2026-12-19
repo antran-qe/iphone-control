@@ -15,6 +15,7 @@
 pub use ictl_protocol as protocol;
 
 pub mod notes;
+pub mod scroll;
 pub mod selector;
 pub mod settle;
 pub mod wait;

@@ -257,6 +257,78 @@
       "item": "struct Seen",
       "copy": "src/settle.rs",
       "sha256": "ba08670ffd01b4e3d1a6c9ae32aed09c588d74defe0261ed58d58b327b8e1e75"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "const ROW_SLOP",
+      "copy": "src/scroll.rs",
+      "sha256": "edfc1c61104447a1a95ee82d03cd4a52b4e04f8ae5b401a668b7abbc67dafa19"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "const SKIP",
+      "copy": "src/scroll.rs",
+      "sha256": "fc5d89ed7e8b40950ae33da364e559273b4bbbdd6366a64062e1eac1c0323368"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn key",
+      "copy": "src/scroll.rs",
+      "sha256": "71d20f66b69d66124b4e83a4121f0e3bbfcc408c03df88e0fa14830296edfcc3"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn new_rows",
+      "copy": "src/scroll.rs",
+      "sha256": "ad97a9d4f9a1b8dc09efdcbc9620fb5ecc86e853cd94ef8601b1dfa2c26241b3"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn overlap_rows",
+      "copy": "src/scroll.rs",
+      "sha256": "20aa34de62c4e4654390556215f23cb2733005154de76dcf5639a340e0c06f8d"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn row_y",
+      "copy": "src/scroll.rs",
+      "sha256": "dd4d200f36149b8ee05001495c689a6fe578325e17bfd59cb7582d7e09517e8b"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn stop_reason",
+      "copy": "src/scroll.rs",
+      "sha256": "9ba985a349606fef417accc2cd532a28dcf460c6c23b12be032cf3eefe40a9a1"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn unchanged_viewport",
+      "copy": "src/scroll.rs",
+      "sha256": "3b546df01d3c7466f1fb5379115b311c7e5d044b65e5c0cfc66d862ed43b6571"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn visible_match",
+      "copy": "src/scroll.rs",
+      "sha256": "ce7973baa4c6ba966793447491abfb9ea488777b16f8df12e1e1e1514357eca2"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn visible_page",
+      "copy": "src/scroll.rs",
+      "sha256": "8c4e640341f7a7e63d76c41b95c9d88957bae8903928a854c70efccfac47eb01"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "fn without_still_column",
+      "copy": "src/scroll.rs",
+      "sha256": "5760383de225a8a7910ef78a4abdbf3bc57deff7dc2148dd11a42a3d2e08fcc6"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/scroll.rs",
+      "item": "mod tests",
+      "copy": "src/scroll.rs",
+      "sha256": "cabda4fb58d5a56e939c8064aa891b088b451d499fad5ac53bd7beace06675d0"
     }
   ]
 }
