@@ -271,6 +271,17 @@ mod tests {
         assert!(repeat_text(3).contains('3'));
     }
 
+    /// 太久以前看过的界面不拿来比；拿走以后就没了
+    #[test]
+    fn seen_screens_are_taken_once() {
+        use super::Seen;
+        let mut s = Seen::default();
+        assert!(s.take_fresh().is_none());
+        s.saw_thumb(vec![1]);
+        assert!(s.take_fresh().is_some());
+        assert!(s.take_fresh().is_none());
+    }
+
     #[test]
     fn tracker_waits_for_full_window_and_detects_stillness_without_quantization_lag() {
         let t0 = Instant::now();

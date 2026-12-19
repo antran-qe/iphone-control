@@ -8,6 +8,12 @@
     },
     {
       "source": "crates/ictl-daemon/src/tools/feed_settle.rs",
+      "item": "const THUMB_BYTES",
+      "copy": "src/settle.rs",
+      "sha256": "28de2422631c913680b49ebd8160781585f3a7ed16ed226559ca213daf8f9251"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/feed_settle.rs",
       "item": "const TRACKER_SAMPLE_STEP",
       "copy": "src/settle.rs",
       "sha256": "c6aaebfdcb8d0beb1564b4287f1614a5a88be137f8061e8fe64b154856049577"
@@ -197,6 +203,12 @@
       "item": "fn screen_change_is_judged_by_tree_then_picture",
       "copy": "src/settle.rs",
       "sha256": "ee08e4319d9c989338610d8dcc4dc3b90508d7b1178091231c685ca29d57892f"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/mod.rs",
+      "item": "fn seen_screens_are_taken_once",
+      "copy": "src/settle.rs",
+      "sha256": "73bfedee9e4941a0bdfbe572c1da70575e23aa47fc60b3239ee0b3f3e16067e9"
     },
     {
       "source": "crates/ictl-daemon/src/tools/mod.rs",

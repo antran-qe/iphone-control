@@ -21,7 +21,7 @@ pub fn target_place(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> O
     elements::find_matching(&tree.elements, sel).get(index).map(|e| (e.center, e.size))
 }
 
-/// 边滑边找停下时用的是 [`STILL_TOLERANCE`]（两次读之间动了不超过 3 点就算停了），列表减速的尾巴还在挪的时候也算；
+/// 边滑边找停下时用的是 [`STILL_TOLERANCE`](crate::settle::STILL_TOLERANCE)（两次读之间动了不超过 3 点就算停了），列表减速的尾巴还在挪的时候也算；
 /// 这时点下去只让列表停住，点不到要点的那个，却照样报「已点击」（真机 iOS 27.2.1，设置里带 scroll 点「隐私与安全」：
 /// 6 次只进去 1 次；先停 2 秒再点 4 次进去 3 次）。所以点之前再读（`read`，隔 `gap`，用的是 [`TARGET_REST_GAP`]），
 /// 直到它连着两次在同一个地方，最多 `max`（[`TARGET_REST_MAX`]）；返回最后读到的树。读失败了、它不见了就不再等，
