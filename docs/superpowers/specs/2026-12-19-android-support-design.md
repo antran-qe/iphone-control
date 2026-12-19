@@ -3,6 +3,7 @@
 - Ngày: 2026-12-19
 - Trạng thái: bản nháp chờ duyệt
 - Phạm vi: mở rộng `iphone-control` để agent điều khiển Android với cùng hợp đồng và hành vi như iPhone hiện nay
+- Sửa đổi 2026-12-19 (theo yêu cầu người dùng): **không đụng code iOS**. Tầng quyết định được copy sang `ictl-behavior` thay vì di chuyển, có script nhắc khi bản gốc iOS đổi. Bỏ crate `ictl-runtime`. Android dùng lease và registry riêng. Xem mục 4 và 5.0.
 
 ## 1. Mục đích
 
@@ -25,12 +26,13 @@ Người dùng cần **agent QA app trên Android**, cả máy thật lẫn emul
 - Quản lý vòng đời AVD (tạo, boot, tắt, snapshot). Người dùng tự chạy emulator; daemon chỉ gắn vào.
 - Android dưới 11 (API 30), Android TV, Wear OS, ChromeOS, HarmonyOS NEXT.
 - Kiểm chứng trên máy thật cho Xiaomi, Oppo/Realme/OnePlus, Vivo (mức 2, mục 7). Để cho dự án tiếp theo khi có máy. Kiến trúc `OemProfile` vẫn nằm trong bản này.
-- Viết lại daemon iOS. Code iOS chỉ đổi khi chuyển sang crate dùng chung (mục 4) hoặc khi kiểu dữ liệu chung đổi.
+- Sửa daemon iOS hay chuyển nó sang dùng `ictl-behavior`. Bản này không đổi các đường dẫn iOS ở mục 5.0. Gộp hai bản về một là việc riêng, tùy chọn, làm sau khi Android đã ổn định.
 
 **Phản mục tiêu** (chạy được nhưng vẫn coi là hỏng)
 - Bất kỳ hồi quy nào trên iPhone: hành vi, độ trễ (`tests/device/compare.py`), regression case.
 - Daemon Android thao tác nhầm thiết bị, kể cả khi serial đổi (Wi-Fi, emulator đổi cổng).
-- Hai nền tảng lệch hành vi vì logic settle, wait, tap theo chữ bị copy thành hai bản.
+- Hai nền tảng lệch hành vi **mà không ai biết**: bản gốc iOS của logic settle, wait, tap theo chữ đổi, nhưng không có gì nhắc để xem có cần port sang `ictl-behavior` không (mục 5.2).
+- Một thay đổi cho Android làm đổi file trong các đường dẫn iOS ở mục 5.0, ngoài ngoại lệ đã ghi ở đó.
 - Đổi tên hoặc đổi ngữ nghĩa tool đang có (vi phạm D10).
 - Agent phải viết prompt khác nhau cho từng nền tảng chỉ vì tọa độ, `kind`, hay định dạng trả về khác nhau.
 
@@ -41,7 +43,7 @@ Người dùng cần **agent QA app trên Android**, cả máy thật lẫn emul
 - **D9:** khóa đúng phiên bản mọi dependency. **D12:** chuỗi hiển thị song ngữ qua `ictl_l10n::tr!`/`trf!`.
 - **D10:** chỉ mở rộng tương thích ngược.
 - Host: Linux (x86_64, arm64) và macOS.
-- Fork cá nhân `antran-qe/iphone-control`, không đưa lên upstream. Nhưng vẫn giữ các quy ước của repo (D-numbers, regression cases, Required tests) để code dễ đọc và dễ đồng bộ với upstream về sau.
+- Fork cá nhân `antran-qe/iphone-control`, không đưa lên upstream. Nhưng vẫn giữ các quy ước của repo (D-numbers, regression cases, Required tests) để code dễ đọc. Fork có thể kéo bản cập nhật iOS từ upstream: giữ các file iOS giống hệt upstream để lần kéo về không bị conflict.
 - Mỗi PR phải qua "Required tests" trong `CONTRIBUTING.md`. Regression case mới ghi vào `docs/dev/regression-cases.md`. Quyết định kiến trúc ghi vào `docs/decisions.md`.
 
 ## 4. Các hướng đã cân nhắc
@@ -51,13 +53,37 @@ Người dùng cần **agent QA app trên Android**, cả máy thật lẫn emul
 | A | Thêm `Route::Android` vào `ictl-daemon` | Diff ban đầu nhỏ và compiler ép đủ nhánh. Nhưng `ConnectionState` giữ thẳng `ictl_device::Device`, còn supervise/switch/wifi đều là vòng đời iOS. Android sẽ chen điều kiện vào khoảng 30 file. |
 | B | Trait `PlatformDriver`, viết lại daemon thành generic | Sạch nhất, nhưng động vào lõi 37k dòng của sản phẩm đang chạy. Rủi ro hồi quy cao và lâu mới có gì chạy được. |
 | C | Daemon Android riêng, cùng protocol | Không đụng iOS. Nhưng nếu copy lớp `tools/` thì hai nền tảng lệch dần. |
-| **C+ (đã chọn)** | C cộng hai crate dùng chung: `ictl-runtime` và `ictl-behavior` | Android dùng lớp chung từ ngày đầu. iOS chuyển dần sang khi có dịp, tức đi về B mà không đặt iPhone vào rủi ro. |
+| **C+ (đã chọn)** | C cộng crate `ictl-behavior`, chứa **bản copy** tầng quyết định của iOS, kèm script nhắc khi bản gốc đổi | iOS không bị sửa dòng nào. Đổi lại có hai bản của cùng quy tắc, nên phải có cơ chế nhắc để chúng không lệch mà không ai biết. |
 
 C+ là lựa chọn của người viết (người dùng giao phần "cách làm"). Lý do: D19 đã cho phép "một daemon một thiết bị", và hợp đồng MCP đã ổn định.
 
-Đính chính sau builder check: `claim` là tập method trên `Daemon`/`Inner` (dùng `conn`, `hidmark`, `devices`, `machine::DeviceState`, `registry`); `admission` phụ thuộc `core::conn::GateAdvanceToken`; phần chặn theo task nằm trong `core/dispatch.rs`. Những phần này **không** tách ra được nếu không refactor lõi iOS, nên `ictl-runtime` chỉ gồm những gì thật sự độc lập (mục 5.2). Thiết bị Android và iOS không bao giờ trùng id, nên không cần một bản claim chung để hai daemon khỏi tranh nhau một máy.
+**Copy, không di chuyển** (người dùng chốt, 2026-12-19). Bản đầu của spec định chuyển tầng quyết định ra khỏi `ictl-daemon` và bắt iOS gọi bản chung. Cách đó cho một bản duy nhất, nhưng sửa vào lõi của sản phẩm iPhone đang chạy, và làm mỗi lần kéo cập nhật iOS từ upstream bị conflict ở đúng các file đó. Copy giữ iOS nguyên vẹn. Cái giá là có thể lệch, được giảm bằng script đồng bộ ở mục 5.2.
+
+Đính chính sau builder check: `claim` là tập method trên `Daemon`/`Inner` (dùng `conn`, `hidmark`, `devices`, `machine::DeviceState`, `registry`); `admission` phụ thuộc `core::conn::GateAdvanceToken`; phần chặn theo task nằm trong `core/dispatch.rs`. Những phần này không tách ra được nếu không refactor lõi iOS. Vì vậy daemon Android tự viết bản của mình. Thiết bị Android và iOS không bao giờ trùng id, nên hai daemon không cần một bản claim chung để khỏi tranh nhau một máy.
 
 ## 5. Thiết kế
+
+### 5.0 Ranh giới không đụng iOS
+
+**Đường dẫn iOS (không đổi trong suốt dự án):**
+- `crates/ictl-daemon`
+- `crates/ictl-device`
+- `crates/ictl-wda`
+- `crates/ictl-ax`
+- `crates/ictl-sign`
+- `crates/ictl-unlock`
+- `crates/ictl-webinspector`
+- `crates/ictl-video`
+
+`git diff main -- <các đường dẫn trên>` phải rỗng ở mọi PR Android. CI kiểm tra điều này (mục 7).
+
+**Crate dùng chung, chỉ được thêm:**
+- `ictl-types`, `ictl-protocol`, `ictl-ui`, `ictl-imaging`, `ictl-l10n`, `ictl-fs`, `ictl-tasks`, `ictl-mcp`, `ictl-viewer`, `ictl-update`, `apps/iphone-control`
+- Chỉ thêm kiểu, hàm, trường mới. Không đổi hành vi hay chữ trả về của cái đã có.
+- Không thêm biến thể vào một enum mà daemon iOS `match` đầy đủ, vì như vậy daemon iOS sẽ không build được nếu không sửa.
+- PR nào đụng các crate này phải qua Required tests trên iPhone.
+
+**Ngoại lệ duy nhất:** nếu một tính năng Android bắt buộc phải thêm biến thể vào `Request` hoặc enum khác mà daemon iOS `match` đầy đủ, thì được thêm vào daemon iOS **một nhánh từ chối**, kèm test, và không gì khác. Phải ghi lý do trong PR. Ưu tiên thiết kế tránh được ngoại lệ này (ví dụ: chặn ở tầng MCP, như mục 5.11).
 
 ### 5.1 Process model và instance
 
@@ -66,26 +92,39 @@ Agent ──stdio──> iphone-control mcp ──Unix socket──> daemon (pla
                  (không đổi)          (ictl-protocol, không đổi)
 ```
 
-- Cùng một binary `iphone-control`. Lệnh `daemon` đọc `ICTL_PLATFORM` (`ios` là mặc định, hoặc `android`) và chạy `ictl_daemon` hoặc `ictl_android_daemon`.
-- `instance add <tên> --platform android --device <id>` ghi `ICTL_PLATFORM=android` vào file env của instance. Thêm `ICTL_PLATFORM` vào `MANAGED` ở `crates/ictl-protocol/src/instance.rs`.
-- Danh tính thiết bị dùng lại biến `IPHONE_UDID`, để không phá file instance, service hay script đang có. Với Android, giá trị là device id ở mục 5.3.
-- Instance mặc định là iOS nếu không đặt gì. Nó cũng có thể là Android: đặt `ICTL_PLATFORM=android` trong file env của instance mặc định. Khi đó một máy QA chỉ có Android vẫn dùng `iphone-control mcp` không cần tên instance. `setup` hỏi nền tảng ở bước đầu.
-- Registry lọc theo nền tảng. "Restricted mode" của instance mặc định (`claim.rs` `restricted_scan`) chỉ tính các instance có tên **cùng nền tảng**. Thêm một instance Android không được làm thay đổi hành vi của instance iOS mặc định, và ngược lại.
+- Cùng một binary `iphone-control`. Lệnh `daemon` trong `apps/iphone-control` đọc `ICTL_PLATFORM` (`ios` là mặc định, hoặc `android`) và chạy `ictl_daemon` hoặc `ictl_android_daemon`. `ictl-daemon` không bao giờ đọc biến này.
+- **Registry Android riêng:** instance Android có tên được ghi vào `instances-android/<tên>.env`, cạnh `instances/` của iOS. Daemon iOS chỉ quét `instances/`, nên không thấy instance Android. Nhờ đó restricted mode của instance iOS mặc định (`claim.rs` `restricted_scan`) giữ nguyên hành vi mà không cần sửa. Định dạng file env dùng lại `parse_registered`/`render` của `ictl-protocol`; nền tảng suy ra từ thư mục.
+- Không trộn đường dẫn: thư mục dữ liệu, socket và lease của instance Android nằm trong không gian tên riêng (ví dụ `instances-android/<tên>/`, `android-devices/`), không trùng đường dẫn nào của iOS.
+- **Tên instance là duy nhất trên cả hai nền tảng.** `instance add` kiểm tra cả hai registry và từ chối tên đã có. MCP (`--instance <tên>`) tìm trong cả hai.
+- Danh tính thiết bị dùng lại biến `IPHONE_UDID` trong file env, để dùng lại được hàm đọc/ghi registry có sẵn. Với Android, giá trị là device id ở mục 5.3.
+- Instance mặc định là iOS nếu không đặt gì. Nó cũng có thể là Android: đặt `ICTL_PLATFORM=android` trong file env của instance mặc định. Khi đó một máy QA chỉ có Android vẫn dùng `iphone-control mcp` không cần tên instance. `setup` hỏi nền tảng ở bước đầu. Cách đánh dấu cụ thể do builder quyết ở giai đoạn 3, miễn daemon iOS không phải đọc thêm gì.
+- Daemon Android có restricted mode riêng, chỉ quét `instances-android/`.
 - Viewer, `task run` và `mcp --url` nói cùng protocol nên chạy được với instance Android mà không cần đổi, trừ phần video (mục 5.13).
 
 ### 5.2 Bố cục crate
 
 | Crate | Vai trò | Phụ thuộc |
 |---|---|---|
-| `ictl-types` (sửa) | Thêm `Platform { Ios, Android }`. `DeviceInfo` thêm `platform`, `model`, `os_version`, `sdk: Option<u32>`, và `emulator: bool` (đều `#[serde(default)]`). `Link` thêm `Tcp` (adb qua Wi-Fi) và `Emulator`. | serde |
-| `ictl-runtime` (mới, nhỏ) | Chỉ những phần không phụ thuộc `Daemon`/`Inner`: file lock và nội dung của lease, hàm mã hóa device id thành tên file (mục 5.3), và phần định dạng thông báo của `notify`. Builder xác định thêm trong giai đoạn 1 theo đúng tiêu chí này: không kéo theo `core`. `claim`, `admission` và phần chặn theo task trong `dispatch.rs` **ở lại** `ictl-daemon`. Daemon Android tự viết bản của mình, gọi thẳng `ictl_tasks::Tasks::admit`. | ictl-types, ictl-protocol, ictl-fs, ictl-l10n |
-| `ictl-behavior` (mới) | Hai tầng. **Tầng quyết định** gồm hàm thuần, không I/O: so sánh hai cây hoặc hai khung hình để quyết định đã ổn định chưa, `wait_match`, tìm element theo selector, chọn điểm chạm né vùng bị che, lập kế hoạch cuộn tìm và gộp kết quả `scroll_collect`, quy tắc dùng `LastRead`, chính sách báo alert, phân loại `Delivery`/`FailureStage`. **Tầng điều phối** là vòng lặp generic trên trait `Surface`: đọc, chờ, chạm, đọc lại. | ictl-ui, ictl-imaging, ictl-protocol |
-| `ictl-ui` (sửa) | Thêm `Profile { Ios, Android }` cho `Tree::of`. Heuristic iOS (widget, status bar, keypad khóa màn hình) chỉ chạy với profile `Ios`. Profile `Android` có heuristic riêng ở mục 5.6. | — |
-| `ictl-android` (mới) | Client adb server, client UiAutomator2, đường shell, đọc thông tin thiết bị, chuyển đổi tọa độ. Là thư viện, không có state machine. | ictl-types, ictl-ui |
-| `ictl-android-daemon` (mới) | Vòng đời kết nối, supervise agent, dispatch `Request` sang `ictl-behavior`, unlock, `doctor`, Wi-Fi. | các crate trên |
-| `ictl-daemon` (iOS) | Dùng `ictl-runtime` cho lease. Ở giai đoạn 2, **bắt buộc** chuyển sang gọi tầng quyết định của `ictl-behavior`, thay cho bản đang nằm trong `tools/`. Đây là các hàm thuần, có unit test, và phải qua `compare.py`. Tầng điều phối của iOS (WDA, native HID, `feed_settle` đọc luồng HEVC) **giữ nguyên** ở bản này. | — |
+| `ictl-types` (chỉ thêm) | Thêm `Platform { Ios, Android }` khi giai đoạn 3 cần. **Không** thêm trường vào `DeviceInfo` và không thêm biến thể vào `Link`: daemon iOS dựng và `match` các kiểu này. Thông tin thiết bị Android (model, phiên bản, SDK, emulator, OEM) nằm trong kiểu riêng của `ictl-android`. | serde |
+| `ictl-behavior` (mới) | Hai tầng. **Tầng quyết định** là bản copy các hàm thuần, không I/O, từ `ictl-daemon/src/tools/`: so sánh hai cây hoặc hai khung hình để quyết định đã ổn định chưa, `wait_match`, tìm element theo selector, chọn điểm chạm né vùng bị che, lập kế hoạch cuộn tìm và gộp kết quả `scroll_collect`, chính sách báo alert, cùng các chữ trả về. **Tầng điều phối** là vòng lặp generic trên trait `Surface`: đọc, chờ, chạm, đọc lại. Chỉ daemon Android dùng crate này. | ictl-ui, ictl-imaging, ictl-protocol, ictl-l10n |
+| `ictl-ui` (chỉ thêm, nếu cần) | Ưu tiên không sửa: `ictl-android` tự ánh xạ cây Android sang `ictl_ui::Tree`/`Node` với heuristic riêng (mục 5.6). Nếu `ictl-ui` không có cách dựng `Tree` mà không qua heuristic iOS, được thêm một hàm dựng mới; `Tree::of` giữ nguyên. | — |
+| `ictl-android` (mới) | Client adb server, client UiAutomator2, đường shell, đọc thông tin thiết bị, chuyển đổi tọa độ, ánh xạ cây UI, `OemProfile`. Là thư viện, không có state machine. | ictl-types, ictl-ui |
+| `ictl-android-daemon` (mới) | Vòng đời kết nối, supervise agent, lease và claim riêng, restricted mode riêng, chặn theo task (gọi thẳng `ictl_tasks::Tasks::admit`), dispatch `Request` sang `ictl-behavior`, unlock, `doctor`, Wi-Fi. | các crate trên |
+| `ictl-daemon` (iOS) | **Không đổi.** | — |
 
-Quy tắc chống lệch (lựa chọn của người viết, giải quyết câu hỏi "copy hay tách"): mỗi **quy tắc hành vi**, tức "khi nào coi là ổn định", "chạm vào đâu", "khi nào báo alert", "input đã gửi thì có được chạy lại không", chỉ có một bản, nằm trong tầng quyết định của `ictl-behavior`, và cả hai nền tảng gọi nó. Vòng lặp I/O thì mỗi nền tảng có bản riêng; chỗ này chấp nhận trùng vì nó mỏng và phụ thuộc thiết bị. Từ khi giai đoạn 2 xong, PR nào đổi một quy tắc hành vi (kiểu #397/#402) phải sửa trong `ictl-behavior`, không sửa trong `tools/` của iOS. Ghi quy tắc này vào `CONTRIBUTING.md`.
+**Chống lệch giữa bản gốc và bản copy** (lựa chọn của người viết):
+- `crates/ictl-behavior/ios-sources.json` ghi, cho mỗi mục đã copy: file gốc trong `ictl-daemon`, tên mục (hàm, struct, hằng, test), và SHA-256 của nội dung mục đó lúc copy.
+- Script `tests/check_behavior_sync.py` đọc lại từng mục trong file gốc, tính lại hash và so.
+  - Khác hash, hoặc không tìm thấy mục: in ra "bản gốc iOS đã đổi từ lúc copy", kèm tên mục và lệnh `git log`/`git diff` để xem.
+  - Mặc định chỉ nhắc, thoát 0. CI chạy nó như một bước cảnh báo (annotation `::warning::`), không chặn merge.
+  - `--update` ghi lại hash sau khi người dùng đã xem và quyết định port hay bỏ qua.
+- So theo từng mục, không theo cả file, để những sửa không liên quan trong cùng file (ví dụ `observe.rs`) không gây báo nhầm.
+- Kéo cập nhật từ upstream cũng đi qua script này.
+- Ghi quy trình vào `CONTRIBUTING.md`.
+
+Vòng lặp I/O (tầng điều phối) thì mỗi nền tảng có bản riêng, không theo dõi đồng bộ: nó mỏng và phụ thuộc thiết bị.
+
+Gộp hai bản về một (iOS gọi `ictl-behavior`) **không** thuộc dự án này. Nếu muốn, làm thành việc riêng khi Android đã ổn định, và khi đó mới cân nhắc rủi ro cho iOS.
 
 Trait `Surface` gồm khoảng các hàm sau; builder có thể chỉnh:
 
@@ -110,7 +149,7 @@ trait Surface {
 - **Máy thật:** id = `getprop ro.serialno`. Cùng một máy xuất hiện dưới serial USB, `ip:port`, hoặc `adb-…._adb-tls-connect._tcp` đều quy về cùng id. Gộp endpoint theo id, giống `merge_endpoints` ở `devices.rs`, và ưu tiên USB.
 - **Emulator:** id = `emulator:<tên AVD>`, lấy bằng `adb -s emulator-N emu avd name`. Serial `emulator-5554` **không bao giờ** dùng làm id.
 - Hai emulator chạy cùng một AVD (`-read-only`) thì báo lỗi "không xác định được", không chọn bừa.
-- Tên file lease hiện chỉ chấp nhận chữ, số và gạch ngang (`lease.rs:128`). Thêm hàm mã hóa id thành tên file an toàn: thay `:` và `/`, và kèm hash khi bị biến đổi. Hàm này dùng chung cho cả hai nền tảng.
+- Lease: daemon Android có bản lease riêng (copy ý tưởng từ `ictl-daemon/src/lease.rs`, dùng `ictl_fs` lock), đặt file trong `<data root>/android-devices/`, tách khỏi `<data root>/devices/` của iOS. Id Android có `:` nên cần hàm mã hóa id thành tên file an toàn: giữ chữ, số, gạch ngang; ký tự khác đổi thành `-`; kèm hash của id gốc để hai id chỉ khác dấu câu hay hoa/thường không trùng file. Hàm này nằm trong code Android.
 - Chọn thiết bị theo `IPHONE_UDID` hoặc `select`. Thiết bị chưa cắm thì báo offline, không đổi sang máy khác.
 
 ### 5.4 Đường điều khiển
@@ -166,13 +205,13 @@ Chuẩn hóa `kind` để `selector.kind` và prompt dùng chung được:
 
 `class` gốc vẫn giữ trong một trường phụ, để builder dùng cho heuristic.
 
-Heuristic của profile `Android`:
+Heuristic Android (trong `ictl-android`, không qua heuristic iOS của `Tree::of`):
 - Bỏ status bar và navigation bar (`com.android.systemui`) khỏi kết quả.
 - Bỏ container không chữ, và layout phủ toàn màn hình.
 - Xác định vùng cuộn qua `scrollable=true`.
 - Tính lớp hiển thị (vùng bị che) theo thứ tự cửa sổ: dialog và IME ở trên app.
 
-Fixtures XML thật (máy thật, emulator, Compose, WebView) đưa vào `crates/ictl-ui/tests/fixtures/android/`.
+Fixtures XML thật (máy thật, emulator, Compose, WebView) đưa vào `crates/ictl-android/tests/fixtures/`.
 
 ### 5.7 Gõ chữ
 
@@ -184,7 +223,7 @@ Fixtures XML thật (máy thật, emulator, Compose, WebView) đưa vào `crates
 ### 5.8 Khóa và mở khóa
 
 - Trạng thái khóa: kết hợp `dumpsys window` (`isKeyguardShowing`/`mDreamingLockscreen`, khác nhau theo API) với package foreground là SystemUI keyguard. Không chắc thì coi là "không chắc", giống `uncertain` bên iOS.
-- Mở khóa (chỉ khi người dùng đã cấu hình mã, mặc định tắt theo D8): `KEYCODE_WAKEUP` → vuốt lên → gõ PIN hoặc mật khẩu → `ENTER`. Pattern dùng swipe theo lưới 3×3 tính từ cây UI. Vẫn dùng cơ chế "tắt tự mở khóa theo từng thiết bị khi nhập sai" của `ictl-unlock`.
+- Mở khóa (chỉ khi người dùng đã cấu hình mã, mặc định tắt theo D8): `KEYCODE_WAKEUP` → vuốt lên → gõ PIN hoặc mật khẩu → `ENTER`. Pattern dùng swipe theo lưới 3×3 tính từ cây UI. Vẫn dùng cơ chế "tắt tự mở khóa theo từng thiết bị khi nhập sai" của `ictl-unlock`, gọi như thư viện, không sửa crate đó. Nếu API của nó không hợp với id Android, daemon Android giữ bản ghi riêng theo cùng quy tắc.
 - Emulator không đặt mã thì chỉ cần `WAKEUP` + vuốt.
 
 ### 5.9 App
@@ -208,13 +247,14 @@ Khi có, trả chữ của hộp thoại và lời nhắc chạm vào nút, gi�
 ### 5.11 Nút
 
 `press_button` nhận thêm giá trị `back` và `recents`. Đây là mở rộng tương thích ngược theo D10.
-- iOS nhận `back`/`recents` thì trả lỗi rõ ràng: "nút này chỉ có trên Android".
+- Với instance iOS, MCP (`ictl-mcp`) trả lỗi rõ ràng "nút này chỉ có trên Android" **trước khi** gửi gì xuống daemon. Daemon iOS không bao giờ nhận hai giá trị này.
+- Cách mã hóa `back`/`recents` trong protocol do builder quyết ở giai đoạn 3, theo mục 5.0: ưu tiên cách không bắt daemon iOS sửa `match`.
 - Android ánh xạ: `home` → `KEYCODE_HOME`, `back` → `KEYCODE_BACK`, `recents` → `KEYCODE_APP_SWITCH`, `lock` → `KEYCODE_POWER` (chỉ khi màn hình đang sáng), `volume_up`/`volume_down` → keycode tương ứng.
 - Sau `home` thì chờ launcher lên foreground, giống `HOME_SETTLE` bên iOS.
 
 ### 5.12 Vòng đời, phục hồi, Wi-Fi
 
-Trạng thái thiết bị dùng lại `DeviceState` (đổi tên hoặc tách nếu cần). Các trạng thái riêng của Android:
+Daemon Android có máy trạng thái riêng, lấy `DeviceState` của iOS (`ictl-daemon` `machine`) làm mẫu nhưng không dùng chung. Các trạng thái riêng của Android:
 - `unauthorized`: chưa chấp nhận khóa RSA. Báo người dùng bấm "Allow" trên máy.
 - `offline`
 - `no permissions` (udev trên Linux)
@@ -246,12 +286,12 @@ Wi-Fi:
 ### 5.13 Viewer (giai đoạn sau)
 
 - Bản đầu: viewer dùng ảnh chụp, tức đường `Screenshot` đang có.
-- Giai đoạn sau: `scrcpy-server` (Apache-2.0) cho luồng H.264, đưa vào `ictl-video`. Thông điệp `0` đã có trường `codec` cho WebCodecs. Thêm `Request::ScreenStream` dạng chung có trường codec, hoặc một request mới; builder quyết sao cho client cũ không vỡ.
+- Giai đoạn sau: `scrcpy-server` (Apache-2.0) cho luồng H.264, trong một crate Android riêng (`ictl-video` là đường dẫn iOS, không sửa). Thông điệp `0` đã có trường `codec` cho WebCodecs. Thêm `Request::ScreenStream` dạng chung có trường codec, hoặc một request mới; builder quyết sao cho client cũ không vỡ.
 
 ### 5.14 Bề mặt MCP
 
 - Tên tool, tham số và định dạng trả về không đổi.
-- `iphone_status` có thêm dòng nền tảng và phiên bản Android. `iphone_list_devices` có thêm `platform`, và với emulator là `emulator`.
+- `iphone_status` của daemon Android có thêm dòng nền tảng, phiên bản Android và OEM; `iphone_status` của iOS không đổi. `iphone_list_devices` thêm `platform` ở tầng MCP, lấy từ nền tảng của instance, nên `ListedDevice` của protocol không đổi. Emulator hiện `emulator` trong `links` (vốn là `Vec<String>`).
 - Hướng dẫn của server (`schema.rs:14`) hiện viết cứng "Controls a real iPhone…". Khi `initialize`, MCP hỏi daemon nền tảng (qua `Status` hoặc `Daemon`), rồi chọn bộ hướng dẫn và mô tả tool tương ứng: iOS giữ nguyên chữ hiện tại; Android nói về Android, nút `back`, package id. Không hỏi được daemon thì dùng bản iOS như hiện nay.
 - Dev tools (`web_targets`/`web_eval`): Chrome và WebView qua socket `localabstract:chrome_devtools_remote` / `webview_devtools_remote_<pid>`. Chỉ WebView có bật debug mới dùng được. Không bắt buộc ở các giai đoạn đầu.
 
@@ -315,11 +355,12 @@ Yêu cầu: phủ các dòng máy Android phổ biến, không chỉ Android g�
 
 ## 7. Kiểm thử và tiêu chí parity
 
-- **Unit test:** ánh xạ uiautomator sang `Node`, chuẩn hóa `kind`, quy đổi dp, mã hóa tên file lease, gộp endpoint theo device id, `AndroidRoute` cho từng tool. `ictl-behavior` test bằng `Surface` giả.
-- **CI** chạy trên fork public `antran-qe/iphone-control`, dùng runner Linux tiêu chuẩn của GitHub, có KVM. Job emulator nặng nên chỉ chạy khi có thay đổi ở đường dẫn liên quan, và có cache AVD. Job Linux có KVM chạy emulator (API 34, image x86_64 có Google APIs) và `tests/device/scenarios.py --platform android` qua MCP. Mỗi PR có đụng `ictl-android*`, `ictl-behavior`, `ictl-runtime` hoặc `ictl-ui` đều phải qua.
+- **Unit test:** ánh xạ uiautomator sang `Node`, chuẩn hóa `kind`, quy đổi dp, mã hóa tên file lease, gộp endpoint theo device id, `AndroidRoute` cho từng tool. `ictl-behavior` test bằng `Surface` giả, cộng test khóa chữ trả về (phải giống từng ký tự với bản iOS).
+- **CI** chạy trên fork public `antran-qe/iphone-control`, dùng runner Linux tiêu chuẩn của GitHub, có KVM. Job emulator nặng nên chỉ chạy khi có thay đổi ở đường dẫn liên quan, và có cache AVD. Job Linux có KVM chạy emulator (API 34, image x86_64 có Google APIs) và `tests/device/scenarios.py --platform android` qua MCP. Mỗi PR có đụng `ictl-android*`, `ictl-behavior` hoặc `ictl-ui` đều phải qua.
+- **Ranh giới iOS trong CI:** một bước kiểm tra `git diff --quiet origin/main...HEAD -- <đường dẫn iOS ở mục 5.0>`, fail nếu có thay đổi. PR rơi vào ngoại lệ của mục 5.0 thì người dùng bỏ qua bước này có chủ đích. Thêm bước cảnh báo `tests/check_behavior_sync.py` (mục 5.2).
 - **Máy thật:** `run.py` và `scenarios.py` với bộ kỳ vọng theo nền tảng (nhãn tab, app mẫu). Bổ sung các bước dùng app mẫu có sẵn trên Android, hoặc một APK test nhỏ do dự án bundle; builder quyết.
 - **Task control:** daemon Android tự viết phần chặn theo task (mục 5.2), nên `tests/device/tasks.py` phải chạy được trên cả hai nền tảng: pause, takeover, confirm, chặn input không có token, giới hạn thao tác theo thiết bị. Đây là cách chặn lệch ngữ nghĩa an toàn giữa hai bản.
-- **Không hồi quy iOS:** mọi PR tách `ictl-runtime` phải chạy đủ Required tests trên iPhone, kể cả `compare.py`.
+- **Không hồi quy iOS:** PR chỉ thêm crate mới, không đụng crate dùng chung, thì chỉ cần CI (build, unit test, bước ranh giới). PR có đụng crate dùng chung ở mục 5.0 thì chạy Required tests trên iPhone, kể cả `compare.py`.
 - Regression case cho Android ghi vào `docs/dev/regression-cases.md` với nhãn nền tảng.
 
 **Tiêu chí "cùng hành vi" để đóng dự án:**
@@ -342,9 +383,9 @@ Yêu cầu: phủ các dòng máy Android phổ biến, không chỉ Android g�
 | Giai đoạn | Nội dung | Điều kiện xong |
 |---|---|---|
 | 0. Spike (máy thật + emulator) | Đo độ trễ của agent và shell. Kiểm tra instrumentation có sống qua handoff USB→Wi-Fi không, và có sống khi rút cáp với agent chạy qua Wi-Fi không. Đọc `ro.serialno`/tên AVD. Thử trên Pixel 5, một máy Samsung của team, và emulator API 30/34. | Báo cáo theo các ngưỡng bên dưới. **Dừng để người dùng duyệt** trước giai đoạn 1. |
-| 1. Hợp đồng chung | `ictl-types` mở rộng, `ictl-runtime` (nhỏ) tách ra, `ictl-ui` có `Profile`, registry lọc theo nền tảng | iOS qua đủ Required tests, `compare.py` không chậm hơn |
-| 2. `ictl-behavior` + `ictl-android` | Tầng quyết định (iOS chuyển sang dùng), tầng điều phối, trait `Surface`, client adb, client agent, cây UI, tọa độ | Unit test và fixtures; iOS qua Required tests và `compare.py` |
-| 3. Daemon Android (emulator) | Vòng đời, dispatch, 18 tool, job CI emulator | Scenario PASS trên emulator |
+| 1. Tầng quyết định | `ictl-behavior`: bản copy tầng quyết định, test khóa chữ, `ios-sources.json`, `check_behavior_sync.py`, bước CI ranh giới iOS | Unit test PASS; `git diff main` trên đường dẫn iOS rỗng |
+| 2. `ictl-android` + tầng điều phối | Trait `Surface` và vòng lặp điều phối trong `ictl-behavior`, client adb, client agent, ánh xạ cây UI, tọa độ, `OemProfile` | Unit test và fixtures; đường dẫn iOS không đổi |
+| 3. Daemon Android (emulator) | Vòng đời, lease và registry riêng, `ICTL_PLATFORM` trong lệnh `daemon`, `instance add --platform`, MCP theo nền tảng, 18 tool, job CI emulator | Scenario PASS trên emulator; iOS qua Required tests (vì đụng `ictl-mcp`, app) |
 | 4. Máy thật | Unlock, `doctor` theo OEM, Wi-Fi, supervise agent, thông báo | Tiêu chí parity ở mục 7 |
 | Tiếp theo (ngoài bản này) | Phủ dòng phổ biến mức 2: hoàn thiện `OemProfile` và fixtures cho Xiaomi, Oppo/Realme, Vivo trên máy thật | Mỗi hãng mức 2 PASS scenario trên ít nhất một máy. Bắt đầu khi có máy |
 | 5. Viewer video | scrcpy H.264 | Viewer xem trực tiếp, ít nhất 30 fps |
@@ -370,11 +411,14 @@ Yêu cầu: phủ các dòng máy Android phổ biến, không chỉ Android g�
 2. OEM diệt agent hoặc chặn input. Giảm bằng `OemProfile` + `doctor` + supervise. Pixel và Samsung kiểm chứng trên máy của người dùng và team. **Chưa có nguồn máy cho các hãng mức 2** (Xiaomi, Oppo/Realme, Vivo): cần mượn máy thật, hoặc thuê dịch vụ device lab cho phép `adb` từ xa. Đã chốt: bản này đóng ở mức 1 (Pixel + Samsung). Mức 2 là dự án tiếp theo, bắt đầu khi có máy. Kiến trúc `OemProfile` vẫn làm ngay trong bản này, để mức 2 chỉ cần thêm dữ liệu và fixtures.
 3. Cây UI của app Compose hoặc game nghèo thông tin. Agent dùng ảnh chụp, giống game trên iOS.
 4. `setText` làm khác hành vi gõ phím: không chạy autocorrect, một số app không nhận vì chỉ lắng nghe sự kiện phím. Fallback ở mục 5.7 và có regression case riêng.
+5. Bản copy trong `ictl-behavior` lệch dần khỏi bản gốc iOS. Giảm bằng `check_behavior_sync.py` (mục 5.2): nhắc, không tự port. Người dùng vẫn phải xem và quyết định mỗi lần nó báo.
+6. Một tính năng Android cần đổi kiểu mà daemon iOS dùng. Xử lý theo ngoại lệ ở mục 5.0, hoặc chặn ở tầng MCP.
 
 ## 10. Để builder quyết
 
 - Tên cụ thể của crate, module và kiểu dữ liệu. Đường biên chính xác của trait `Surface`.
-- Đổi tên hay tách `DeviceState` cho Android.
+- Các trạng thái cụ thể của máy trạng thái Android.
+- Định dạng chính xác của `ios-sources.json` và cách script tìm một mục trong file Rust gốc.
 - Hỗ trợ split APK hoặc `.apks`.
 - Có giữ một phiên `adb shell` dài hay mở phiên theo từng lệnh, tùy kết quả đo ở spike.
 - APK test do dự án bundle cho scenario máy thật.
