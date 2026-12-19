@@ -18,4 +18,5 @@ pub mod notes;
 pub mod scroll;
 pub mod selector;
 pub mod settle;
+pub mod target;
 pub mod wait;

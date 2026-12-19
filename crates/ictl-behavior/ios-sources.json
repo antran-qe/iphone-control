@@ -43,6 +43,108 @@
       "sha256": "640dcd10bb3d6fc23b93266fe148bf05cf2b838c354a61457863f0938ed04587"
     },
     {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "const SEARCH_SWIPE_SECONDS",
+      "copy": "src/target.rs",
+      "sha256": "ddd9031a54df21452e9e5e1b2a1f41964e29fefc264a6917bca92763e1ec97c4"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "const TARGET_REST_GAP",
+      "copy": "src/target.rs",
+      "sha256": "256d89efa810fe63550302a345f94714ed6e29e77b3b52903b192e40fd020e55"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "const TARGET_REST_MAX",
+      "copy": "src/target.rs",
+      "sha256": "07e66221ea2c65b73497a39b0d5236cb8de461f8581c83054a845f3dac164f46"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "enum TargetDrift",
+      "copy": "src/target.rs",
+      "sha256": "9242e013dba7379e4bacbdd0c13448365d054865037bf9e586589d5a0d055ac9"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "fn reachable",
+      "copy": "src/target.rs",
+      "sha256": "6d1e89217a747fe174233755d3b27edf79ab30ff7ee53caff4e81285a931651a"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "fn reachable_exact",
+      "copy": "src/target.rs",
+      "sha256": "56e4b61fc516729186aee5cc7b2eaccff689b7b543ffb171bf9190cc1fce455d"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "fn reachable_in",
+      "copy": "src/target.rs",
+      "sha256": "4f8d065161fa7cfb4324aae452f13abdee98f46bbdc802cf47ca9355a7a70fa1"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "fn search_stroke",
+      "copy": "src/target.rs",
+      "sha256": "22b326622013a91e43b48fd487467ae23f6e5df400b2e9209d1abcb8a0e98318"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "fn target_at_rest",
+      "copy": "src/target.rs",
+      "sha256": "c0939d1b5f4e8ac86d0e190f5f9f184d8fef92d202be642df8d9e9afc4bb92e9"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "fn target_context_drift",
+      "copy": "src/target.rs",
+      "sha256": "f2edf880dcb413e2b45529b4e47e7bbf050f61bcc5c712261cfebcc87bb3426d"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "fn target_place",
+      "copy": "src/target.rs",
+      "sha256": "7f3a3bcef6207daec13cab4f5c5aa395506320bd45c2bea341c7284affbfe4ec"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/search.rs",
+      "item": "impl TargetDrift",
+      "copy": "src/target.rs",
+      "sha256": "889fda29906dff842b1dee7044a8ca0f8254a901f8ee7a7e09fdfef0e16d09d0"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/tests.rs",
+      "item": "fn a_target_found_by_scrolling_is_tapped_at_rest",
+      "copy": "src/target.rs",
+      "sha256": "5ddfa8a99fbfdd3c1e1ccad10cd5a35155b2e09bbbdbe6d0dba3c5b7a60dc9cd"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/tests.rs",
+      "item": "fn a_target_that_never_settles_is_waited_for_a_while_only",
+      "copy": "src/target.rs",
+      "sha256": "81b4ee7171299ebfaf36a1a37b49f7a3905a9e2b30da87e7bdc75adde8396b9f"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/tests.rs",
+      "item": "fn rest_from",
+      "copy": "src/target.rs",
+      "sha256": "5db0ff47ff7faf7aadee60449c97d4b9b86a9272c5a11f209854d64670ccc764"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/tests.rs",
+      "item": "fn settings_at",
+      "copy": "src/target.rs",
+      "sha256": "d9c6a357ff3f29f73fedf1a0856d5a1fdaf9891fe2b6b087768506c6ad81f6dc"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/input/tests.rs",
+      "item": "fn target_context_drift_detects_foreground_orientation_and_bounds",
+      "copy": "src/target.rs",
+      "sha256": "76fad825c3e7c29c0d280a3713acf1ccbe782cb428532c46e5707a7efca407bc"
+    },
+    {
       "source": "crates/ictl-daemon/src/tools/mod.rs",
       "item": "const LOCAL_MOTION",
       "copy": "src/settle.rs",
@@ -65,6 +167,18 @@
       "item": "const VISUAL_STILL",
       "copy": "src/settle.rs",
       "sha256": "6bf62cf3dd306135b5cfe02f9019729d2e4e9a30b52f75471950d9266dcee552"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/mod.rs",
+      "item": "fn a_scroll_search_stops_only_on_an_exact_match",
+      "copy": "src/target.rs",
+      "sha256": "31ed0f71913e05ca74a7e41f6d767219e302b481ae59c93d3bb26bbef80b2867"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/mod.rs",
+      "item": "fn a_search_scroll_is_a_short_vertical_stroke_in_the_middle",
+      "copy": "src/target.rs",
+      "sha256": "b39cf6b8578f2c131ccce1ceda6332817014d2d9b552143041841d6e0e4ef74a"
     },
     {
       "source": "crates/ictl-daemon/src/tools/mod.rs",
