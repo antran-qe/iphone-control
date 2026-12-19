@@ -79,6 +79,15 @@ impl B {
 """
 
 
+TABLE = """\
+const T: [Foo; 2] = [Foo { a: 1 }, Foo { a: 2 }];
+
+fn after() -> u32 {
+    7
+}
+"""
+
+
 class SyncCheckTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -214,6 +223,27 @@ class SyncCheckTest(unittest.TestCase):
         self.assertEqual(
             self.reports(proc), ["CHANGED src/a.rs fn key#1 (copy: x.rs)"]
         )
+
+    def test_a_table_const_is_read_whole(self):
+        self.write_src(TABLE)
+        self.add("const T")
+        self.edit_src("a: 2", "a: 3")
+        proc = self.run_script()
+        self.assertEqual(self.reports(proc), ["CHANGED src/a.rs const T (copy: x.rs)"])
+        self.run_script("--update")
+        self.add("fn after")
+        self.edit_src("    7\n", "    8\n")
+        proc = self.run_script()
+        self.assertEqual(self.reports(proc), ["CHANGED src/a.rs fn after (copy: x.rs)"])
+
+    def test_add_refuses_an_alias_of_an_added_item(self):
+        self.write_src(REPEATED)
+        self.add("fn key")
+        saved = self.manifest.read_text()
+        proc = self.run_script("--add", "src/a.rs", "fn key#0", "y.rs")
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.manifest.read_text(), saved)
+        self.add("fn key#1")
 
     def test_update_rewrites_hashes(self):
         self.write_src(TWO_FNS)

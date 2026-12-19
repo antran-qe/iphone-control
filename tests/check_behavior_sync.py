@@ -50,8 +50,9 @@ def header_regex(kind, name):
 def find_end(text, pos):
     """Index just past the end of the item whose scan starts at `pos`, or None.
 
-    Ends at the `}` that returns the brace depth to 0 after one was opened, or
-    at a `;` outside any brace, paren or bracket before the first `{`.
+    Ends at the `}` that returns the brace depth to 0 after one was opened (outside
+    any paren or bracket), or at a `;` outside any brace, paren or bracket. The
+    paren/bracket rule keeps `const T: [Foo; 2] = [Foo { a: 1 }, Foo { a: 2 }];` whole.
     """
     n = len(text)
     depth = 0  # {}
@@ -117,13 +118,13 @@ def find_end(text, pos):
             entered = True
         elif c == "}":
             depth -= 1
-            if entered and depth == 0:
+            if entered and depth == 0 and nest <= 0:
                 return i + 1
         elif c in "([":
             nest += 1
         elif c in ")]":
             nest -= 1
-        elif c == ";" and not entered and depth == 0 and nest <= 0:
+        elif c == ";" and depth == 0 and nest <= 0:
             return i + 1
         i += 1
     return None
@@ -173,13 +174,16 @@ def load_manifest(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         items = data["items"]
-        assert isinstance(items, list)
+        if not isinstance(items, list):
+            raise ValueError("'items' is not a list")
         for it in items:
-            assert isinstance(it, dict)
+            if not isinstance(it, dict):
+                raise ValueError("an entry of 'items' is not an object")
             for f in FIELDS:
-                assert isinstance(it[f], str)
+                if not isinstance(it[f], str):
+                    raise ValueError("field %r is not a string" % f)
             parse_item(it["item"])
-    except (OSError, ValueError, KeyError, TypeError, AssertionError) as e:
+    except (OSError, ValueError, KeyError, TypeError) as e:
         print("manifest %s unreadable or malformed: %r" % (path, e), file=sys.stderr)
         sys.exit(2)
     return data
@@ -216,7 +220,8 @@ def main():
         except ValueError as e:
             print("error: %s" % e, file=sys.stderr)
             return 1
-        if any(it["source"] == source and it["item"] == item for it in data["items"]):
+        key = (source, parse_item(item))
+        if any((it["source"], parse_item(it["item"])) == key for it in data["items"]):
             print("error: %s %s is already in the manifest" % (source, item), file=sys.stderr)
             return 1
         h = original_hash(root, source, item)
