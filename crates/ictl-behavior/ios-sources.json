@@ -74,6 +74,12 @@
     },
     {
       "source": "crates/ictl-daemon/src/tools/mod.rs",
+      "item": "fn no_match_with_filter_names_the_filter",
+      "copy": "src/notes.rs",
+      "sha256": "c46d5d13fc8475ee7aa0b84677192f9bca4675cda4f7232a51fd6940f8ed9e99"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/mod.rs",
       "item": "fn screen_change_is_judged_by_tree_then_picture",
       "copy": "src/settle.rs",
       "sha256": "ee08e4319d9c989338610d8dcc4dc3b90508d7b1178091231c685ca29d57892f"
@@ -98,9 +104,51 @@
     },
     {
       "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "const TAP_ALERT",
+      "copy": "src/notes.rs",
+      "sha256": "562be9414282dcdd0fb4abaa2dc222db0ab79739fe0bd4f5e5b73b9c5b75894a"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "const TAP_ALERT_EN",
+      "copy": "src/notes.rs",
+      "sha256": "045fdcf3562c6dd16758b1f3d4ff06af2e8b0be76df7a2f63513723f023fdb0e"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
       "item": "enum Change",
       "copy": "src/settle.rs",
       "sha256": "463b4d9dc96446e24817bf8945b10f4a63548f4bb89337908e07f5cc7c6bee33"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "enum Waited",
+      "copy": "src/wait.rs",
+      "sha256": "caf71cbffa7eaa4e20a9456d064c81df5766c71a746c543618ac114df053d583"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn a_timeout_tells_present_from_unread",
+      "copy": "src/wait.rs",
+      "sha256": "ff5b81b6fef82a3f3a7bc29e9c05f2d9cae5656ad285fe3b8b9f37c5b1162cb1"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn alert_msg",
+      "copy": "src/notes.rs",
+      "sha256": "230e6f676cc9dcc6929f9a406685a2250c7683a35d194becbd9cd47daed1751c"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn alert_note",
+      "copy": "src/notes.rs",
+      "sha256": "a181cdffa310923eb2342fb2cd8c4f324b408e4ef49c1e74d44a0d5b5f75846a"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn blocking",
+      "copy": "src/notes.rs",
+      "sha256": "e1d64da5165b26af50725a77dd6f14bd6c21d0967e3cd40e9250c3bbe37deb77"
     },
     {
       "source": "crates/ictl-daemon/src/tools/observe.rs",
@@ -116,9 +164,69 @@
     },
     {
       "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn disappearance_requires_a_readable_complete_screen_without_the_target",
+      "copy": "src/wait.rs",
+      "sha256": "a8fa1161dc4a2eeeba568345db8dbe6a1dd7f05986b81e507c1a34acc88c721c"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn element_data",
+      "copy": "src/notes.rs",
+      "sha256": "4d998364c79bab5125c94f380abb7125298ed6a97d5f4f373141923019e9ec14"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn incomplete_note",
+      "copy": "src/notes.rs",
+      "sha256": "a4c2ad33d8c0f3ca2c3515d2841a1db965f095984d60cabfb78e0d2e47818a51"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn incomplete_note_reports_each_native_ax_cutoff_reason",
+      "copy": "src/notes.rs",
+      "sha256": "a72ea8ab9ec22857e8443560b125b5357ba5b6ae4be215243c1738dd936206d9"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn middle_is_empty",
+      "copy": "src/notes.rs",
+      "sha256": "633681dda4b288adc2df57c2f3e5bdeba1c45b4f44bd716f123c1f60161dd777"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn no_elements_text",
+      "copy": "src/notes.rs",
+      "sha256": "de55a932ca073885bb6502f31187e216f2dd3f4129556e1d01bb915600900251"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
       "item": "fn repeat_text",
       "copy": "src/settle.rs",
       "sha256": "d7e832cbc0177a2e4988db6dfbb68df0564644da858d507e93aef432cf12b40b"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn wait_interrupted",
+      "copy": "src/wait.rs",
+      "sha256": "c09c6050924eae9b066ec75ac63f9dad826f360d28232bcb1ed041144ba070fb"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn wait_locked",
+      "copy": "src/wait.rs",
+      "sha256": "04c266d33ed7d3ad20f65db78fb00d897575e37bf1f4bba6c498ebff4e52cefd"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn wait_match",
+      "copy": "src/wait.rs",
+      "sha256": "72f8f7a9d2ba8cd5099974bb9c5debeff0ad53be885e54b9c9fb7f19a06ee051"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "fn wait_timeout",
+      "copy": "src/wait.rs",
+      "sha256": "96de48855366279e80baf460c28560e015463bd33655ada796fa254027931608"
     },
     {
       "source": "crates/ictl-daemon/src/tools/observe.rs",
@@ -131,6 +239,12 @@
       "item": "impl Seen",
       "copy": "src/settle.rs",
       "sha256": "12da00cc1ee79d47521718d0431c747be307f714f8b8cfa3a4dc5bb0ee909b55"
+    },
+    {
+      "source": "crates/ictl-daemon/src/tools/observe.rs",
+      "item": "impl Waited",
+      "copy": "src/wait.rs",
+      "sha256": "cafb52669d1d4c2002e08008c1d8c07fbed47ceae9a046717fceca565c2420e1"
     },
     {
       "source": "crates/ictl-daemon/src/tools/observe.rs",
