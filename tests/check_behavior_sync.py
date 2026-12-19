@@ -47,13 +47,16 @@ def header_regex(kind, name):
     )
 
 
-def find_end(text, pos):
+def find_end(text, pos, kind=None):
     """Index just past the end of the item whose scan starts at `pos`, or None.
 
     Ends at the `}` that returns the brace depth to 0 after one was opened (outside
     any paren or bracket), or at a `;` outside any brace, paren or bracket. The
     paren/bracket rule keeps `const T: [Foo; 2] = [Foo { a: 1 }, Foo { a: 2 }];` whole.
+    A `const` or `static` ends only at that `;`, never at a `}`, so
+    `const X: u8 = if a { 1 } else { 2 };` is read to its semicolon.
     """
+    ends_at_brace = kind not in ("const", "static")
     n = len(text)
     depth = 0  # {}
     nest = 0  # () and [], so `[u8; 4]` in a signature is not an item end
@@ -118,7 +121,7 @@ def find_end(text, pos):
             entered = True
         elif c == "}":
             depth -= 1
-            if entered and depth == 0 and nest <= 0:
+            if ends_at_brace and entered and depth == 0 and nest <= 0:
                 return i + 1
         elif c in "([":
             nest += 1
@@ -130,8 +133,8 @@ def find_end(text, pos):
     return None
 
 
-def extract(text, item):
-    """The original text of `item` in `text`, or None when not found."""
+def locate(text, item):
+    """(1-based header line number, header line, original text) of `item`, or None."""
     kind, name, nth = parse_item(item)
     regex = header_regex(kind, name)
     lines = text.splitlines(keepends=True)
@@ -150,24 +153,39 @@ def extract(text, item):
         start = idx
         while start > 0 and lines[start - 1].lstrip().startswith("#["):
             start -= 1
-        end = find_end(text, offsets[idx])
-        return None if end is None else text[offsets[start] : end]
+        end = find_end(text, offsets[idx], kind)
+        if end is None:
+            return None
+        return idx + 1, line.rstrip("\r\n"), text[offsets[start] : end]
     return None
+
+
+def extract(text, item):
+    """The original text of `item` in `text`, or None when not found."""
+    found = locate(text, item)
+    return None if found is None else found[2]
 
 
 def digest(piece):
     return hashlib.sha256(piece.encode("utf-8")).hexdigest()
 
 
-def original_hash(root, source, item):
-    """SHA-256 of the original, or None when the file or the item is gone."""
+def original_match(root, source, item):
+    """(sha256, header line number, header line) of the original, or None when the
+    file or the item is gone."""
     path = root / source
     try:
         text = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    piece = extract(text, item)
-    return None if piece is None else digest(piece)
+    found = locate(text, item)
+    return None if found is None else (digest(found[2]), found[0], found[1])
+
+
+def original_hash(root, source, item):
+    """SHA-256 of the original, or None when the file or the item is gone."""
+    found = original_match(root, source, item)
+    return None if found is None else found[0]
 
 
 def load_manifest(path):
@@ -236,7 +254,8 @@ def main():
     reported = []  # sources, in order, one entry per report
     missing = 0
     for it in data["items"]:
-        h = original_hash(root, it["source"], it["item"])
+        found = original_match(root, it["source"], it["item"])
+        h = None if found is None else found[0]
         tail = "%s %s (copy: %s)" % (it["source"], it["item"], it["copy"])
         if h is None:
             missing += 1
@@ -246,6 +265,7 @@ def main():
             if args.update:
                 it["sha256"] = h
                 print("UPDATED " + tail)
+                print("  matched line %d: %s" % (found[1], found[2].strip()))
             else:
                 reported.append(it["source"])
                 report("CHANGED " + tail, it["source"])

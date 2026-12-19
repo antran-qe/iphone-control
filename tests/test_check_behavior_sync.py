@@ -88,6 +88,22 @@ fn after() -> u32 {
 """
 
 
+CONST_IF = """\
+const X: u8 = if cfg!(unix) { 1 } else { 2 };
+
+fn after() -> u32 {
+    7
+}
+"""
+
+STATIC_BLOCK = """\
+static Y: u32 = {
+    let a = 1;
+    a + 1
+};
+"""
+
+
 class SyncCheckTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -236,6 +252,27 @@ class SyncCheckTest(unittest.TestCase):
         proc = self.run_script()
         self.assertEqual(self.reports(proc), ["CHANGED src/a.rs fn after (copy: x.rs)"])
 
+    def test_a_const_ends_at_its_semicolon_not_at_a_brace(self):
+        self.write_src(CONST_IF)
+        self.add("const X")
+        # a change in the `else` branch is inside the const, past the first `}`
+        self.edit_src("else { 2 }", "else { 3 }")
+        proc = self.run_script()
+        self.assertEqual(self.reports(proc), ["CHANGED src/a.rs const X (copy: x.rs)"])
+        self.run_script("--update")
+        # the next item is not swallowed into it
+        self.add("fn after")
+        self.edit_src("    7\n", "    8\n")
+        proc = self.run_script()
+        self.assertEqual(self.reports(proc), ["CHANGED src/a.rs fn after (copy: x.rs)"])
+
+    def test_a_static_block_is_read_to_its_semicolon(self):
+        self.write_src(STATIC_BLOCK)
+        self.add("static Y")
+        self.edit_src("a + 1", "a + 2")
+        proc = self.run_script()
+        self.assertEqual(self.reports(proc), ["CHANGED src/a.rs static Y (copy: x.rs)"])
+
     def test_add_refuses_an_alias_of_an_added_item(self):
         self.write_src(REPEATED)
         self.add("fn key")
@@ -252,6 +289,8 @@ class SyncCheckTest(unittest.TestCase):
         self.assertEqual(len(self.reports(self.run_script())), 1)
         proc = self.run_script("--update")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("UPDATED src/a.rs fn first (copy: x.rs)", proc.stdout)
+        self.assertIn("  matched line 1: fn first(a: u32) -> u32 {", proc.stdout)
         proc = self.run_script("--strict")
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(self.reports(proc), [])
