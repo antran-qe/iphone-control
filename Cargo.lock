@@ -1625,6 +1625,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-behavior"
+version = "0.5.1"
+dependencies = [
+ "ictl-imaging",
+ "ictl-l10n",
+ "ictl-protocol",
+ "ictl-ui",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ictl-daemon"
 version = "0.5.1"
 dependencies = [

@@ -1,0 +1,18 @@
+[package]
+name = "ictl-behavior"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Copy of the iOS daemon's pure decision layer (ictl-daemon/src/tools) for the Android daemon; originals are tracked in ios-sources.json"
+
+[dependencies]
+ictl-ui.workspace = true
+ictl-imaging.workspace = true
+ictl-protocol.workspace = true
+ictl-l10n.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
