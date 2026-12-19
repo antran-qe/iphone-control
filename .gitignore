@@ -27,3 +27,6 @@ THIRD_PARTY_LICENSES.html
 
 # macOS Finder metadata
 .DS_Store
+
+# Python bytecode (tests/check_behavior_sync.py and friends)
+__pycache__/

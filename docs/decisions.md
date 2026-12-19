@@ -317,3 +317,17 @@
   - 有实际负面影响：开发者模式检查、日志流、崩溃报告这些诊断功能会失去独立于隧道的通道；大流量操作会和交互挤在同一条连接上，隧道一旦出 bug 影响全部功能；`kept.rs` 的错误分类要重写，回归面很大；而且 `kept.rs` 本身一行也删不掉。
 - **代价**：A 路继续维护隧道外的 `StartService` 路径和 `kept.rs` 的三类错误处理；Web Inspector 继续多一次服务 TLS 握手。
 - **重新评估**：苹果收紧或取消网络 lockdown 的 `StartService`；B 路成为主力路线、A 路只剩 USB 兜底；或者 Web Inspector 的连接耗时成为实际痛点（只单独评估这一项）。
+
+## D29：Android：独立守护进程，不改 iOS 代码，决策层是带同步检查的拷贝（2026-12-19）
+
+- **背景**：要让 Android（真机和模拟器）支持同样的 MCP 工具。iPhone 守护进程（`ictl-daemon` 约 37k 行）正在生产使用，而本仓库是个人 fork，要继续从上游拉 iOS 更新。设计见 [android-support-design](superpowers/specs/2026-12-19-android-support-design.md)。
+- **决定**（用户 2026-12-19 定）：
+  - Android 用独立的守护进程，协议和 MCP 不变（D19：一台设备一个守护进程）；
+  - 不改 iOS 路径（`ictl-daemon`、`ictl-device`、`ictl-wda`、`ictl-ax`、`ictl-sign`、`ictl-unlock`、`ictl-webinspector`、`ictl-video`），CI 的 `ios-boundary` 工作流检查，唯一例外和 `ios-change` 标签见设计文档 5.0；
+  - 新增 `crates/ictl-behavior`，放 iOS 决策层（selector、settle、notes、wait、scroll、target）的**拷贝**；`ios-sources.json` 记录每个原件的哈希，`tests/check_behavior_sync.py` 在原件变了时给警告（CI 里只警告，不挡合入）。
+- **理由**：
+  - 保护正在运行的 iPhone：iOS 代码一行不动，就不会有回归；
+  - 从上游拉 iOS 更新不会冲突，iOS 文件和上游保持一致；
+  - 先试过「把决策层搬出 `ictl-daemon` 让两边共用」：只有一份代码，但要改 iOS 的核心，每次拉上游都会在这些文件上冲突，所以放弃。
+- **代价**：同一套规则有两份，会慢慢不一致；靠同步脚本提醒，不是自动保证。`CHANGED` 之后要有人看 diff，决定是否移植。
+- **重新评估**：Android 稳定后，想把两份合成一份（让 iOS 守护进程也用 `ictl-behavior`）时；或者同步脚本经常报 `CHANGED` 而每次都要手工移植时。
