@@ -157,18 +157,20 @@ mod wait_texts_tests {
 
     #[test]
     fn wait_texts_match_the_ios_daemon() {
-        let t = Duration::from_secs(5);
-        assert_eq!(
-            wait_timeout("OK", false, t, Waited::NotAppeared),
-            "No element containing \"OK\" appeared within 5 s; take a screenshot to look at the screen"
-        );
-        assert_eq!(
-            wait_timeout("OK", false, t, Waited::Present),
-            "\"OK\" did not disappear within 5.0 s; take a screenshot"
-        );
-        assert_eq!(
-            wait_locked(),
-            "The phone locked while waiting, so disappearance can't be confirmed; wait again once it is unlocked"
-        );
+        ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+            let t = Duration::from_secs(5);
+            assert_eq!(
+                wait_timeout("OK", false, t, Waited::NotAppeared),
+                "No element containing \"OK\" appeared within 5 s; take a screenshot to look at the screen"
+            );
+            assert_eq!(
+                wait_timeout("OK", false, t, Waited::Present),
+                "\"OK\" did not disappear within 5.0 s; take a screenshot"
+            );
+            assert_eq!(
+                wait_locked(),
+                "The phone locked while waiting, so disappearance can't be confirmed; wait again once it is unlocked"
+            );
+        });
     }
 }
