@@ -59,12 +59,10 @@ pub(crate) async fn type_text(
     let n = text.chars().count();
     *field_verified = (!text.is_empty()).then_some(false);
     let secure = field.as_ref().is_some_and(|f| f.kind == SECURE);
-    if !text.is_empty() {
-        send_text(dev, field.as_ref(), text).await?;
-    }
+    let by_agent = if text.is_empty() { false } else { send_text(dev, field.as_ref(), text).await? };
     let typed = match &field {
         _ if text.is_empty() => Typed::Ok,
-        Some(f) if !secure => verify_typed(dev, &f.text, text).await,
+        Some(f) if !secure => verify_typed(dev, &f.text, text, by_agent).await,
         // a password field isn't read back; with no text field there is nothing to read
         _ => Typed::Unknown,
     };
@@ -105,9 +103,10 @@ pub(crate) async fn type_text(
 
 /// `text` into `field` (a text field, or `None`: the focus is elsewhere). Through the agent, after what the field
 /// holds; a password field only when empty, in place of it. `input text` when the agent took nothing, or there is no
-/// text field: what may have landed is never sent again
-async fn send_text(dev: &mut Dev, field: Option<&FocusedField>, text: &str) -> Result<(), Failure> {
-    let Some(f) = field else { return type_ascii(dev, text).await };
+/// text field: what may have landed is never sent again. Whether the agent wrote it (`false`: `input text`, at the
+/// cursor). A password field's failure never carries what the agent or the shell said: it may quote the password
+async fn send_text(dev: &mut Dev, field: Option<&FocusedField>, text: &str) -> Result<bool, Failure> {
+    let Some(f) = field else { return type_ascii(dev, text).await.map(|()| false) };
     let secure = f.kind == SECURE;
     if secure && !f.text.is_empty() {
         return Err(Failure::preflight(ictl_l10n::tr!(
@@ -115,15 +114,40 @@ async fn send_text(dev: &mut Dev, field: Option<&FocusedField>, text: &str) -> R
             "The password field already has text and can't be added to; use replace to retype it"
         )));
     }
-    match dev.set_text(&f.id, text, secure).await {
-        Ok(()) => Ok(()),
+    let r = match dev.set_text(&f.id, text, secure).await {
+        Ok(()) => return Ok(true),
         Err(e) if e.action.is_some_and(|a| a.delivery == Delivery::NotSent) => type_ascii(dev, text).await,
+        Err(e) if secure => Err(e),
         Err(e) => Err(may_have_landed(e, |e| {
             ictl_l10n::trf!(
                 "输入文字失败（{e}），文字可能已经输进去了；截图确认，不要直接重试",
                 "Typing the text failed ({e}); the text may have gone in. Check with a screenshot before trying again"
             )
         })),
+    };
+    r.map(|()| false).map_err(|e| if secure { secret_failure(e) } else { e })
+}
+
+/// A password field's failure, without what the agent or the shell said (`Cannot set the element to '…'`, the
+/// `input text` command line), which may quote the password. Its delivery is kept. A refusal before anything was
+/// sent (`Preflight`: not plain ASCII, `%s`) is this crate's own words and is kept as it is
+fn secret_failure(f: Failure) -> Failure {
+    if f.action.is_some_and(|a| a.stage == FailureStage::Preflight) {
+        return f;
+    }
+    let words = match f.action {
+        Some(a) if a.delivery == Delivery::NotSent => ictl_l10n::tr!(
+            "没能把文字写进密码框，什么都没有输入；截图确认后再试",
+            "The text couldn't be put into the password field; nothing was typed. Check with a screenshot and try again"
+        ),
+        _ => ictl_l10n::tr!(
+            "往密码框里写文字失败，文字可能已经进去了；截图确认，不要直接重试",
+            "Writing the password field failed; the text may have gone in. Check with a screenshot before trying again"
+        ),
+    };
+    match f.action {
+        Some(a) => Failure::action(a.delivery, a.stage, words),
+        None => Failure::action(Delivery::Unknown, FailureStage::Reply, words),
     }
 }
 
@@ -153,8 +177,9 @@ fn is_text_field(f: &FocusedField) -> bool {
 }
 
 /// The focused field read back after typing, [`TYPE_READS`] times at most: verified once it holds `text` as added
-/// to what it held (`before`). The iOS daemon's `verify_typed`, its judgments
-async fn verify_typed(dev: &mut Dev, before: &str, text: &str) -> Typed {
+/// to what it held (`before`). The iOS daemon's `verify_typed`, its judgments. `by_agent`: `setText` wrote
+/// `before` + `text` whole, so a field that didn't change didn't take it (no selection can have been typed over)
+async fn verify_typed(dev: &mut Dev, before: &str, text: &str, by_agent: bool) -> Typed {
     let mut now = String::new();
     for attempt in 0..TYPE_READS {
         if attempt > 0 {
@@ -164,15 +189,15 @@ async fn verify_typed(dev: &mut Dev, before: &str, text: &str) -> Typed {
             Ok(Some(f)) if REPLACEABLE.contains(&f.kind.as_str()) => f.text,
             _ => return Typed::Unknown,
         };
-        // `setText` adds at the end; `input text` types at the cursor
-        if now.ends_with(text) || newly_typed(before, &now, text) {
+        // `setText` adds at the end, `input text` at the cursor: either way `text` is put in what was there
+        if newly_typed(before, &now, text) {
             return Typed::Ok;
         }
-        if bare(&now).ends_with(&bare(text)) && !bare(text).is_empty() {
+        if typed_but_whitespace(before, &now, text) {
             // the visible text arrived, but the field can't confirm the whitespace it was sent with
             return Typed::Unknown;
         }
-        if now.contains(text) && (now == before || !now.starts_with(before)) {
+        if now.contains(text) && ((now == before && !by_agent) || !now.starts_with(before)) {
             // a selection replaced can't be told apart from the text having been there (iOS)
             return Typed::Unknown;
         }
@@ -196,6 +221,13 @@ fn newly_typed(before: &str, now: &str, text: &str) -> bool {
     } else {
         inserted(before, now, text)
     }
+}
+
+/// The text arrived, but not the whitespace it was sent with: [`newly_typed`] with all whitespace left out. Copy of
+/// the iOS daemon's `typed_but_whitespace`
+fn typed_but_whitespace(before: &str, now: &str, text: &str) -> bool {
+    let text = bare(text);
+    !text.is_empty() && newly_typed(&bare(before), &bare(now), &text)
 }
 
 /// `s` without its whitespace
@@ -320,16 +352,22 @@ async fn replace_secure(
     submit: bool,
 ) -> Result<(String, Delivery, bool), Failure> {
     let not_submitted = if submit { ictl_l10n::tr!("，没有按回车", ", Return not pressed") } else { "" };
-    dev.set_text(&field.id, text, true).await.map_err(|e| {
-        if e.action.is_some_and(|a| a.delivery == Delivery::NotSent) {
-            return e;
-        }
-        may_have_landed(e, |e| {
+    // what the agent says may quote the password: never passed on
+    dev.set_text(&field.id, text, true).await.map_err(|e| match e.action {
+        Some(a) if a.delivery == Delivery::NotSent => Failure::action(
+            a.delivery,
+            a.stage,
+            ictl_l10n::tr!(
+                "没能替换密码框里的文字，什么都没有改；截图确认后再试",
+                "The password field couldn't be replaced; nothing was changed. Check with a screenshot and try again"
+            ),
+        ),
+        _ => may_have_landed(e, |_| {
             ictl_l10n::trf!(
-                "替换文字失败（{e}）{not_submitted}；输入框可能已经改了，截图确认",
-                "Replacing the text failed ({e}){not_submitted}; the field may have changed, check with a screenshot"
+                "替换密码框里的文字失败{not_submitted}；输入框可能已经改了，截图确认",
+                "Replacing the password field's text failed{not_submitted}; the field may have changed, check with a screenshot"
             )
-        })
+        }),
     })?;
     let note = ictl_l10n::tr!(
         "(无法读回输入框，请查看屏幕确认)",

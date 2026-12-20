@@ -290,3 +290,74 @@ async fn replace_failure_keeps_its_delivery() {
     );
     assert_eq!(r.ops().await, [r#"set_text(f1, "new", true)"#]);
 }
+
+/// What the agent answers to a failed `setText` quotes the text (appium-uiautomator2-server's `SendKeysToElement`)
+const ECHOING: &str =
+    "UiAutomator2 answered 500: Cannot set the element to 's3cret'. Did you interact with the correct element?";
+
+/// Review D9 #1: a password field's failure never passes on what the agent or the shell said, which quotes the
+/// password; its delivery is kept
+#[tokio::test]
+async fn a_password_is_never_echoed_from_an_agent_error() {
+    let unknown = || Failure::action(Delivery::Unknown, FailureStage::Reply, ECHOING);
+    let landed = Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Reply });
+
+    // R21: typing into an empty password field
+    let r = rig(device().with_focused([field("SecureTextField", "")]).fail_op("set_text", unknown())).await;
+    let (message, failure) = error(call(&r, type_text("s3cret", true)).await);
+    assert!(!message.contains("s3cret"), "{message}");
+    assert_eq!(
+        (message.as_str(), failure),
+        (
+            "Writing the password field failed; the text may have gone in. Check with a screenshot before trying again",
+            landed
+        )
+    );
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#], "not typed again, no Return");
+
+    // R22: replacing a password field
+    let r = rig(device().with_focused([field("SecureTextField", "•••")]).fail_op("set_text", unknown())).await;
+    let (message, failure) = error(call(&r, replace("s3cret", true)).await);
+    assert!(!message.contains("s3cret"), "{message}");
+    assert_eq!(
+        (message.as_str(), failure),
+        (
+            "Replacing the password field's text failed, Return not pressed; the field may have changed, check with a screenshot",
+            landed
+        )
+    );
+
+    // the agent took nothing, and `input text` (whose command line holds the password) failed
+    let gone = Failure::action(Delivery::NotSent, FailureStage::Connect, "the agent is gone");
+    let shell =
+        Failure::action(Delivery::Unknown, FailureStage::Reply, "The command `input text 's3cret'` did not complete");
+    let r = rig(device()
+        .with_focused([field("SecureTextField", "")])
+        .fail_op("set_text", gone)
+        .fail_op("input_text_ascii", shell))
+    .await;
+    let (message, failure) = error(call(&r, type_text("s3cret", false)).await);
+    assert!(!message.contains("s3cret"), "{message}");
+    assert_eq!(failure, landed);
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#, r#"input_text_ascii("s3cret")"#]);
+
+    // replacing, the agent took nothing: said without its words
+    let gone = Failure::action(Delivery::NotSent, FailureStage::Connect, ECHOING);
+    let r = rig(device().with_focused([field("SecureTextField", "")]).fail_op("set_text", gone)).await;
+    let (message, failure) = error(call(&r, replace("s3cret", false)).await);
+    assert!(!message.contains("s3cret"), "{message}");
+    assert_eq!(failure, Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect }));
+}
+
+/// Review D9 #2 (R24): a field that didn't change isn't verified, even when it already ends with the text: the
+/// agent wrote what it held plus the text, so nothing went in. No Return
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_field_is_not_verified() {
+    for (before, typed) in [("12345", "5"), ("a b", "ab")] {
+        let r = rig(device().with_focused([field("TextField", before)])).await;
+        let (message, failure) = error(call(&r, type_text(typed, true)).await);
+        assert_eq!(failure, READBACK, "{message}");
+        assert!(message.contains("Return not pressed"), "{message}");
+        assert_eq!(r.ops().await, [format!("set_text(f1, {typed:?}, false)")], "no Return");
+    }
+}
