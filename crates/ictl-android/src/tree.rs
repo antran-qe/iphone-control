@@ -41,6 +41,12 @@
 //! leave only its inner keys and buttons to cover the app, with gaps between them, so such a
 //! window gets slabs that tile it, each small enough to block. A slab carries the window's package
 //! as label and name: a blocked tap names it, and `Tree::of` does not list it.
+//!
+//! No window node has a name, or `Tree::of` would list the window, and a search for "shop" or
+//! "latin" would find the app or the keyboard by its package. A keyboard, popover or alert is
+//! still named by its package where it covers a tap: its first child is a tag, a node without
+//! size that carries the package, and `Tree::of` names a blocker without text by the first text
+//! under it. An alert has a label, its first text (its package when it has none), and is listed.
 
 mod hierarchy;
 mod kind;
@@ -217,21 +223,38 @@ fn window(root: &AndroidNode, kind: Kind, ctx: &MapCtx) -> Node {
         _ if system_ui => Text::All,
         _ => Text::NotSystemUi,
     };
-    // An alert is named by its first text, as iOS names it by its title: the title of an
-    // AlertDialog, the question of a permission prompt.
+    let package = root.package.trim();
+    // An alert is labelled with its first text, as iOS labels it with its title: the title of an
+    // AlertDialog, the question of a permission prompt. One without any text has only its package
+    // to say what it is, in its note and when it covers a tap.
     let label = match kind {
-        Kind::Alert => root.nodes().filter(|n| text.keeps(n)).map(label).find(|l| !l.is_empty()).unwrap_or_default(),
+        Kind::Alert => root
+            .nodes()
+            .filter(|n| text.keeps(n))
+            .map(label)
+            .find(|l| !l.is_empty())
+            .unwrap_or_else(|| package.to_owned()),
         _ => String::new(),
     };
-    // The package is the window's name: a covered element says what covers it (the keyboard's
-    // first text is a button of its toolbar), and the keyboard or a popover is listed.
-    let name = if kind == Kind::Bar { String::new() } else { root.package.trim().to_owned() };
+    // No window has a name: `Tree::of` would list it, and a search for a piece of its package
+    // would find it. A keyboard, popover or alert still says what it is when it covers a tap, by
+    // its tag and its slabs.
     let mut children = match kind {
-        Kind::Keyboard | Kind::Popover | Kind::Alert => slabs(frame, screen, &root.package),
+        Kind::Keyboard | Kind::Popover | Kind::Alert => {
+            tag(package).into_iter().chain(slabs(frame, screen, package)).collect()
+        }
         Kind::App | Kind::Bar => Vec::new(),
     };
     children.push(node(root, ctx.display, text));
-    Node { kind: kind.name().into(), label, name, value: String::new(), frame, children }
+    Node { kind: kind.name().into(), label, name: String::new(), value: String::new(), frame, children }
+}
+
+/// A node that names its window and is nothing else: `Tree::of` names a blocker without text by
+/// the first text under it, which is this, so a tap the window covers names the package (the
+/// keyboard's own first text is a key or a button of its toolbar). It has no size, so it is not
+/// on screen: never listed, never in the way.
+fn tag(package: &str) -> Option<Node> {
+    (!package.is_empty()).then(|| Node { kind: "Other".into(), label: package.to_owned(), ..Node::default() })
 }
 
 /// Which texts of a window are kept.

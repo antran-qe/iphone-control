@@ -12,7 +12,7 @@
 
 use ictl_android::display::Display;
 use ictl_android::tree::{self, MapCtx};
-use ictl_ui::{Element, Node, Source, TapPoint, Tree};
+use ictl_ui::{Element, Node, Selector, Source, TapPoint, Tree};
 use serde_json::Value;
 
 /// What C9's OEM profiles will own; enough for the emulator.
@@ -412,12 +412,111 @@ fn frames_are_dp() {
 fn button_under_keyboard_is_covered() {
     let tree = fixture_tree("keyboard-up");
     match tree.tap_point(only(&tree, UNDER_KEYBOARD)) {
-        // The keyboard window is named by its package (cut short to 20 characters).
+        // The keyboard is named by its package where it covers a tap (cut short to 20 characters).
         TapPoint::Covered { by } => assert!(by.starts_with("com.google.android.i"), "{by}"),
         other => panic!("{other:?}"),
     }
     // Above the keyboard nothing is in the way.
     assert!(matches!(tree.tap_point(only(&tree, "On-body detection")), TapPoint::Center(_)));
+}
+
+/// A window is no element: a search for a piece of its package would find it, and a tap by name
+/// would press the middle of the window.
+#[test]
+fn no_element_is_named_by_a_package() {
+    for name in ALL {
+        let f = fixture(name);
+        let packages: Vec<String> =
+            tree::parse_hierarchy(&f.xml).unwrap().iter().map(|w| w.package.trim().to_owned()).collect();
+        for e in &tree_of(&f.xml, &f.display, f.ime.as_deref()).elements {
+            for s in [&e.label, &e.name, &e.value] {
+                assert!(!packages.contains(s), "{name}: {} is named by a package", e.describe());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_app_window_that_stops_above_the_navigation_bar_is_not_found_by_its_package() {
+    // Not the whole screen, so `Tree::of` would list the window if it had a name.
+    let xml = hierarchy(&[window(
+        "com.example.shop",
+        "[0,0][1080,2290]",
+        r#"<android.widget.Button package="com.example.shop" class="android.widget.Button" text="Shop now" bounds="[100,1000][980,1100]" />"#,
+    )]);
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    let found = ictl_ui::find_matching(&tree.elements, Selector::text("shop"));
+    assert_eq!(found.iter().map(|e| e.describe_text()).collect::<Vec<_>>(), [r#"Button "Shop now""#]);
+    assert!(matches!(tree.tap_point(found[0]), TapPoint::Center(_)));
+    assert_eq!(ictl_ui::find_shown(&tree.elements, "shop").len(), 1, "a wait for it sees the button only");
+}
+
+#[test]
+fn the_keyboard_is_not_found_by_its_package_and_still_names_what_it_covers() {
+    let tree = fixture_tree("keyboard-up");
+    for part in ["latin", "inputmethod", IME] {
+        let found = ictl_ui::find_matching(&tree.elements, Selector::text(part));
+        assert!(found.is_empty(), "{part}: {:?}", found.iter().map(|e| e.describe()).collect::<Vec<_>>());
+    }
+    match tree.tap_point(only(&tree, UNDER_KEYBOARD)) {
+        TapPoint::Covered { by } => assert!(by.starts_with("com.google.android.i"), "{by}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A button of the app at `[300,1000][780,1100]`, under `over`, listed on top.
+fn app_under(over: String) -> String {
+    hierarchy(&[
+        over,
+        window(
+            "com.example.app",
+            "[0,0][1080,2424]",
+            r#"<android.widget.Button package="com.example.app" class="android.widget.Button" text="Under" bounds="[300,1000][780,1100]" />"#,
+        ),
+    ])
+}
+
+fn covered_by(tree: &Tree, text: &str) -> String {
+    match tree.tap_point(only(tree, text)) {
+        TapPoint::Covered { by } => by,
+        other => panic!("{text}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_small_window_over_the_app_is_named_by_its_package_without_being_listed() {
+    // A floating keyboard, too small for slabs, whose first text is a key.
+    let keys = r#"<android.widget.FrameLayout package="com.google.android.inputmethod.latin" class="android.widget.FrameLayout" content-desc="q" clickable="true" bounds="[200,900][300,960]" />"#;
+    let xml = app_under(window(IME, "[200,900][880,1200]", keys));
+    let source = source_of(&xml, &emulator(), Some(IME));
+    assert_eq!(window_kinds(&source), ["Window", "Keyboard"]);
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    assert!(covered_by(&tree, "Under").starts_with("com.google.android.i"), "not by its first key");
+    assert!(ictl_ui::find(&tree.elements, "latin").is_empty());
+
+    // A popover of a package without a dot (no dialog package here): named all the same.
+    let menu = r#"<android.widget.TextView package="android" class="android.widget.TextView" text="Choose" bounds="[200,900][880,960]" />"#;
+    let xml = app_under(window("android", "[200,900][880,1200]", menu));
+    let display = emulator();
+    let ctx = MapCtx { display: &display, ime_package: Some(IME), dialog_packages: &[] };
+    assert_eq!(window_kinds(&tree::to_source(&xml, &ctx).unwrap()), ["Window", "Popover"]);
+    let tree = tree::to_tree(&xml, &ctx).unwrap();
+    assert_eq!(covered_by(&tree, "Under"), "android");
+    assert!(ictl_ui::find(&tree.elements, "android").is_empty(), "{:?}", tree.elements);
+    assert!(matches!(tree.tap_point(only(&tree, "Choose")), TapPoint::Center(_)));
+}
+
+#[test]
+fn an_alert_without_text_is_named_by_its_package() {
+    // Nothing else says what it is: the note and a blocked tap name the package.
+    const PERMISSIONS: &str = "com.google.android.permissioncontroller";
+    let image = r#"<android.widget.ImageView package="com.google.android.permissioncontroller" class="android.widget.ImageView" bounds="[250,950][830,1150]" />"#;
+    let xml = app_under(window(PERMISSIONS, "[200,900][880,1200]", image));
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    let alert = tree.alert().expect("an alert");
+    assert_eq!((alert.label.as_str(), alert.name.as_str()), (PERMISSIONS, ""));
+    assert!(ictl_behavior::notes::alert_note(&tree).contains(PERMISSIONS));
+    assert!(covered_by(&tree, "Under").starts_with("com.google.android.p"));
 }
 
 #[test]
@@ -487,6 +586,16 @@ fn alert_listed_before_the_app_still_covers() {
     assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Delete?"));
 }
 
+/// The slabs of a window node: the `Other` nodes under it that hold nothing and have a size (its
+/// tag has none).
+fn slabs(window: &Node) -> Vec<&Node> {
+    window
+        .children
+        .iter()
+        .filter(|c| c.kind == "Other" && c.children.is_empty() && c.frame.w * c.frame.h > 0.0)
+        .collect()
+}
+
 #[test]
 fn a_large_alert_blocks_between_its_buttons() {
     const PERMISSIONS: &str = "com.google.android.permissioncontroller";
@@ -507,7 +616,7 @@ fn a_large_alert_blocks_between_its_buttons() {
     ]);
     let source = source_of(&xml, &emulator(), Some(IME));
     let alert = &source.roots[0].children[1];
-    let slabs: Vec<_> = alert.children.iter().filter(|c| c.kind == "Other" && c.children.is_empty()).collect();
+    let slabs = slabs(alert);
     assert_eq!(slabs.len(), 2, "{:?}", alert.children);
     let screen = emulator().screen();
     for s in &slabs {
@@ -787,8 +896,7 @@ fn landscape_keyboard_covers_what_is_under_it() {
     assert!(screen.width > screen.height, "{screen:?}");
     let source = source_of(&f.xml, &f.display, f.ime.as_deref());
     assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Keyboard"]);
-    let slabs = source.roots[0].children[2].children.iter().filter(|c| c.kind == "Other" && c.children.is_empty());
-    assert!(slabs.count() >= 2, "the keyboard window is tiled with slabs");
+    assert!(slabs(&source.roots[0].children[2]).len() >= 2, "the keyboard window is tiled with slabs");
     let keyboard = source.roots[0].children[2].frame;
     assert!(keyboard.w * keyboard.h > screen.width * screen.height * 0.5, "too big to be a blocker itself");
     let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
