@@ -1,10 +1,13 @@
 //! The tools a request runs on the device, with the device lock held ([`crate::dispatch`] picks one): the status and
 //! the screenshot here, the element tree's tools in [`observe`], the system alert in [`alert`], taps and swipes in
-//! [`gesture`], typing in [`text`]. The iOS daemon's `ictl-daemon/src/tools/`, their words; the loops they share
-//! with it are `ictl_behavior::run`'s.
+//! [`gesture`], typing in [`text`], the buttons in [`keys`], the apps in [`apps`] (whose install and uninstall run
+//! without the lock). The iOS daemon's `ictl-daemon/src/tools/`, their words; the loops they share with it are
+//! `ictl_behavior::run`'s.
 
 pub(crate) mod alert;
+pub(crate) mod apps;
 pub(crate) mod gesture;
+pub(crate) mod keys;
 pub(crate) mod observe;
 pub(crate) mod text;
 
@@ -41,6 +44,14 @@ pub(crate) fn device(g: &mut Inner) -> Result<&mut Dev, Failure> {
 pub(crate) fn parts(g: &mut Inner) -> Result<(&mut Dev, &mut Caches), Failure> {
     let why = agent_unavailable(&g.state);
     g.surface_and_cache().ok_or_else(|| Failure::preflight(why))
+}
+
+/// The maker's profile of the device controlled ([`oem::detect`]); the generic one without a device
+pub(crate) fn profile(g: &Inner) -> &'static oem::OemProfile {
+    match &g.current {
+        Some(c) => oem::detect(&c.props),
+        None => oem::detect(&BTreeMap::new()),
+    }
 }
 
 /// The status for people and agents, and the same as data for programs: the daemon's line first, then, with the
@@ -212,7 +223,9 @@ fn encode(jpeg: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod apps;
     mod gesture;
+    mod keys;
     mod observe;
     mod text;
 }

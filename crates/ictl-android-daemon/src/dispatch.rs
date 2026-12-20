@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, MutexGuard, oneshot};
 use crate::core::{CallCtx, Daemon, Inner, MAX_GESTURE_SECONDS, MAX_WAIT_MS, STALE, describe_state};
 use crate::scope::Gated;
 use crate::tools::gesture::{self, Stroke};
-use crate::tools::{self, alert, observe, text};
+use crate::tools::{self, alert, apps, keys, observe, text};
 use crate::unlock::with_unlock_note;
 
 /// The caller's going away ([`CallCtx::gone`])
@@ -94,7 +94,7 @@ impl Daemon {
 
     /// [`Self::handle`] once the tasks let the request through: the device lock, the checks under it, the tool
     async fn handle_admitted(
-        &self,
+        self: &Arc<Self>,
         req: Request,
         mut queued_at: Instant,
         received: u64,
@@ -102,6 +102,9 @@ impl Daemon {
         admission: &ictl_tasks::Admission,
         unknown_approved: bool,
     ) -> Response {
+        if matches!(req, Request::InstallApp { .. } | Request::UninstallApp { .. }) {
+            return Box::pin(self.handle_apart(req, queued_at, received, ctx, admission)).await;
+        }
         // a check the page repeats anyway: only while nothing else wants the device
         let background = ctx.background
             && matches!(
@@ -289,6 +292,23 @@ impl Daemon {
                     t
                 })
             }
+            Request::PressButton { ref button } => keys::press_button(g, button, watched).await.map(|(t, alert)| {
+                outcome.alert_reported = alert;
+                t
+            }),
+            Request::ListApps { include_system } => apps::list_apps(g, include_system).await.map(|(t, apps)| {
+                data = Some(apps);
+                t
+            }),
+            Request::LaunchApp { ref app } => apps::launch_app(g, app).await.map(|(t, alert)| {
+                outcome.alert_reported = alert;
+                t
+            }),
+            Request::TerminateApp { ref app } => apps::terminate_app(g, app).await,
+            Request::OpenUrl { ref url } => apps::open_url(g, url).await.map(|(t, alert)| {
+                outcome.alert_reported = alert;
+                t
+            }),
             _ => Err(Failure::preflight(ictl_l10n::tr!(
                 "安卓守护进程还不支持这个请求",
                 "The Android daemon doesn't serve this request yet"
@@ -296,6 +316,72 @@ impl Daemon {
         };
         let r = r.map_or_else(failure_response, |t| Response::text_data(t, outcome, data));
         with_unlock_note(r, g.unlock.took.take())
+    }
+
+    /// Install and uninstall, whose work doesn't hold the device lock (the iOS daemon's `Lane::Install` and
+    /// `Lane::Apart`): the lock for the checks made under it and what is looked up (the package to uninstall), let go;
+    /// the task's admission checked again, as the look-up took time; then the work, on the connection checked
+    async fn handle_apart(
+        self: &Arc<Self>,
+        req: Request,
+        mut queued_at: Instant,
+        received: u64,
+        mut ctx: CallCtx,
+        admission: &ictl_tasks::Admission,
+    ) -> Response {
+        if let Request::InstallApp { path } = &req
+            && let Some(e) = apps::missing_apk(path)
+        {
+            return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        let (remote, conn, package, device) = loop {
+            let mut g =
+                match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
+                    Ok(g) => g,
+                    Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                };
+            if let Err(r) = admit(&req, queued_at, &ctx, g.current.as_ref().map(|c| c.info.udid.as_str())) {
+                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            if let Err(r) = self.check_attachment(&req, &g, received, ctx.expect_endpoint.as_deref()) {
+                return r;
+            }
+            let (remote, conn) = match self.remote(&mut g) {
+                Ok(r) => r,
+                Err(f) => return failure_response(f),
+            };
+            let package = match &req {
+                Request::UninstallApp { app } => match apps::uninstall_target(&mut g, app).await {
+                    Ok(p) => Some(p),
+                    Err(f) => return failure_response(f),
+                },
+                _ => None,
+            };
+            let device = response_device(&g);
+            drop(g);
+            match self.preflight_task_check(&req, admission, &mut ctx.gone) {
+                TaskCheck::Admitted => break (remote, conn, package, device),
+                TaskCheck::Refused(r) => return r,
+                TaskCheck::Retry => {}
+                TaskCheck::Wait(t) => {
+                    if let Err(r) = t.wait_running(&mut ctx.gone).await {
+                        return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                    }
+                    queued_at = Instant::now();
+                }
+            }
+        };
+        let mut outcome = Outcome::default();
+        let r = match (&req, package) {
+            (Request::InstallApp { path }, _) => self.install_app(remote, conn, path).await.map(|(t, alert)| {
+                outcome.alert_reported = alert;
+                t
+            }),
+            (_, Some(package)) => self.uninstall_app(remote, conn, &package).await,
+            _ => unreachable!("an uninstall has its package"),
+        };
+        self.record_action();
+        r.map_or_else(failure_response, |t| Response::text_data(t, outcome, None)).with_device(device)
     }
 
     /// A request on another connection to the device than the one its caller saw (`endpoint`), or an action that
@@ -591,6 +677,14 @@ pub(crate) fn button_keycode(name: &str) -> Option<u32> {
     })
 }
 
+/// A button [`button_keycode`] doesn't know
+pub(crate) fn bad_button() -> &'static str {
+    ictl_l10n::tr!(
+        "button 只能是 home / back / recents / volume_up / volume_down / lock",
+        "button must be home / back / recents / volume_up / volume_down / lock"
+    )
+}
+
 /// The arguments, checked without the device: the iOS daemon's limits and words (`ictl-daemon/src/core/dispatch.rs`
 /// `check_request`); Android's own buttons
 pub(crate) fn check_request(req: &Request) -> Result<(), String> {
@@ -652,13 +746,7 @@ pub(crate) fn check_request(req: &Request) -> Result<(), String> {
                 MAX_SEQUENCE_POINTS
             ));
         }
-        Request::PressButton { button } if button_keycode(button).is_none() => {
-            return Err(ictl_l10n::tr!(
-                "button 只能是 home / back / recents / volume_up / volume_down / lock",
-                "button must be home / back / recents / volume_up / volume_down / lock"
-            )
-            .into());
-        }
+        Request::PressButton { button } if button_keycode(button).is_none() => return Err(bad_button().into()),
         Request::AppLogs { since_secs, limit, .. } if *since_secs > 3600 || *limit == 0 || *limit > 1000 => {
             return Err(ictl_l10n::tr!(
                 "since 最多 3600 秒,limit 要在 1 到 1000 之间",

@@ -5,23 +5,19 @@
 //! back from elsewhere, the notification shade and the lock screen are no other app.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use ictl_android::oem;
-use ictl_android::ops::AndroidOps;
 use ictl_behavior::Surface;
 use ictl_protocol::{Request, Response, TaskOpened};
 use ictl_tasks::{Admission, Check, Target, Task, scope_check};
 use tokio::sync::MutexGuard;
 
-use crate::apps::{self, LIST_PACKAGES};
 use crate::core::{Daemon, Inner};
-use crate::dispatch::{Gone, Waiting, acquire, agent_unavailable};
+use crate::dispatch::{Gone, Waiting, acquire};
+use crate::tools;
 
 /// The notification shade, the lock screen and the bars
 pub(crate) const SYSTEM_UI: &str = "com.android.systemui";
-/// `pm` is quick; this only stops a frozen device from holding the lock
-const PM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// What [`Daemon::scope_gate`] found: whether the user was asked, and whether what they allowed was an action on a
 /// screen whose app is unknown (it doesn't join the scope, so [`Daemon::scope_recheck`] needs to know)
@@ -75,23 +71,10 @@ impl Daemon {
         Ok(out)
     }
 
-    /// The package `app` names ([`apps::resolve_app`]): a package id as it is; any other name among the packages
-    /// installed, read from the device
+    /// The package `app` names ([`crate::apps::resolve_app`]): a package id as it is; any other name among the
+    /// packages installed, kept or read from the device ([`tools::apps::resolve`])
     pub(crate) async fn resolve_app(&self, g: &mut Inner, app: &str) -> Result<String, String> {
-        if apps::looks_like_package(app) {
-            return Ok(app.to_owned());
-        }
-        let why = agent_unavailable(&g.state);
-        let dev = g.surface().ok_or(why)?;
-        let out = dev.shell(LIST_PACKAGES, PM_TIMEOUT).await.map_err(|e| e.message)?;
-        if out.code != 0 {
-            return Err(ictl_l10n::trf!(
-                "读不到已安装的 App：`{LIST_PACKAGES}` 以 {} 退出",
-                "Cannot read the installed apps: `{LIST_PACKAGES}` exited with {}",
-                out.code
-            ));
-        }
-        apps::resolve_app(&apps::parse_packages(&out.text()), app)
+        tools::apps::resolve(g, app).await.map_err(|f| f.message)
     }
 
     /// What an action of a task touches, then [`Task::check_scope`]. A destructive action ([`Check::Always`]) asks

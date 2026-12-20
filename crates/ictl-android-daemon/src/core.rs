@@ -16,6 +16,7 @@ use ictl_protocol::{DaemonSnapshot, DeviceInfo, DeviceState, InstanceIdentity};
 use ictl_tasks::Tasks;
 use tokio::sync::{Mutex, Notify, watch};
 
+use crate::apps::Installed;
 use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
 use crate::state::{self, Saved};
@@ -97,6 +98,8 @@ pub(crate) struct Inner {
     pub(crate) cache: Caches,
     /// What is known of the lock screen ([`crate::unlock`]); forgotten with the device
     pub(crate) unlock: Unlock,
+    /// The packages installed ([`crate::tools::apps::installed`]); forgotten with the device
+    pub(crate) apps: Installed,
 }
 
 pub struct Daemon {
@@ -123,6 +126,11 @@ pub struct Daemon {
     /// Counts the connections to a device: one more each time the device controlled, or the way it is reached,
     /// changes. A request that arrived on one isn't carried out on the next ([`Daemon::endpoint_id`])
     pub(crate) attachment: AtomicU64,
+    /// Held by the install running: installs queue among themselves (an APK goes to the same place on the device)
+    pub(crate) installing: Arc<Mutex<()>>,
+    /// What install and uninstall reach in this crate's tests ([`crate::tools::apps::Remote`])
+    #[cfg(test)]
+    pub(crate) fake_remote: Arc<crate::tools::apps::FakeRemote>,
 }
 
 impl Daemon {
@@ -170,6 +178,7 @@ impl Daemon {
                 agent: Supervisor::default(),
                 cache: Caches::default(),
                 unlock: Unlock::default(),
+                apps: Installed::default(),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
@@ -181,6 +190,9 @@ impl Daemon {
             give_way: Notify::new(),
             last_action: std::sync::Mutex::new(None),
             attachment: AtomicU64::new(0),
+            installing: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            fake_remote: Arc::default(),
         })
     }
 
@@ -227,6 +239,7 @@ impl Daemon {
             self.attachment.fetch_add(1, Ordering::SeqCst);
             g.cache = Caches::default();
             g.unlock = Unlock::default();
+            g.apps = Installed::default();
             // a task on this device (back after a while away, too) looks again; one on another ends ([`Self::publish`])
             if let Some(next) = &next {
                 self.tasks.connection_changed(&next.info.udid);

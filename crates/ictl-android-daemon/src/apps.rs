@@ -3,6 +3,24 @@
 
 /// What lists the installed packages, one `package:<id>` line each
 pub const LIST_PACKAGES: &str = "pm list packages";
+/// [`LIST_PACKAGES`] without the system's own: the packages installed by the user (`-3`, third-party)
+pub const LIST_THIRD_PARTY: &str = "pm list packages -3";
+
+/// The installed packages read so far ([`crate::core::Inner::apps`]), sorted: read again after an install or an
+/// uninstall, and forgotten with the device
+#[derive(Debug, Default)]
+pub(crate) struct Installed {
+    /// [`LIST_THIRD_PARTY`]'s
+    pub(crate) user: Option<Vec<String>>,
+    /// [`LIST_PACKAGES`]'s
+    pub(crate) all: Option<Vec<String>>,
+}
+
+/// Whether `id` may go into a line of the device's shell as it is: a package id's letters, digits, dots and
+/// underscores, nothing else
+pub fn is_package_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+}
 
 /// Whether `app` is written as a package id (a dot and no space), as the iOS daemon takes a bundle id
 /// (`ictl-device/src/apps.rs` `looks_like_bundle_id`): taken as it is, installed or not
@@ -43,6 +61,35 @@ pub fn resolve_app(installed: &[String], app: &str) -> Result<String, String> {
     }
 }
 
+/// The package to uninstall for `app`: an installed package id, in any case (spelled as installed). Uninstalling
+/// deletes the app's data, so unlike launching a part of an id isn't enough: anything else is refused, naming the
+/// packages that hold it. The iOS daemon's `uninstall_target` (`ictl-daemon/src/devtools.rs`), its words, with the
+/// package id for the bundle ID and the name
+pub fn uninstall_target(installed: &[String], app: &str) -> Result<String, String> {
+    let app = app.trim();
+    if app.is_empty() {
+        return Err(ictl_l10n::tr!("app 不能为空", "app can't be empty").into());
+    }
+    if let Some(p) = installed.iter().find(|p| p.eq_ignore_ascii_case(app)) {
+        return Ok(p.clone());
+    }
+    let needle = app.to_lowercase();
+    let similar: Vec<&str> =
+        installed.iter().filter(|p| p.to_lowercase().contains(&needle)).take(5).map(String::as_str).collect();
+    Err(if similar.is_empty() {
+        ictl_l10n::trf!(
+            "没有装 \"{app}\"(卸载要用完整的包名),用 iphone_list_apps 查看",
+            "\"{app}\" is not installed (uninstalling needs the full package id); see iphone_list_apps"
+        )
+    } else {
+        ictl_l10n::trf!(
+            "没有包名正好是 \"{app}\" 的 App,没有卸载;卸载要用完整的包名。相近的:\n{}",
+            "No app is named exactly \"{app}\", nothing uninstalled; uninstalling needs the full package id. Similar:\n{}",
+            similar.join("\n")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +126,36 @@ mod tests {
             "Several apps have \"google\" in their package id: com.google.android.youtube, \
              com.google.android.apps.maps; use the full package id"
         );
+    }
+
+    #[test]
+    fn uninstall_needs_the_whole_package_id() {
+        let installed = parse_packages("package:com.example.notes\npackage:com.example.notes.pro\npackage:com.a\n");
+        let target = |app: &str| en(|| uninstall_target(&installed, app));
+        assert_eq!(target("COM.Example.Notes"), Ok("com.example.notes".into()));
+        assert_eq!(target(" com.a "), Ok("com.a".into()));
+        assert_eq!(target(""), Err("app can't be empty".into()));
+        assert_eq!(target("  "), Err("app can't be empty".into()));
+        assert_eq!(
+            target("notes"),
+            Err("No app is named exactly \"notes\", nothing uninstalled; uninstalling needs the full package id. \
+                 Similar:\ncom.example.notes\ncom.example.notes.pro"
+                .into())
+        );
+        assert_eq!(
+            target("com.other"),
+            Err("\"com.other\" is not installed (uninstalling needs the full package id); see iphone_list_apps".into())
+        );
+    }
+
+    #[test]
+    fn a_package_id_is_safe_in_a_shell_line() {
+        for ok in ["com.android.chrome", "io.appium.uiautomator2.server.test", "a_b.C9"] {
+            assert!(is_package_id(ok), "{ok}");
+        }
+        for bad in ["", "com.x;reboot", "com.x y", "com.x'", "com.x$(id)", "com/x", "com.x\n", "com.x&"] {
+            assert!(!is_package_id(bad), "{bad:?}");
+        }
     }
 
     #[test]
