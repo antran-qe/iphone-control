@@ -1,5 +1,5 @@
-//! The daemon's shared state, how a request is answered, and the supervision round that finds the device (the
-//! agent's supervision is in [`crate::supervise`]).
+//! The daemon's shared state and the supervision round that finds the device (the agent's supervision is in
+//! [`crate::supervise`], how a request is answered in `dispatch.rs`).
 //!
 //! [`Daemon`] is shared (`Arc`) by every connection. What concerns the device is behind one async lock (`Inner`):
 //! requests that act on it take turns. The snapshot `Request::Daemon` returns is kept apart, so it is answered
@@ -7,24 +7,59 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use ictl_android::identity::{Device, DeviceId};
-use ictl_protocol::{
-    DaemonSnapshot, Data, DeviceInfo, DeviceState, InstanceIdentity, Outcome, Request, Response, StatusData,
-};
+use ictl_behavior::Caches;
+use ictl_protocol::{DaemonSnapshot, DeviceInfo, DeviceState, InstanceIdentity, StatusData};
+use ictl_tasks::Tasks;
 use tokio::sync::{Mutex, Notify, watch};
 
 use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
 use crate::state::{self, Saved};
-use crate::supervise::{self, Launch, Supervisor};
+use crate::supervise::{self, Conn, Launch, Supervisor};
 use crate::{Config, registry};
 
 pub use crate::supervise::TICK;
 /// Rounds in a row the device list can't be had before the device counts as gone (adb restarting is a blip), as the
 /// iOS daemon's `LIST_ERRORS_OFFLINE`
 const LIST_ERRORS_OFFLINE: u32 = 3;
+/// An action that waited in the queue longer than this is dropped (the iOS daemon's `STALE`)
+pub const STALE: Duration = Duration::from_secs(30);
+/// The longest long press or swipe, in seconds (the iOS daemon's `MAX_GESTURE_SECONDS`)
+pub const MAX_GESTURE_SECONDS: f64 = 10.0;
+/// The longest wait for the screen to settle or an element to show, in ms: it holds the device lock (the iOS
+/// daemon's `MAX_WAIT_MS`)
+pub const MAX_WAIT_MS: u64 = 30_000;
+
+/// What comes with one request (the request's options in [`ictl_protocol::RequestEnvelope`]), as the iOS daemon's
+/// `CallCtx` (`ictl-daemon/src/core.rs`)
+#[derive(Default)]
+pub struct CallCtx {
+    /// Fires when the caller goes away. A request still waiting for the device isn't carried out; one already
+    /// running is finished
+    pub gone: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Not carried out unless this device is the one controlled
+    pub expect_udid: Option<String>,
+    /// The connection to the device ([`DaemonSnapshot::endpoint_id`]) the caller saw: not carried out on another
+    pub expect_endpoint: Option<String>,
+    /// The display a coordinate was measured on
+    pub expect_view: Option<String>,
+    /// The token of the task this request belongs to ([`ictl_protocol::RequestMeta::task`])
+    pub task: Option<String>,
+    /// The task's step it belongs to
+    pub task_step: Option<u64>,
+    /// The process that sent it (the socket's peer), when the system says
+    pub peer: Option<u32>,
+    /// A poll that gives way to actions
+    pub background: bool,
+    /// A screen stream for a page in low-bandwidth mode
+    pub low_bandwidth: bool,
+    /// Someone watches the screen
+    pub watched: bool,
+}
 
 /// The device controlled now
 pub(crate) struct Current {
@@ -57,6 +92,8 @@ pub(crate) struct Inner {
     pub(crate) saved: Saved,
     /// The agent on the device controlled
     pub(crate) agent: Supervisor,
+    /// What the tools remember of the screen between calls; forgotten with the device
+    pub(crate) cache: Caches,
 }
 
 pub struct Daemon {
@@ -72,6 +109,17 @@ pub struct Daemon {
     pub(crate) wake: Arc<Notify>,
     /// How the agent is started ([`supervise::real_launch`])
     pub(crate) launch: Launch,
+    /// The AI tasks: who may act on the device while one runs
+    pub(crate) tasks: Tasks,
+    /// Actions waiting for the device lock: a background check gives way to them
+    pub(crate) waiting: AtomicUsize,
+    /// Told when an action starts waiting for the device lock
+    pub(crate) give_way: Notify,
+    /// When the last action on the device ended
+    pub(crate) last_action: std::sync::Mutex<Option<Instant>>,
+    /// Counts the connections to a device: one more each time the device controlled, or the way it is reached,
+    /// changes. A request that arrived on one isn't carried out on the next ([`Daemon::endpoint_id`])
+    pub(crate) attachment: AtomicU64,
 }
 
 impl Daemon {
@@ -79,7 +127,8 @@ impl Daemon {
     /// the daemon could take another device
     pub fn try_new(cfg: Config) -> std::io::Result<Arc<Self>> {
         let saved = Saved::load_checked(&cfg.state_file())?;
-        Ok(Self::with_saved(cfg, saved, supervise::real_launch()))
+        let tasks = Tasks::load(Some(cfg.data_dir.join("tasks")));
+        Ok(Self::with_saved(cfg, saved, supervise::real_launch(), tasks))
     }
 
     /// For tests: an agent's start never ends
@@ -88,14 +137,14 @@ impl Daemon {
         Self::with_launch(cfg, Arc::new(|_, _, _| Box::pin(std::future::pending())))
     }
 
-    /// For tests: the agent started by `launch`
+    /// For tests: the agent started by `launch`, the tasks kept in memory alone
     #[cfg(test)]
     pub(crate) fn with_launch(cfg: Config, launch: Launch) -> Arc<Self> {
         let saved = Saved::load_checked(&cfg.state_file()).expect("the saved selection");
-        Self::with_saved(cfg, saved, launch)
+        Self::with_saved(cfg, saved, launch, Tasks::load(None))
     }
 
-    fn with_saved(cfg: Config, saved: Saved, launch: Launch) -> Arc<Self> {
+    fn with_saved(cfg: Config, saved: Saved, launch: Launch, tasks: Tasks) -> Arc<Self> {
         let first = DaemonSnapshot {
             version: Some(env!("CARGO_PKG_VERSION").into()),
             pid: Some(std::process::id()),
@@ -116,12 +165,18 @@ impl Daemon {
                 list_errors: 0,
                 saved,
                 agent: Supervisor::default(),
+                cache: Caches::default(),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
             boot_id: uuid::Uuid::new_v4().to_string(),
             wake: Arc::new(Notify::new()),
             launch,
+            tasks,
+            waiting: AtomicUsize::new(0),
+            give_way: Notify::new(),
+            last_action: std::sync::Mutex::new(None),
+            attachment: AtomicU64::new(0),
         })
     }
 
@@ -148,21 +203,31 @@ impl Daemon {
         s
     }
 
-    /// Answers one request
-    pub async fn handle(self: &Arc<Self>, req: Request) -> Response {
-        match req {
-            // never waits for the device
-            Request::Daemon => Response::text(serde_json::to_string_pretty(&self.snapshot()).unwrap_or_default()),
-            Request::Status => {
-                let g = self.inner.lock().await;
-                let (text, data) = status(&g);
-                Response::text_data(text, Outcome::default(), Some(Data::Status(data)))
+    /// The connection to the device controlled now, as the snapshot publishes it ([`DaemonSnapshot::endpoint_id`]):
+    /// new at every start and every connection. `None` without a device
+    pub(crate) fn endpoint_id(&self, g: &Inner) -> Option<String> {
+        g.current.as_ref().map(|_| self.endpoint_of(self.attachment.load(Ordering::SeqCst)))
+    }
+
+    /// The endpoint id of the connection counted `attachment` ([`Self::attachment`])
+    pub(crate) fn endpoint_of(&self, attachment: u64) -> String {
+        format!("{}:{attachment}", self.boot_id)
+    }
+
+    /// The device controlled from now on (`None`: none). Another device, or the same one reached another way (or
+    /// again), is another connection: what was read of the screen is forgotten, and a task on the device looks again
+    /// before it acts
+    fn set_current(&self, g: &mut Inner, next: Option<Current>) {
+        let before = g.current.as_ref().map(Conn::of);
+        if before != next.as_ref().map(Conn::of) {
+            self.attachment.fetch_add(1, Ordering::SeqCst);
+            g.cache = Caches::default();
+            // a task on this device (back after a while away, too) looks again; one on another ends ([`Self::publish`])
+            if let Some(next) = &next {
+                self.tasks.connection_changed(&next.info.udid);
             }
-            _ => Response::error(ictl_l10n::tr!(
-                "安卓守护进程还不支持这个请求",
-                "The Android daemon doesn't serve this request yet"
-            )),
         }
+        g.current = next;
     }
 
     // ------------------------------------------------------------------ supervision
@@ -232,7 +297,7 @@ impl Daemon {
             }
             Pick::Offline(id) => {
                 // pinned or selected: the device stays this instance's while it is away (its lease kept)
-                g.current = None;
+                self.set_current(g, None);
                 g.agent.reset();
                 if g.lease.as_ref().is_some_and(|l| !l.is_for(&id)) {
                     self.let_go(g);
@@ -304,13 +369,14 @@ impl Daemon {
             g.state = DeviceState::WdaStarting { last_error: None };
             g.agent.reset();
         }
-        g.current = Some(Current {
+        let next = Current {
             id: device.id.clone(),
             serial: endpoint.serial.clone(),
             transport_id: endpoint.transport_id,
             info,
             props,
-        });
+        };
+        self.set_current(g, Some(next));
         g.state_reason = state::join_reasons(found.warnings.iter().cloned());
     }
 
@@ -335,15 +401,18 @@ impl Daemon {
 
     /// No device controlled and no lease held any more
     fn let_go(&self, g: &mut Inner) {
-        g.current = None;
+        self.set_current(g, None);
         g.agent.reset();
         if g.lease.take().is_some() {
             tracing::info!("let go of the device lease");
         }
     }
 
-    /// Publishes what the round found, for `Request::Daemon`
-    fn publish(&self, g: &Inner) {
+    /// Publishes what the round found, for `Request::Daemon`. A task opened on another device than the one controlled
+    /// now ends ([`Tasks::device_is`])
+    pub(crate) fn publish(&self, g: &Inner) {
+        self.tasks.device_is(g.current.as_ref().map(|c| c.info.udid.as_str()));
+        let endpoint_id = self.endpoint_id(g);
         let devices: Vec<DeviceInfo> = g.found.devices.iter().map(|d| g.found.info(&d.id)).collect();
         let links: HashMap<_, _> = g
             .found
@@ -366,6 +435,7 @@ impl Daemon {
             s.links = links;
             s.devices = devices;
             s.pinned = pinned;
+            s.endpoint_id = endpoint_id;
         });
     }
 }
@@ -376,7 +446,7 @@ fn lease_device<'a>(found: &'a Found, lease: &Lease) -> Option<&'a Device> {
 }
 
 /// The status for people and agents, and the same as data for programs. Without a device: the daemon's line alone
-fn status(g: &Inner) -> (String, StatusData) {
+pub(crate) fn status(g: &Inner) -> (String, StatusData) {
     let data = StatusData { wda_ready: g.state == DeviceState::Ready && g.agent.running(), ..StatusData::default() };
     (ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe()), data)
 }

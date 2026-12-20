@@ -12,9 +12,14 @@ description = "The Android daemon: owns the Android device and serves the contro
 [dependencies]
 anyhow.workspace = true
 ictl-android.workspace = true
+ictl-behavior.workspace = true
 ictl-fs.workspace = true
+ictl-imaging.workspace = true
 ictl-l10n.workspace = true
 ictl-protocol.workspace = true
+ictl-tasks.workspace = true
+ictl-types.workspace = true
+ictl-ui.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,4 +29,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# a scripted device (`ictl_android::fake::FakeDevice`) for the request pipeline's tests
+ictl-android = { workspace = true, features = ["fake"] }
 tempfile.workspace = true

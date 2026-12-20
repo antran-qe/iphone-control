@@ -3,18 +3,20 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use ictl_android::adb::Adb;
 use ictl_protocol::{Request, RequestEnvelope, Response, instance, stopping_marker};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::devices::{ADB_TIMEOUT, within};
-use crate::{Config, Daemon, core, registry};
+use crate::{CallCtx, Config, Daemon, core, dispatch, registry};
 
 /// The longest request line (a normal one is under 1 KB; typed text too)
 const MAX_REQUEST_LINE: u64 = 1024 * 1024;
@@ -26,6 +28,8 @@ const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Clients served at once on the control socket; more wait in its queue
 const MAX_CONNECTIONS: usize = 256;
+/// Write timeout for one line of a task's stream (the iOS daemon's `TASK_STREAM_WRITE_TIMEOUT`)
+const TASK_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded grace window for in-flight control connections to finish writing their reply on SIGTERM/SIGINT
 const SHUTDOWN_CONN_DRAIN: Duration = Duration::from_secs(3);
 /// A round asked for that couldn't take the device is asked for again after this, doubling up to
@@ -223,6 +227,8 @@ async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyho
     })
     .await;
     conns.shutdown().await;
+    // the task logs written out before the process ends
+    daemon.tasks.shutdown();
     Ok(())
 }
 
@@ -327,6 +333,8 @@ fn log_join_error(res: Result<(), tokio::task::JoinError>) {
 }
 
 async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdown: CancellationToken) {
+    // the process on the other end: a task's agent may not control its task (`ictl_tasks::Tasks::handle`)
+    let peer = stream.peer_cred().ok().and_then(|c| c.pid()).and_then(|p| u32::try_from(p).ok());
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     loop {
@@ -346,13 +354,56 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdow
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        let queued_at = Instant::now();
         let too_long = line.len() as u64 > MAX_REQUEST_LINE;
         let resp = if too_long {
             Response::error(ictl_l10n::tr!("请求太长", "request too long"))
         } else {
-            match parse_request(&line) {
-                Err(e) => Response::error(ictl_l10n::trf!("请求格式错误：{e}", "malformed request: {e}")),
-                Ok((req, lang)) => ictl_l10n::scope(lang, answer(&daemon, req)).await,
+            let parsed = parse_request(&line).map(|(r, cancel, mut ctx, lang)| {
+                ctx.peer = peer;
+                (r, cancel, ctx, lang)
+            });
+            // the snapshot stays available during maintenance (health probes too); everything else holds the lease
+            let needs_lease = parsed.as_ref().is_ok_and(|(r, ..)| !matches!(r, Request::Daemon));
+            let lease = needs_lease.then(|| daemon.cfg.maintenance_shared()).transpose();
+            match (parsed, lease) {
+                (_, Err(e)) => Response::error(e.to_string()),
+                // streams until either side closes: the connection is the stream's from here on. An opened task's
+                // connection is its lease, so the maintenance lease isn't held while it runs (an update would never
+                // find the host idle); an update stops the daemon, which ends the stream
+                (Ok((req @ (Request::TaskOpen { .. } | Request::TaskEvents { .. }), _, _, lang)), Ok(lease)) => {
+                    drop(lease);
+                    ictl_l10n::scope(
+                        lang,
+                        task_stream(&daemon, reader, w, req, peer, shutdown, TASK_STREAM_WRITE_TIMEOUT),
+                    )
+                    .await;
+                    return;
+                }
+                (Ok((req, false, ctx, lang)), Ok(_lease)) => {
+                    ictl_l10n::scope(lang, daemon.handle(req, queued_at, ctx)).await
+                }
+                (Ok((req, true, mut ctx, lang)), Ok(_lease)) => {
+                    // the caller going away (cancelled, timed out) is told to `handle`: still queued, it isn't done
+                    let (gone_tx, gone_rx) = tokio::sync::oneshot::channel();
+                    let mut gone_tx = Some(gone_tx);
+                    ctx.gone = Some(gone_rx);
+                    let handling = ictl_l10n::scope(lang, daemon.handle(req, queued_at, ctx));
+                    tokio::pin!(handling);
+                    let resp = loop {
+                        tokio::select! {
+                            r = &mut handling => break r,
+                            () = wait_closed(&mut reader), if gone_tx.is_some() => {
+                                let _ = gone_tx.take().map(|t| t.send(()));
+                            }
+                        }
+                    };
+                    if gone_tx.is_none() {
+                        break;
+                    }
+                    resp
+                }
+                (Err(e), _) => Response::error(ictl_l10n::trf!("请求格式错误：{e}", "malformed request: {e}")),
             }
         };
         let mut out = serde_json::to_string(&resp).unwrap_or_default();
@@ -364,23 +415,221 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdow
     }
 }
 
-/// One request, under the maintenance lease unless it only asks for the snapshot (which stays available during
-/// maintenance, for health probes too)
-async fn answer(daemon: &Arc<Daemon>, req: Request) -> Response {
-    if matches!(req, Request::Daemon) {
-        return daemon.handle(req).await;
+/// One request line, through [`RequestEnvelope`]: the request, whether it is dropped when its caller goes away
+/// (`cancel_on_close`), what comes with it ([`CallCtx`], its `peer` filled in by the connection) and its language. No
+/// language (an older client) means Chinese, which is what those clients expect and parse. `on_endpoint` only for the
+/// requests that check it ([`dispatch::checks_endpoint`])
+fn parse_request(line: &[u8]) -> serde_json::Result<(Request, bool, CallCtx, ictl_l10n::Lang)> {
+    let env = RequestEnvelope::from_slice(line)?;
+    if env.endpoint.is_some() && !dispatch::checks_endpoint(&env.request) {
+        return Err(<serde_json::Error as serde::de::Error>::custom("this request does not support on_endpoint"));
     }
-    match daemon.cfg.maintenance_shared() {
-        Ok(_lease) => daemon.handle(req).await,
-        Err(e) => Response::error(e.to_string()),
+    let lang = env.meta.resolved_lang();
+    Ok((
+        env.request,
+        env.meta.cancel_on_close,
+        CallCtx {
+            gone: None,
+            expect_udid: env.meta.expect_udid,
+            expect_endpoint: env.endpoint,
+            expect_view: env.meta.expect_view,
+            task: env.meta.task,
+            task_step: env.meta.task_step,
+            peer: None,
+            background: env.meta.background,
+            watched: env.meta.watched,
+            low_bandwidth: env.meta.low_bandwidth,
+        },
+        lang,
+    ))
+}
+
+/// Waits until the caller closes the connection (EOF or an error). A client that asks `cancel_on_close` sends one
+/// request per connection and writes nothing more
+async fn wait_closed<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) {
+    let mut buf = [0u8; 64];
+    while let Ok(n) = reader.read(&mut buf).await
+        && n > 0
+    {}
+}
+
+/// A task being opened, counted while it is ([`ictl_protocol::DaemonSnapshot::task_opening`])
+struct Opening<'a>(&'a AtomicUsize);
+
+impl<'a> Opening<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Self(n)
     }
 }
 
-/// One request line, through [`RequestEnvelope`]. No language (an older client) means Chinese, which is what those
-/// clients expect and parse
-fn parse_request(line: &[u8]) -> serde_json::Result<(Request, ictl_l10n::Lang)> {
-    let env = RequestEnvelope::from_slice(line)?;
-    Ok((env.request, env.meta.resolved_lang()))
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+enum StreamSend {
+    Sent,
+    Disconnected,
+    Shutdown,
+}
+
+async fn send_task_line<T: serde::Serialize>(
+    w: &mut OwnedWriteHalf,
+    v: &T,
+    timeout: Duration,
+    shutdown: &CancellationToken,
+) -> StreamSend {
+    if shutdown.is_cancelled() {
+        return StreamSend::Shutdown;
+    }
+    let mut line = serde_json::to_string(v).unwrap_or_default();
+    line.push('\n');
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => StreamSend::Shutdown,
+        r = tokio::time::timeout(timeout, w.write_all(line.as_bytes())) => match r {
+            Ok(Ok(())) => StreamSend::Sent,
+            Ok(Err(_)) | Err(_) => StreamSend::Disconnected,
+        },
+    }
+}
+
+/// Serves [`Request::TaskOpen`] (the connection is the task's lease) or [`Request::TaskEvents`]: one answer line, then
+/// the task's events, one JSON line each, until it ends or the client goes away. The iOS daemon's `task_stream`
+/// (`ictl-daemon/src/lib.rs`), without what is iOS's alone (WDA bridges, the selection latch: a device switch is
+/// refused while a task runs, and the task is opened under the device lock)
+async fn task_stream(
+    daemon: &Arc<Daemon>,
+    mut reader: BufReader<OwnedReadHalf>,
+    mut w: OwnedWriteHalf,
+    req: Request,
+    peer: Option<u32>,
+    shutdown: CancellationToken,
+    write_timeout: Duration,
+) {
+    // counted before the update intent is looked at, until the task is listed (or refused): an update that wrote
+    // the intent waits for none being counted, then finds every task there is
+    let opening = matches!(req, Request::TaskOpen { .. }).then(|| Opening::new(&daemon.task_opening));
+    let found = match req {
+        Request::TaskOpen { .. } if daemon.cfg.update_intent().exists() => Err(ictl_l10n::tr!(
+            "正在准备升级，现在不开新任务；升级完再试",
+            "An update is being prepared, so no new task is opened now; try again after it"
+        )
+        .to_owned()),
+        Request::TaskOpen { title, owner, apps } => {
+            daemon.open_task(&title, &owner, &apps, peer).await.map(|(t, opened)| (t, Some(opened)))
+        }
+        Request::TaskEvents { id } => daemon
+            .tasks
+            .get(&id)
+            .map(|t| (t, None))
+            .ok_or_else(|| ictl_l10n::tr!("没有这个任务", "No such task").to_owned()),
+        _ => Err("not a task stream".to_owned()),
+    };
+    drop(opening);
+    let (task, opened) = match found {
+        Ok(f) => f,
+        Err(m) => {
+            let _ = send_task_line(&mut w, &Response::error(m), write_timeout, &shutdown).await;
+            return;
+        }
+    };
+    let lease = opened.is_some();
+    let first = match &opened {
+        Some(o) => serde_json::to_string(o).unwrap_or_default(),
+        None => "streaming".into(),
+    };
+    let sub = task.subscribe().await;
+    let mut ok = match send_task_line(&mut w, &Response::text(first), write_timeout, &shutdown).await {
+        StreamSend::Sent => true,
+        StreamSend::Disconnected => false,
+        StreamSend::Shutdown => return,
+    };
+    if ok {
+        for (_, e) in &sub.events {
+            match send_task_line(&mut w, e, write_timeout, &shutdown).await {
+                StreamSend::Sent => {}
+                StreamSend::Disconnected => {
+                    ok = false;
+                    break;
+                }
+                StreamSend::Shutdown => return,
+            }
+        }
+    }
+    // the highest sequence number already sent: an overlap with `rx` is skipped, and a reader that fell behind
+    // catches up by it even after the task's log hit its cap
+    let mut last_seq = sub.snap_seq;
+    let mut rx = sub.rx;
+    if ok && !sub.ended {
+        loop {
+            tokio::select! {
+                biased;
+                // the daemon is stopping: the task isn't abandoned, the next start records it as interrupted
+                () = shutdown.cancelled() => return,
+                e = rx.recv() => match e {
+                    Ok((seq, e)) => {
+                        if seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = seq;
+                        let done = e.event == "done";
+                        match send_task_line(&mut w, &e, write_timeout, &shutdown).await {
+                            StreamSend::Sent => {}
+                            StreamSend::Disconnected => break,
+                            StreamSend::Shutdown => return,
+                        }
+                        if done {
+                            return;
+                        }
+                    }
+                    // fell behind and missed some, maybe `done`: the log is read again and everything past
+                    // `last_seq` sent
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let again = task.subscribe().await;
+                        for (seq, e) in &again.events {
+                            if *seq <= last_seq {
+                                continue;
+                            }
+                            last_seq = *seq;
+                            match send_task_line(&mut w, e, write_timeout, &shutdown).await {
+                                StreamSend::Sent => {}
+                                StreamSend::Disconnected => {
+                                    ok = false;
+                                    break;
+                                }
+                                StreamSend::Shutdown => return,
+                            }
+                        }
+                        last_seq = last_seq.max(again.snap_seq);
+                        rx = again.rx;
+                        if !ok {
+                            break;
+                        }
+                        if again.ended {
+                            return;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                },
+                () = wait_closed(&mut reader) => break,
+            }
+        }
+    }
+    // the opener went away before the task ended (never when the daemon itself is stopping)
+    if lease && task.is_active() && !shutdown.is_cancelled() {
+        task.abandon();
+        tracing::info!(
+            "{}",
+            ictl_l10n::log_trf!(
+                "任务 {} 的发起方断开，任务中断",
+                "The opener of task {} went away; the task was interrupted",
+                task.id()
+            )
+        );
+    }
 }
 
 #[cfg(test)]

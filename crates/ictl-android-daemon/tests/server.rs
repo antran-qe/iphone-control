@@ -167,6 +167,48 @@ async fn unserved_request_is_an_error() {
     assert!(matches!(r, Response::Error { .. }), "{r:?}");
 }
 
+/// One raw request line, and the line answered
+async fn raw(socket: &Path, line: &str) -> Response {
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (r, mut w) = stream.into_split();
+    w.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(WAIT, BufReader::new(r).read_line(&mut reply)).await.unwrap().unwrap();
+    serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{e}: {reply}"))
+}
+
+fn error_text(r: Response) -> String {
+    match r {
+        Response::Error { message, .. } => message,
+        other => panic!("not an error: {other:?}"),
+    }
+}
+
+/// A task is opened on its own connection, on the device controlled: without one, it is refused there
+#[tokio::test]
+async fn a_task_needs_a_device() {
+    let d = start().await;
+    let open = Request::TaskOpen { title: "t".into(), owner: "o".into(), apps: Vec::new() };
+    let r = call(&socket_of(&d), &open).await.unwrap();
+    assert_eq!(error_text(r), "No device is being controlled, so a task can't be opened");
+    let r = call(&socket_of(&d), &Request::TaskEvents { id: "nope".into() }).await.unwrap();
+    assert_eq!(error_text(r), "No such task");
+    let s = snapshot(call(&socket_of(&d), &Request::Daemon).await.unwrap());
+    assert_eq!(s.task_opening, 0);
+    assert_eq!(s.endpoint_id, None, "no device, no connection to it");
+}
+
+/// `on_endpoint` only for the requests that check it; without a device no endpoint is the one
+#[tokio::test]
+async fn on_endpoint_is_checked() {
+    let d = start().await;
+    let r =
+        raw(&socket_of(&d), r#"{"op":"on_endpoint","endpoint":"e","request":{"op":"task_list"},"lang":"en"}"#).await;
+    assert_eq!(error_text(r), "malformed request: this request does not support on_endpoint");
+    let r = raw(&socket_of(&d), r#"{"op":"on_endpoint","endpoint":"e","request":{"op":"status"},"lang":"en"}"#).await;
+    assert_eq!(error_text(r), "The connection changed; observe the screen again");
+}
+
 /// While an update holds the maintenance lease, device requests are refused and the snapshot says so
 #[tokio::test]
 async fn maintenance_refuses_device_requests_not_the_snapshot() {

@@ -95,6 +95,11 @@ impl Config {
         self.data_dir.join("android-state.json")
     }
 
+    /// Written by an update while it prepares (the iOS daemon's `Config::update_intent`): no new task is opened
+    pub fn update_intent(&self) -> PathBuf {
+        self.root.join("update-intent")
+    }
+
     /// Makes the directories the daemon writes in (the data root and this instance's data directory, its logs, the
     /// device leases), every missing one kept in its parent ([`ictl_fs::create_tree`]), all private (0700). Before
     /// anything is written there, like the iOS daemon's `Config::prepare_dirs`

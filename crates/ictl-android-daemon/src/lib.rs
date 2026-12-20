@@ -4,17 +4,21 @@
 //! `iphone-control daemon` runs this one when `ICTL_PLATFORM` is `android` (see `ictl_protocol::env::PLATFORM`).
 //! See section 5 of the Android spec.
 
+pub mod apps;
 pub mod config;
 pub mod core;
+mod dev;
 pub mod devices;
+mod dispatch;
 #[cfg(test)]
 mod fake_adb;
 pub mod lease;
 pub mod registry;
+mod scope;
 mod server;
 pub mod state;
 pub mod supervise;
 
 pub use config::Config;
-pub use core::Daemon;
+pub use core::{CallCtx, Daemon};
 pub use server::run;

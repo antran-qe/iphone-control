@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ictl_android::identity::DeviceId;
-use ictl_protocol::{DeviceState, Link, instance};
+use ictl_protocol::{Data, DeviceState, Link, Request, Response, instance};
 
 use super::*;
 use crate::fake_adb::{FakeAdb, FakeEndpoint};
@@ -334,6 +334,39 @@ async fn the_same_device_on_another_connection_starts_again() {
     adb.finish().await;
 }
 
+/// Another connection to the device is another endpoint: what was read of the screen goes, a task looks again before
+/// it acts; another device ends the task
+#[tokio::test]
+async fn another_connection_is_another_endpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    let first = d.snapshot().endpoint_id.expect("an endpoint");
+    let (task, opened) = d.open_task("t", "o", &[], None).await.unwrap();
+    d.inner.lock().await.cache.elements = Some((std::time::Instant::now(), ictl_ui::Tree::default()));
+    round(&d).await;
+    assert_eq!(d.snapshot().endpoint_id.as_deref(), Some(first.as_str()), "the same connection");
+    assert!(d.inner.lock().await.cache.elements.is_some());
+    // connected again
+    adb.set(vec![emulator("emulator-5554", "Pixel_9a", 2)]);
+    round(&d).await;
+    assert_ne!(d.snapshot().endpoint_id.as_deref(), Some(first.as_str()));
+    assert!(d.inner.lock().await.cache.elements.is_none(), "what was read is of another connection");
+    let tap = || Request::Tap { x: 1.0, y: 1.0, count: 1 };
+    let ctx = || CallCtx { task: Some(opened.token.clone()), ..CallCtx::default() };
+    let r = d.handle(tap(), std::time::Instant::now(), ctx());
+    match ictl_l10n::scope(ictl_l10n::Lang::En, r).await {
+        Response::Error { message, .. } => assert!(message.starts_with("The screen may have changed"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    // another device: the task can't go on
+    adb.set(vec![emulator("emulator-5556", "Other", 3)]);
+    round(&d).await;
+    assert!(!task.is_active(), "the task ended with its device");
+    adb.finish().await;
+}
+
 // ------------------------------------------------------------------ the agent ([`crate::supervise`])
 
 /// Waits up to 5 s for a round to be asked for (an agent's start ended)
@@ -382,7 +415,7 @@ async fn a_failed_start_shows_its_error_and_waits_before_the_next() {
         assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: Some("no agent".into()) });
     }
     assert_eq!(starts.load(Ordering::SeqCst), 1, "the next start waits {:?}", supervise::BACKOFF_START);
-    let s = d.handle(Request::Status).await;
+    let s = d.handle(Request::Status, std::time::Instant::now(), CallCtx::default()).await;
     assert!(matches!(s, Response::Text { data: Some(Data::Status(StatusData { wda_ready: false, .. })), .. }), "{s:?}");
     // another device: started at once, the waits of before not its
     adb.set(vec![emulator("emulator-5556", "Other", 2)]);
@@ -430,7 +463,12 @@ async fn the_status_answers_while_the_agent_starts() {
     // the start never ends
     let d = Daemon::new(config(tmp.path(), adb.adb()));
     round(&d).await;
-    let status = tokio::time::timeout(Duration::from_secs(1), d.handle(Request::Status)).await.expect("at once");
+    let status = tokio::time::timeout(
+        Duration::from_secs(1),
+        d.handle(Request::Status, std::time::Instant::now(), CallCtx::default()),
+    )
+    .await
+    .expect("at once");
     assert!(matches!(status, Response::Text { .. }), "{status:?}");
     // and the rounds go on meanwhile, not starting another
     round(&d).await;

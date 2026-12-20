@@ -26,6 +26,7 @@ use ictl_protocol::{DeviceState, env};
 use tokio::task::JoinHandle;
 
 use crate::core::{Current, Daemon, Inner};
+use crate::dev::Dev;
 
 /// How often the supervision round runs, as the iOS daemon's (`ictl-daemon/src/core.rs` `TICK`); adb's device
 /// tracking wakes it sooner
@@ -202,7 +203,7 @@ pub(crate) fn real_launch() -> Launch {
 /// The agent running on the device controlled
 pub(crate) struct Agent {
     conn: Conn,
-    surface: AndroidSurface,
+    surface: Dev,
     /// Reads the agent's shell until it ends (`am instrument` says why in its last lines)
     drain: JoinHandle<()>,
 }
@@ -247,14 +248,19 @@ impl Supervisor {
     pub(crate) fn running(&self) -> bool {
         self.running.is_some()
     }
+
+    /// For tests: `surface` as the agent running on `conn`, ready
+    #[cfg(test)]
+    pub(crate) fn install(&mut self, conn: Conn, surface: Dev) {
+        self.running = Some(Agent { conn, surface, drain: tokio::spawn(async {}) });
+    }
 }
 
 impl Inner {
     /// The surface of the agent on the device controlled now. `None` without one, or when it was made for another
     /// connection than the one the device is reached by now (another device on that serial, the same one connected
     /// again): what it would send could land elsewhere
-    #[cfg_attr(not(test), expect(dead_code, reason = "the tools (D6 on) borrow it"))]
-    pub(crate) fn surface(&mut self) -> Option<&mut AndroidSurface> {
+    pub(crate) fn surface(&mut self) -> Option<&mut Dev> {
         let conn = Conn::of(self.current.as_ref()?);
         self.agent.running.as_mut().filter(|a| a.conn == conn).map(|a| &mut a.surface)
     }
@@ -348,7 +354,7 @@ impl Daemon {
                     // checked now rather than at the next round
                     wake.notify_one();
                 });
-                g.agent.running = Some(Agent { conn: conn.clone(), surface, drain });
+                g.agent.running = Some(Agent { conn: conn.clone(), surface: Dev::Agent(surface), drain });
                 g.agent.machine.started();
                 g.state = DeviceState::Ready;
                 true
