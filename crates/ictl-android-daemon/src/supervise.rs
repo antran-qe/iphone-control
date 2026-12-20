@@ -60,14 +60,20 @@ pub enum AgentAction {
     Restart,
 }
 
-/// When the agent is started, as a pure state machine on the round's time and what it found. A healthy agent is
-/// never restarted; [`MISSES_LIMIT`] failed checks in a row restart it; starts that don't bring it up are tried again
-/// [`BACKOFF_START`] after the one before, doubling up to [`BACKOFF_MAX`]; an agent that works starts that over
+/// When the agent is started, as a pure state machine on the round's time and what it found:
+/// - a healthy agent is never restarted;
+/// - [`MISSES_LIMIT`] failed checks in a row, over at least two rounds' time ([`TICK`]), are a loss: the agent is
+///   restarted at once the first time, then [`BACKOFF_START`] after the loss, doubling up to [`BACKOFF_MAX`];
+/// - a start that fails is tried again [`BACKOFF_START`] after its failure, doubling up to [`BACKOFF_MAX`];
+/// - only a check that passes starts the waits over. A start that brings the agent up ([`Self::started`]) proves
+///   `/status` and a session, not that it reads the screen: an agent that never does is restarted with growing waits
 #[derive(Debug, Default)]
 pub struct AgentMachine {
     /// Failed health checks in a row
     misses: u32,
-    /// Starts since the agent last worked
+    /// When the first of them was
+    first_miss: Option<Instant>,
+    /// Starts since a health check last passed
     tries: u32,
     /// The earliest the next start may be
     next_start: Option<Instant>,
@@ -81,46 +87,85 @@ impl AgentMachine {
                 AgentAction::None
             }
             Health::Missed => {
-                self.misses += 1;
-                if self.misses < MISSES_LIMIT {
+                self.misses = self.misses.saturating_add(1);
+                let first = *self.first_miss.get_or_insert(now);
+                if self.misses < MISSES_LIMIT || now.saturating_duration_since(first) < 2 * TICK {
                     return AgentAction::None;
                 }
-                self.tried(now);
+                // lost: restarted at once after the first start, later after the next
+                let at = *self.next_start.get_or_insert_with(|| match self.tries {
+                    0 | 1 => now,
+                    n => now + backoff(n - 2),
+                });
+                if now < at {
+                    return AgentAction::None;
+                }
+                self.tried();
                 AgentAction::Restart
             }
             Health::NotRunning => {
                 self.misses = 0;
+                self.first_miss = None;
                 if self.next_start.is_some_and(|at| now < at) {
                     return AgentAction::None;
                 }
-                self.tried(now);
+                self.tried();
                 AgentAction::Start
             }
         }
     }
 
-    /// A start now: should it not bring the agent up, the next is [`backoff`] later
-    fn tried(&mut self, now: Instant) {
-        self.misses = 0;
-        self.next_start = Some(now + backoff(self.tries));
+    /// The agent running is lost ([`MISSES_LIMIT`] failed checks over two rounds) and waits to be started again: it
+    /// is let go of until then
+    pub fn lost(&self) -> bool {
+        self.misses >= MISSES_LIMIT && self.next_start.is_some()
+    }
+
+    /// The start brought the agent up: its checks count from here. The waits go on until one passes
+    pub fn started(&mut self) {
+        (self.misses, self.first_miss, self.next_start) = (0, None, None);
+    }
+
+    /// The start failed at `at`: the next waits after it, [`BACKOFF_START`] doubling up to [`BACKOFF_MAX`]
+    pub fn start_failed(&mut self, at: Instant) {
+        self.next_start = Some(at + backoff(self.tries.saturating_sub(1)));
+    }
+
+    /// A start now
+    fn tried(&mut self) {
+        (self.misses, self.first_miss, self.next_start) = (0, None, None);
         self.tries = self.tries.saturating_add(1);
     }
 }
 
-/// The wait after the `tries`-th start (from 0) before the next: 60, 120, 240, 300, 300… s
-fn backoff(tries: u32) -> Duration {
-    BACKOFF_START.saturating_mul(1 << tries.min(3)).min(BACKOFF_MAX)
+/// The wait after the `n`-th failure in a row (from 0) before the next start: 60, 120, 240, 300, 300… s
+fn backoff(n: u32) -> Duration {
+    BACKOFF_START.saturating_mul(1 << n.min(3)).min(BACKOFF_MAX)
 }
 
-/// Why the agent couldn't be installed when one of its APKs isn't there: the path, and the variables that set it.
-/// `None` when both files are there
-pub(crate) fn missing_apk(server: &Path, test: &Path) -> Option<String> {
-    let path = [server, test].into_iter().find(|p| !p.is_file())?.display();
-    let (server_var, test_var) = (env::U2_SERVER_APK, env::U2_TEST_APK);
-    Some(ictl_l10n::trf!(
-        "找不到代理 APK：{path}；请设置 {server_var}/{test_var}",
-        "Agent APK not found at {path}; set {server_var}/{test_var}"
-    ))
+/// Why installing the agent failed. [`agent::ensure_installed`] reads the local APKs only once the device turned out
+/// not to hold them: an error that names one of them that isn't there is that read, and says which file and the
+/// variables that set it. Any other (`pm path` failing on a device that may well hold the agent) is said as it is
+fn install_error(e: &str, server: &Path, test: &Path) -> String {
+    match [server, test].into_iter().find(|p| !p.is_file() && e.contains(&p.display().to_string())) {
+        Some(path) => {
+            let (path, server_var, test_var) = (path.display(), env::U2_SERVER_APK, env::U2_TEST_APK);
+            ictl_l10n::trf!(
+                "找不到代理 APK：{path}；请设置 {server_var}/{test_var}",
+                "Agent APK not found at {path}; set {server_var}/{test_var}"
+            )
+        }
+        None => ictl_l10n::trf!("安装 UiAutomator2 代理失败：{e}", "Installing the UiAutomator2 agent failed: {e}"),
+    }
+}
+
+/// The agent no longer answers checks ([`MISSES_LIMIT`] in a row): why it is being started again
+fn stopped_answering() -> String {
+    ictl_l10n::trf!(
+        "UiAutomator2 代理连续 {} 次检查都不能用",
+        "The UiAutomator2 agent failed {} checks in a row",
+        MISSES_LIMIT
+    )
 }
 
 /// How the agent was reached when it was started: the device, its serial and adb's transport. An agent (and its
@@ -172,7 +217,8 @@ impl Drop for Agent {
 /// A start under way
 struct Starting {
     conn: Conn,
-    task: JoinHandle<Result<Started, String>>,
+    /// What it gave, and when it ended
+    task: JoinHandle<(Result<Started, String>, Instant)>,
 }
 
 impl Drop for Starting {
@@ -223,10 +269,14 @@ impl Daemon {
             return;
         }
         let conn = Conn::of(current);
-        let health = match &g.agent.starting {
-            Some(s) if !s.task.is_finished() => return,
-            Some(_) => self.take_start(g, &conn).await,
-            None => match &g.agent.running {
+        let health = if let Some(s) = &g.agent.starting {
+            if !s.task.is_finished() || self.take_start(g, &conn).await {
+                // under way, or up: its first check at the next round
+                return;
+            }
+            Health::NotRunning
+        } else {
+            match &g.agent.running {
                 Some(a) if a.conn == conn => {
                     if a.surface.alive().await {
                         Health::Ready
@@ -238,40 +288,36 @@ impl Daemon {
                     g.agent.running = None;
                     Health::NotRunning
                 }
-            },
-        };
-        match g.agent.machine.on_tick(Instant::now(), health) {
-            AgentAction::None => {}
-            AgentAction::Start => self.spawn_start(g, conn),
-            AgentAction::Restart => {
-                tracing::warn!(
-                    "{}",
-                    ictl_l10n::log_trf!(
-                        "UiAutomator2 代理连续 {} 次检查都不能用，重新启动",
-                        "The UiAutomator2 agent failed {} checks in a row, starting it again",
-                        MISSES_LIMIT
-                    )
-                );
-                g.agent.running = None;
-                self.spawn_start(g, conn);
             }
+        };
+        let action = g.agent.machine.on_tick(Instant::now(), health);
+        if action == AgentAction::Restart || g.agent.machine.lost() {
+            tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", stopped_answering()));
+            // gone with it: nothing is sent to an agent that doesn't answer
+            g.agent.running = None;
+            g.state = DeviceState::WdaStarting { last_error: Some(stopped_answering()) };
+        }
+        match action {
+            AgentAction::None => {}
+            AgentAction::Start | AgentAction::Restart => self.spawn_start(g, conn),
         }
         match health {
-            Health::Ready if g.agent.running.is_some() => g.state = DeviceState::Ready,
+            Health::Ready => g.state = DeviceState::Ready,
             Health::Missed => tracing::debug!("the agent's health check failed"),
-            _ => {}
+            Health::NotRunning => {}
         }
     }
 
-    /// The result of the start that finished, as health: the agent it brought up when it was made for `conn` and
-    /// the device on it is the one controlled, else none (its error the state's)
-    async fn take_start(&self, g: &mut Inner, conn: &Conn) -> Health {
-        let Some(mut s) = g.agent.starting.take() else { return Health::NotRunning };
-        let outcome =
-            (&mut s.task).await.unwrap_or_else(|e| Err(ictl_l10n::trf!("启动任务异常：{e}", "Start task failed: {e}")));
+    /// Takes the result of the start that finished. True when it brought the agent up, made for `conn`, with the
+    /// device controlled on it; else its error is the state's and the next start waits
+    async fn take_start(&self, g: &mut Inner, conn: &Conn) -> bool {
+        let Some(mut s) = g.agent.starting.take() else { return false };
+        let (outcome, ended) = (&mut s.task)
+            .await
+            .unwrap_or_else(|e| (Err(ictl_l10n::trf!("启动任务异常：{e}", "Start task failed: {e}")), Instant::now()));
         if s.conn != *conn {
             tracing::debug!("dropped the agent started on {}: the device is reached another way now", s.conn.serial);
-            return Health::NotRunning;
+            return false;
         }
         let started = outcome.and_then(|started| {
             // the device on the serial when the surface was opened: the one controlled, or nothing is sent to it
@@ -303,7 +349,9 @@ impl Daemon {
                     wake.notify_one();
                 });
                 g.agent.running = Some(Agent { conn: conn.clone(), surface, drain });
-                Health::Ready
+                g.agent.machine.started();
+                g.state = DeviceState::Ready;
+                true
             }
             Err(e) => {
                 tracing::warn!(
@@ -313,18 +361,35 @@ impl Daemon {
                         "The UiAutomator2 agent failed to start: {e}"
                     )
                 );
+                g.agent.machine.start_failed(ended);
                 g.state = DeviceState::WdaStarting { last_error: Some(e) };
-                Health::NotRunning
+                false
             }
         }
     }
 
     /// Starts the agent on `conn` in a task of its own; a later round takes its result ([`Self::take_start`]). The
-    /// round is woken when it is done
+    /// round is woken when it is done. The error of the start before stays to be seen until this one ends
     fn spawn_start(&self, g: &mut Inner, conn: Conn) {
         // an update takes the maintenance lease: nothing is started under it
-        let Ok(maintenance) = self.cfg.maintenance_shared() else { return };
-        g.state = DeviceState::WdaStarting { last_error: None };
+        let maintenance = match self.cfg.maintenance_shared() {
+            Ok(lease) => lease,
+            Err(e) => {
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "获取维护共享锁失败，没有启动 UiAutomator2 代理：{e}",
+                        "Failed to acquire shared maintenance lock, the UiAutomator2 agent wasn't started: {e}"
+                    )
+                );
+                g.agent.machine.start_failed(Instant::now());
+                g.state = DeviceState::WdaStarting { last_error: Some(e.to_string()) };
+                return;
+            }
+        };
+        if !matches!(g.state, DeviceState::WdaStarting { last_error: Some(_) }) {
+            g.state = DeviceState::WdaStarting { last_error: None };
+        }
         let android = g.current.as_ref().and_then(|c| c.props.get("ro.build.version.release")).cloned();
         tracing::info!(
             "{}",
@@ -340,8 +405,9 @@ impl Daemon {
         let task = tokio::spawn(async move {
             let _maintenance = maintenance;
             let r = launch.await;
+            let ended = Instant::now();
             wake.notify_one();
-            r
+            (r, ended)
         });
         g.agent.starting = Some(Starting { conn, task });
     }
@@ -361,11 +427,7 @@ async fn bring_up(adb: Adb, serial: String, (server, test): (PathBuf, PathBuf)) 
             )
         ),
         Ok(false) => {}
-        Err(e) => {
-            return Err(missing_apk(&server, &test).unwrap_or_else(|| {
-                ictl_l10n::trf!("安装 UiAutomator2 代理失败：{e}", "Installing the UiAutomator2 agent failed: {e}")
-            }));
-        }
+        Err(e) => return Err(install_error(&e, &server, &test)),
     }
     let mut child = agent::start(&adb, &serial).await.map_err(|e| {
         ictl_l10n::trf!("启动 UiAutomator2 代理失败：{e}", "Starting the UiAutomator2 agent failed: {e}")
@@ -411,6 +473,7 @@ mod tests {
         let t = Instant::now();
         let mut m = AgentMachine::default();
         assert_eq!(m.on_tick(t, Health::NotRunning), AgentAction::Start);
+        m.started();
         for i in 1..=100 {
             assert_eq!(m.on_tick(t + TICK * i, Health::Ready), AgentAction::None, "tick {i}");
         }
@@ -421,6 +484,7 @@ mod tests {
         let t = Instant::now();
         let mut m = AgentMachine::default();
         m.on_tick(t, Health::NotRunning);
+        m.started();
         let mut at = t;
         let mut tick = |m: &mut AgentMachine, h| {
             at += TICK;
@@ -438,27 +502,122 @@ mod tests {
         assert_eq!(tick(&mut m, Health::Missed), AgentAction::None);
     }
 
+    /// Each start fails 5 s after it began: the next is 60, 120, 240, 300, 300 s after that failure
     #[test]
     fn start_failures_back_off() {
         let t = Instant::now();
         let mut m = AgentMachine::default();
-        let starts: Vec<Duration> = (0..200u32)
-            .map(|i| TICK * i)
-            .filter(|&at| m.on_tick(t + at, Health::NotRunning) == AgentAction::Start)
-            .collect();
-        let gaps: Vec<u64> = starts.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
-        assert_eq!(starts[0], Duration::ZERO);
-        assert_eq!(gaps[..5], [60, 120, 240, 300, 300]);
-        assert!(gaps[5..].iter().all(|&g| g == 300), "{gaps:?}");
-        // an agent that worked starts the waits over
-        let now = t + TICK * 200;
-        assert_eq!(m.on_tick(now, Health::Ready), AgentAction::None);
-        for i in 1..=3 {
-            m.on_tick(now + TICK * i, Health::Missed);
+        let (mut failures, mut waits): (Vec<Instant>, Vec<u64>) = (Vec::new(), Vec::new());
+        for i in 0..2000u32 {
+            let now = t + S * i;
+            if m.on_tick(now, Health::NotRunning) == AgentAction::Start {
+                if let Some(failed) = failures.last() {
+                    waits.push((now - *failed).as_secs());
+                }
+                failures.push(now + 5 * S);
+                m.start_failed(now + 5 * S);
+            }
         }
-        let restarted = now + TICK * 3;
-        assert_eq!(m.on_tick(restarted + 50 * S, Health::NotRunning), AgentAction::None);
-        assert_eq!(m.on_tick(restarted + 60 * S, Health::NotRunning), AgentAction::Start);
+        assert_eq!(waits[..5], [60, 120, 240, 300, 300]);
+        assert!(waits[5..].iter().all(|&w| w == 300), "{waits:?}");
+    }
+
+    /// A start that took longer than the wait (an install, then the whole ready wait) still waits after its failure,
+    /// so the failure stays to be seen
+    #[test]
+    fn a_long_failed_start_waits_from_its_failure() {
+        let t = Instant::now();
+        let mut m = AgentMachine::default();
+        assert_eq!(m.on_tick(t, Health::NotRunning), AgentAction::Start);
+        m.start_failed(t + 70 * S);
+        assert_eq!(m.on_tick(t + 80 * S, Health::NotRunning), AgentAction::None);
+        assert_eq!(m.on_tick(t + 129 * S, Health::NotRunning), AgentAction::None);
+        assert_eq!(m.on_tick(t + 130 * S, Health::NotRunning), AgentAction::Start);
+    }
+
+    /// An agent that comes up but never passes a check (a zombie, a tree slower than 5 s) is restarted with growing
+    /// waits, not in a loop: a start that succeeds isn't an agent that works
+    #[test]
+    fn a_zombie_agent_is_restarted_with_backoff() {
+        let t = Instant::now();
+        let mut m = AgentMachine::default();
+        assert_eq!(m.on_tick(t, Health::NotRunning), AgentAction::Start);
+        let mut at = t;
+        let mut restarts = Vec::new();
+        m.started();
+        while restarts.len() < 3 {
+            at += TICK;
+            assert!(at < t + 3600 * S, "{restarts:?}");
+            if m.on_tick(at, Health::Missed) == AgentAction::Restart {
+                restarts.push(at);
+                m.started();
+            }
+        }
+        // the first as soon as three misses over two rounds make the loss plain, the next 60 s and 120 s after it
+        assert_eq!(restarts[0] - t, 3 * TICK);
+        assert_eq!(restarts[1] - restarts[0], 3 * TICK + 60 * S);
+        assert_eq!(restarts[2] - restarts[1], 3 * TICK + 120 * S);
+        // a check that passes starts the waits over
+        at += TICK;
+        assert_eq!(m.on_tick(at, Health::Ready), AgentAction::None);
+        for _ in 0..2 {
+            at += TICK;
+            assert_eq!(m.on_tick(at, Health::Missed), AgentAction::None);
+        }
+        at += TICK;
+        assert_eq!(m.on_tick(at, Health::Missed), AgentAction::Restart);
+    }
+
+    /// A loss that must wait is let go of at once (nothing is sent to it), and the start waits as a failed one does
+    #[test]
+    fn a_lost_agent_waits_without_being_used() {
+        let t = Instant::now();
+        let mut m = AgentMachine::default();
+        m.on_tick(t, Health::NotRunning);
+        m.started();
+        let restart = (1..=3).map(|i| m.on_tick(t + TICK * i, Health::Missed)).last();
+        assert_eq!(restart, Some(AgentAction::Restart));
+        assert!(!m.lost(), "restarted, not waiting");
+        m.started();
+        let lost_at = t + TICK * 6;
+        for i in 4..=6 {
+            assert_eq!(m.on_tick(t + TICK * i, Health::Missed), AgentAction::None);
+        }
+        assert!(m.lost());
+        // let go of: not running from here
+        assert_eq!(m.on_tick(lost_at + TICK, Health::NotRunning), AgentAction::None);
+        assert!(!m.lost());
+        assert_eq!(m.on_tick(lost_at + 59 * S, Health::NotRunning), AgentAction::None);
+        assert_eq!(m.on_tick(lost_at + 60 * S, Health::NotRunning), AgentAction::Start);
+    }
+
+    /// Rounds woken early (adb's device list, a start ending) can come seconds apart: misses count only once they
+    /// span two rounds' time
+    #[test]
+    fn misses_must_span_two_ticks() {
+        let t = Instant::now();
+        let mut m = AgentMachine::default();
+        m.on_tick(t, Health::NotRunning);
+        m.started();
+        assert_eq!(m.on_tick(t + S, Health::Ready), AgentAction::None);
+        let first = t + 2 * S;
+        for i in 0..5 {
+            assert_eq!(m.on_tick(first + S * i, Health::Missed), AgentAction::None, "miss {i}");
+        }
+        assert_eq!(m.on_tick(first + 2 * TICK - S, Health::Missed), AgentAction::None);
+        assert_eq!(m.on_tick(first + 2 * TICK, Health::Missed), AgentAction::Restart);
+    }
+
+    #[test]
+    fn only_a_local_file_error_is_a_missing_apk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, test) = (tmp.path().join("server.apk"), tmp.path().join("test.apk"));
+        let en = |e: &str| ictl_l10n::with_lang(ictl_l10n::Lang::En, || install_error(e, &server, &test));
+        // `pm path` failed on a device that may hold the agent: no word of the APKs, though neither is here
+        assert_eq!(en("device offline"), "Installing the UiAutomator2 agent failed: device offline");
+        // the local file couldn't be read
+        let read = format!("Cannot read {}: No such file or directory (os error 2)", server.display());
+        assert!(en(&read).starts_with(&format!("Agent APK not found at {}", server.display())), "{}", en(&read));
     }
 
     #[test]
@@ -466,16 +625,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (server, test) = (tmp.path().join("server.apk"), tmp.path().join("test.apk"));
         std::fs::write(&server, b"apk").unwrap();
-        let en = ictl_l10n::with_lang(ictl_l10n::Lang::En, || missing_apk(&server, &test)).unwrap();
+        let read = format!("Cannot read {}: No such file or directory (os error 2)", test.display());
+        let en = ictl_l10n::with_lang(ictl_l10n::Lang::En, || install_error(&read, &server, &test));
         assert_eq!(
             en,
             format!("Agent APK not found at {}; set {}/{}", test.display(), env::U2_SERVER_APK, env::U2_TEST_APK)
         );
-        let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || missing_apk(&server, &test)).unwrap();
+        let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || install_error(&read, &server, &test));
         assert!(zh.contains(&test.display().to_string()) && zh.contains(env::U2_TEST_APK), "{zh}");
-        std::fs::write(&test, b"apk").unwrap();
-        assert_eq!(missing_apk(&server, &test), None);
-        std::fs::remove_file(&server).unwrap();
-        assert!(missing_apk(&server, &test).unwrap().contains(&server.display().to_string()));
     }
 }
