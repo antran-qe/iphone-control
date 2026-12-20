@@ -489,7 +489,7 @@ async fn track_devices_returns_lists_that_arrive_in_one_write() {
 const GETPROP_EMULATOR: &str = include_str!("../../tests/fixtures/adb/getprop-emulator.txt");
 
 /// One shell v2 packet: id, `u32` little-endian length, data.
-fn packet(id: u8, data: &[u8]) -> Vec<u8> {
+pub(crate) fn packet(id: u8, data: &[u8]) -> Vec<u8> {
     let mut out = vec![id];
     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
     out.extend_from_slice(data);
@@ -509,7 +509,7 @@ async fn accept_service_raw(conn: &mut FakeConn) -> String {
 /// [`accept_service_raw`], and for a `shell,v2` service also read the close-stdin packet the
 /// client sends at once. A fake that hangs up with those bytes unread makes the client see a
 /// connection reset (macOS) instead of the end of the stream, and the test flakes.
-async fn accept_service(conn: &mut FakeConn) -> String {
+pub(crate) async fn accept_service(conn: &mut FakeConn) -> String {
     let service = accept_service_raw(conn).await;
     if service.starts_with("shell,v2") {
         let mut close = [0u8; 5];
@@ -808,6 +808,44 @@ async fn shell_spawn_wait_survives_being_cancelled_mid_packet() {
     assert!(cancelled.is_err(), "the packet is not complete yet");
     go.notify_one();
     assert_eq!(child.wait().await.unwrap(), 5);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_spawn_wait_again_returns_the_same_exit_code() {
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        conn.stream.write_all(&[packet(1, b"out\n"), packet(3, &[3])].concat()).await.unwrap();
+    })
+    .await;
+    let mut child = server.adb().shell_spawn("S1", "am instrument -w x").await.unwrap();
+    assert_eq!(child.wait().await.unwrap(), 3);
+    // The stream is at its end now; the code is remembered, not read again.
+    assert_eq!(child.wait().await.unwrap(), 3);
+    assert_eq!(child.wait().await.unwrap(), 3);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_spawn_keeps_only_the_tail_of_the_output() {
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        // About 40 KiB of stdout, then one line on stderr, then the exit.
+        let lines: Vec<u8> =
+            (0..1000).flat_map(|i| packet(1, format!("line {i:04} {}\n", "x".repeat(30)).as_bytes())).collect();
+        let wire = [lines, packet(2, b"INSTRUMENTATION_ABORTED: no such test\r\n"), packet(3, &[1])].concat();
+        conn.stream.write_all(&wire).await.unwrap();
+    })
+    .await;
+    let mut child = server.adb().shell_spawn("S1", "am instrument -w x").await.unwrap();
+    assert_eq!(child.output_tail(), "");
+    assert_eq!(child.wait().await.unwrap(), 1);
+    let tail = child.output_tail();
+    assert!(tail.len() <= 4096, "{}", tail.len());
+    assert!(tail.len() > 4000, "the tail keeps what fits: {}", tail.len());
+    assert!(tail.ends_with("INSTRUMENTATION_ABORTED: no such test\n"), "{tail:?}");
+    assert!(tail.contains("line 0999"), "{tail:?}");
+    assert!(!tail.contains("line 0000"), "{tail:?}");
     server.finish().await;
 }
 

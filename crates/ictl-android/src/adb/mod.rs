@@ -12,7 +12,7 @@ mod shell;
 mod sync;
 
 pub use devices::{DeviceTracker, Endpoint, EndpointState};
-pub use shell::{ShellChild, ShellOutput};
+pub use shell::{OUTPUT_TAIL, ShellChild, ShellOutput};
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

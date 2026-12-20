@@ -8,22 +8,22 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const SERIAL: &str = "emulator-5554";
-const STATUS: &str = include_str!("../../tests/fixtures/u2/status.json");
+pub(crate) const STATUS: &str = include_str!("../../tests/fixtures/u2/status.json");
 const SESSION: &str = include_str!("../../tests/fixtures/u2/session.json");
-const SOURCE: &str = include_str!("../../tests/fixtures/u2/source-settings.json");
+pub(crate) const SOURCE: &str = include_str!("../../tests/fixtures/u2/source-settings.json");
 /// The session id in `session.json`.
-const SESSION_ID: &str = "40e9a3b3-76b6-4940-8397-dcee91d2f85c";
+pub(crate) const SESSION_ID: &str = "40e9a3b3-76b6-4940-8397-dcee91d2f85c";
 
 /// One HTTP request the fake agent received.
 #[derive(Debug, Clone)]
-struct Seen {
-    method: String,
-    path: String,
-    body: Option<Value>,
+pub(crate) struct Seen {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) body: Option<Value>,
 }
 
 /// What the fake agent does with a request: answer with a status and a body, or say nothing.
-enum Answer {
+pub(crate) enum Answer {
     Json(u16, String),
     Silent,
 }
@@ -52,13 +52,13 @@ async fn read_http(stream: &mut TcpStream) -> Seen {
 
 /// A fake adb server whose every connection asks for `tcp:6790` on [`SERIAL`] and then carries
 /// one HTTP request, answered by `answer`. Every request is recorded, answered or not.
-struct FakeU2 {
+pub(crate) struct FakeU2 {
     server: FakeAdb,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
 impl FakeU2 {
-    async fn start(answer: impl Fn(&Seen) -> Answer + Send + Sync + 'static) -> Self {
+    pub(crate) async fn start(answer: impl Fn(&Seen) -> Answer + Send + Sync + 'static) -> Self {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let answer = Arc::new(answer);
         let server = FakeAdb::start({
@@ -94,27 +94,27 @@ impl FakeU2 {
         Self { server, seen }
     }
 
-    fn client(&self) -> U2Client {
+    pub(crate) fn client(&self) -> U2Client {
         U2Client::new(self.server.adb(), SERIAL.into())
     }
 
     /// A client that already holds the session of `session.json`.
-    fn client_in_session(&self) -> U2Client {
+    pub(crate) fn client_in_session(&self) -> U2Client {
         let client = self.client();
         *client.session.lock().unwrap() = Some(SESSION_ID.into());
         client
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 
-    async fn finish(self) {
+    pub(crate) async fn finish(self) {
         self.server.finish().await;
     }
 }
 
-fn ok_null() -> Answer {
+pub(crate) fn ok_null() -> Answer {
     Answer::Json(200, format!(r#"{{"sessionId":"{SESSION_ID}","value":null}}"#))
 }
 

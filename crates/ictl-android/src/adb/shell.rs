@@ -178,36 +178,67 @@ impl Adb {
     }
 
     /// Start `cmd` and return at once, for something that runs as long as a session does
-    /// (`am instrument -w ...`). Its output is not kept: [`ShellChild::wait`] reads it away so the
-    /// device never blocks on a full socket.
+    /// (`am instrument -w ...`). [`ShellChild::wait`] reads its output away so the device never
+    /// blocks on a full socket, and keeps the last [`OUTPUT_TAIL`] bytes of it for
+    /// [`ShellChild::output_tail`].
     pub async fn shell_spawn(&self, serial: &str, cmd: &str) -> Result<ShellChild, AdbError> {
         let mut stream = self.open(serial, &format!("shell,v2,raw:{cmd}")).await?;
         close_stdin(&mut stream).await;
-        Ok(ShellChild { packets: PacketReader::new(stream) })
+        Ok(ShellChild { packets: PacketReader::new(stream), exit: None, tail: Vec::new() })
     }
 }
+
+/// How much of a spawned command's output [`ShellChild`] keeps: enough for an error message
+/// (`am instrument` says why it failed in its last lines), not a log.
+pub const OUTPUT_TAIL: usize = 4096;
 
 /// A command started by [`Adb::shell_spawn`].
 #[derive(Debug)]
 pub struct ShellChild {
     packets: PacketReader<AdbStream>,
+    /// Set once the exit packet came, so a second `wait` has something to say.
+    exit: Option<i32>,
+    /// The last [`OUTPUT_TAIL`] bytes of stdout and stderr, in the order they arrived.
+    tail: Vec<u8>,
 }
 
 impl ShellChild {
-    /// Wait for the command to exit and return its exit code. Cancel-safe: dropping the future
-    /// (a timeout, a `select!`) and calling `wait` again carries on where it stopped. A stream that
-    /// ends without an exit code is an error.
+    /// Wait for the command to exit and return its exit code, again and again if asked: the code
+    /// is kept. Cancel-safe: dropping the future (a timeout, a `select!`) and calling `wait` again
+    /// carries on where it stopped. A stream that ends without an exit code is an error.
     pub async fn wait(&mut self) -> Result<i32, AdbError> {
+        if let Some(code) = self.exit {
+            return Ok(code);
+        }
         loop {
             match self.packets.next().await? {
-                Some(Packet::Exit(code)) => return Ok(code),
-                Some(_) => {}
+                Some(Packet::Exit(code)) => {
+                    self.exit = Some(code);
+                    return Ok(code);
+                }
+                Some(Packet::Stdout(data) | Packet::Stderr(data)) => self.keep(&data),
                 None => return Err(no_exit()),
             }
         }
     }
 
-    /// Close the stream. The device ends the command when its shell loses the connection.
+    /// What the command printed last (at most [`OUTPUT_TAIL`] bytes, stdout and stderr together),
+    /// as text. It grows only while [`ShellChild::wait`] runs, since that is what reads the
+    /// stream: ask after `wait` returned or was given up on.
+    pub fn output_tail(&self) -> String {
+        String::from_utf8_lossy(&self.tail).replace('\r', "")
+    }
+
+    fn keep(&mut self, data: &[u8]) {
+        self.tail.extend_from_slice(data);
+        if let Some(extra) = self.tail.len().checked_sub(OUTPUT_TAIL) {
+            self.tail.drain(..extra);
+        }
+    }
+
+    /// Drop the stream. This is not a reliable way to stop the command: on an emulator it ended
+    /// the `am` client but left the instrumented agent running and answering. To be sure, stop
+    /// the package itself (`am force-stop`), as [`crate::agent::start`] does before it starts.
     pub fn kill(self) {
         drop(self);
     }
