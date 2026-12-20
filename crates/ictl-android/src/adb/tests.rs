@@ -496,12 +496,26 @@ fn packet(id: u8, data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Accept `host:transport:<serial>` and the service, returning the service request.
-async fn accept_service(conn: &mut FakeConn) -> String {
+/// Accept `host:transport:<serial>` and the service, returning the service request. The client's
+/// close-stdin packet that follows a `shell,v2` service is left unread.
+async fn accept_service_raw(conn: &mut FakeConn) -> String {
     assert!(conn.read_request().await.starts_with("host:transport:"));
     conn.okay().await;
     let service = conn.read_request().await;
     conn.okay().await;
+    service
+}
+
+/// [`accept_service_raw`], and for a `shell,v2` service also read the close-stdin packet the
+/// client sends at once. A fake that hangs up with those bytes unread makes the client see a
+/// connection reset (macOS) instead of the end of the stream, and the test flakes.
+async fn accept_service(conn: &mut FakeConn) -> String {
+    let service = accept_service_raw(conn).await;
+    if service.starts_with("shell,v2") {
+        let mut close = [0u8; 5];
+        conn.stream.read_exact(&mut close).await.expect("close-stdin packet");
+        assert_eq!(close, [4, 0, 0, 0, 0]);
+    }
     service
 }
 
@@ -576,7 +590,7 @@ async fn shell_closes_stdin_so_a_reading_command_ends() {
     let server = FakeAdb::start(move |mut conn| {
         let tx = tx.clone();
         async move {
-            accept_service(&mut conn).await;
+            accept_service_raw(&mut conn).await;
             let mut close = [0u8; 5];
             conn.stream.read_exact(&mut close).await.unwrap();
             tx.send(close).unwrap();
@@ -589,7 +603,9 @@ async fn shell_closes_stdin_so_a_reading_command_ends() {
     server.finish().await;
 }
 
-#[tokio::test(start_paused = true)]
+// The timeout tests run on the real clock: a paused one jumps ahead whenever the runtime idles on
+// the socket, so the client could give up before the fake had read its request.
+#[tokio::test]
 async fn shell_times_out() {
     let server = FakeAdb::start(|mut conn| async move {
         accept_service(&mut conn).await;
@@ -598,7 +614,7 @@ async fn shell_times_out() {
         read_until_closed(&mut conn).await;
     })
     .await;
-    let err = server.adb().shell("S1", "sleep 99", Duration::from_millis(100)).await.unwrap_err();
+    let err = server.adb().shell("S1", "sleep 99", Duration::from_millis(300)).await.unwrap_err();
     assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err:?}");
     server.finish().await;
 }
@@ -664,14 +680,14 @@ async fn exec_reads_binary_to_eof() {
     server.finish().await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn exec_times_out_when_the_stream_never_ends() {
     let server = FakeAdb::start(|mut conn| async move {
         accept_service(&mut conn).await;
         read_until_closed(&mut conn).await;
     })
     .await;
-    let err = server.adb().exec("S1", "cat", Duration::from_secs(1)).await.unwrap_err();
+    let err = server.adb().exec("S1", "cat", Duration::from_millis(300)).await.unwrap_err();
     assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err:?}");
     server.finish().await;
 }
@@ -814,7 +830,7 @@ async fn shell_spawn_kill_closes_the_stream() {
     let server = FakeAdb::start(move |mut conn| {
         let tx = tx.clone();
         async move {
-            accept_service(&mut conn).await;
+            accept_service_raw(&mut conn).await;
             // The close-stdin packet, then nothing until the client hangs up.
             tx.send(read_until_closed(&mut conn).await).unwrap();
         }
