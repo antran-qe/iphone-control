@@ -7,3 +7,4 @@
 //! See section 5 of the Android spec.
 
 pub mod adb;
+pub mod identity;
