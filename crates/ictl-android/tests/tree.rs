@@ -127,23 +127,48 @@ fn hierarchy(windows: &[String]) -> String {
     )
 }
 
+/// A dump cut into its windows: the lines before the first window, one block of lines per window
+/// (each starts at a line indented by two spaces), and the lines after the last one.
+struct Windows<'a> {
+    head: Vec<&'a str>,
+    blocks: Vec<Vec<&'a str>>,
+    tail: Vec<&'a str>,
+}
+
+impl<'a> Windows<'a> {
+    fn split(xml: &'a str) -> Self {
+        let lines: Vec<&str> = xml.split("\r\n").collect();
+        let starts: Vec<usize> =
+            (0..lines.len()).filter(|&i| lines[i].starts_with("  <") && !lines[i].starts_with("  </")).collect();
+        let end = lines.iter().rposition(|l| l.starts_with("  </")).unwrap() + 1;
+        let blocks = starts
+            .iter()
+            .enumerate()
+            .map(|(k, &s)| lines[s..starts.get(k + 1).copied().unwrap_or(end)].to_vec())
+            .collect();
+        Windows { head: lines[..starts[0]].to_vec(), blocks, tail: lines[end..].to_vec() }
+    }
+
+    /// The index of the window of `package`.
+    fn position(&self, package: &str) -> usize {
+        let marker = format!("package=\"{package}\"");
+        self.blocks.iter().position(|b| b[0].contains(&marker)).unwrap()
+    }
+
+    fn join(&self) -> String {
+        let blocks: Vec<&str> = self.blocks.iter().flatten().copied().collect();
+        [self.head.as_slice(), &blocks, &self.tail].concat().join("\r\n")
+    }
+}
+
 /// `keyboard-up.xml` with the keyboard window moved to the end of the dump: the order a reader
-/// would expect if the dump listed windows bottom to top. Each window is a block of lines
-/// starting at a line indented by two spaces.
+/// would expect if the dump listed windows bottom to top.
 fn keyboard_last(xml: &str) -> String {
-    let lines: Vec<&str> = xml.split("\r\n").collect();
-    let starts: Vec<usize> =
-        (0..lines.len()).filter(|&i| lines[i].starts_with("  <") && !lines[i].starts_with("  </")).collect();
-    let end = lines.iter().rposition(|l| l.starts_with("  </")).unwrap() + 1;
-    let mut blocks: Vec<&[&str]> =
-        starts.iter().enumerate().map(|(k, &s)| &lines[s..starts.get(k + 1).copied().unwrap_or(end)]).collect();
-    let ime = blocks.iter().position(|b| b[0].contains(&format!("package=\"{IME}\""))).unwrap();
-    let moved = blocks.remove(ime);
-    blocks.push(moved);
-    let mut out: Vec<&str> = lines[..starts[0]].to_vec();
-    out.extend(blocks.concat());
-    out.extend(&lines[end..]);
-    out.join("\r\n")
+    let mut windows = Windows::split(xml);
+    let ime = windows.position(IME);
+    let moved = windows.blocks.remove(ime);
+    windows.blocks.push(moved);
+    windows.join()
 }
 
 /// Every text and id of the system bars' windows in a dump: SystemUI's, and Launcher3's taskbar.
@@ -781,14 +806,10 @@ fn landscape_keyboard_covers_what_is_under_it() {
     assert!(matches!(tree.tap_point(only(&tree, "Device only")), TapPoint::Center(_)), "above the keyboard");
 }
 
-/// The lines of the window of `package` in a dump, as `keyboard_last` cuts them.
+/// The lines of the window of `package` in a dump.
 fn window_block(xml: &str, package: &str) -> String {
-    let lines: Vec<&str> = xml.split("\r\n").collect();
-    let starts: Vec<usize> =
-        (0..lines.len()).filter(|&i| lines[i].starts_with("  <") && !lines[i].starts_with("  </")).collect();
-    let end = lines.iter().rposition(|l| l.starts_with("  </")).unwrap() + 1;
-    let k = starts.iter().position(|&s| lines[s].contains(&format!("package=\"{package}\""))).unwrap();
-    lines[starts[k]..starts.get(k + 1).copied().unwrap_or(end)].join("\r\n")
+    let windows = Windows::split(xml);
+    windows.blocks[windows.position(package)].join("\r\n")
 }
 
 #[test]
@@ -827,7 +848,10 @@ fn pixel_keyboard_up_maps() {
     // in the gesture navigation strip at the bottom of its window.
     let backs = ictl_ui::find(&tree.elements, "Back");
     assert_eq!(backs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["", "input_method_nav_back"]);
-    assert!(backs.iter().all(|e| matches!(tree.tap_point(e), TapPoint::Center(_))));
+    assert!(backs.iter().all(|e| matches!(tree.tap_point(e), TapPoint::Center(_)))); // Gboard's key labels are the English ones, whatever language the phone's keyboard was in.
+    for key in ["Delete", "Space", "Shift", "Clipboard", "Settings", "Voice typing", "Emoji button"] {
+        only(&tree, key);
+    }
 }
 
 /// The Pixel's docked keyboard over Pixel Settings home: nothing on the real search screen lies
@@ -848,6 +872,14 @@ fn pixel_keyboard_covers_the_rows_under_it() {
         }
     }
     assert!(matches!(tree.tap_point(only(&tree, "Network & internet")), TapPoint::Center(_)), "above it");
+    // "Storage" is the last row, 2324 px down: it lies under the keyboard's gesture navigation strip
+    // (2274 px and below), not under its keys, and the keyboard window covers it all the same.
+    let storage = only(&tree, "Storage");
+    assert!((storage.visible.y * 2.625).round() >= 2274.0, "under the strip: {storage:?}");
+    match tree.tap_point(storage) {
+        TapPoint::Covered { by } => assert!(by.starts_with("com.google.android.i"), "Storage: {by}"),
+        other => panic!("Storage: {other:?}"),
+    }
 }
 
 #[test]
