@@ -111,27 +111,55 @@ pub fn focused_package(dumpsys_window: &str) -> Option<String> {
     package_of(title?).map(str::to_string)
 }
 
-/// Who has the input focus, from the output of `dumpsys window`: an app's package, or the owner
-/// of a window that is not an app's; never `None` while a window has the focus.
+/// Who has the input focus, from the output of `dumpsys window`: the package that owns the
+/// focused window; never `None` while a window has the focus.
 ///
-/// Unlike [`focused_package`], a focused window that is not an app names its owner: SystemUI's
-/// windows (`NotificationShade`, `StatusBar`, `Keyguard`, ...) are `com.android.systemui`, any
-/// other title (an ANR dialog, a popup) is the title itself, and a focused window whose title
+/// Unlike [`focused_package`], a focused window that is not an app's activity still names its
+/// owner. The owner is the `package=` of the window's own block (`Window #<n> Window{…}:`) in the
+/// dump: an app's popup or overflow menu (`PopupWindow:<hash>`, `Pop-Up Window`) is the app's,
+/// SystemUI's shade and bars are `com.android.systemui`, an ANR dialog is `android`. Without that
+/// block (a dump cut short), a `pkg/Activity` title gives its package, SystemUI's own titles give
+/// `com.android.systemui`, and any other title is the title itself; a focused window whose title
 /// cannot be read is the whole value of the line. Only when `mCurrentFocus` is `null` or missing
 /// does it fall back to the app in `mFocusedApp=`; `None` when that is unknown too.
 pub fn focus_owner(dumpsys_window: &str) -> Option<String> {
     let Some(title) = title_after(dumpsys_window, "mCurrentFocus=") else {
         return title_after(dumpsys_window, "mFocusedApp=")?.and_then(package_of).map(str::to_string);
     };
-    let Some(title) = title else {
-        let line = dumpsys_window.lines().map(str::trim_start).find_map(|l| l.strip_prefix("mCurrentFocus="))?;
-        return Some(line.trim().to_string());
-    };
+    let window = value_after(dumpsys_window, "mCurrentFocus=")?;
+    if let Some(pkg) = window_package(dumpsys_window, window) {
+        return Some(pkg.to_string());
+    }
+    let Some(title) = title else { return Some(window.to_string()) };
     if let Some(pkg) = package_of(title) {
         return Some(pkg.to_string());
     }
     let system_ui = SYSTEM_UI_WINDOWS.iter().any(|prefix| title.starts_with(prefix));
     Some(if system_ui { SYSTEM_UI } else { title }.to_string())
+}
+
+/// The value of the first line that starts with `key`, trimmed.
+fn value_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().map(str::trim_start).find_map(|l| l.strip_prefix(key)).map(str::trim)
+}
+
+/// The `package=` of the block of `window` (`Window{hash u<user> <title>}`) in the windows
+/// section of `dumpsys window`: the block starts at `Window #<n> <window>:` and ends at the next
+/// `Window #`. `None` when the dump has no such block, or the block names no package.
+fn window_package<'a>(dumpsys_window: &'a str, window: &str) -> Option<&'a str> {
+    let header = format!("{window}:");
+    let is_header = |line: &str| {
+        line.strip_prefix("Window #").and_then(|rest| rest.split_once(' ')).is_some_and(|(n, rest)| {
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && rest.trim_end() == header
+        })
+    };
+    let mut lines = dumpsys_window.lines().map(str::trim_start);
+    lines.find(|l| is_header(l))?;
+    lines
+        .take_while(|l| !l.starts_with("Window #"))
+        .flat_map(str::split_whitespace)
+        .find_map(|token| token.strip_prefix("package="))
+        .filter(|pkg| !pkg.is_empty())
 }
 
 /// The package of the current keyboard, from the output of
@@ -152,6 +180,8 @@ mod tests {
     const PIXEL_LOCKED: &str = include_str!("../tests/fixtures/system/pixel-locked-dumpsys-window.txt");
     const EMULATOR_UNLOCKED: &str = include_str!("../tests/fixtures/system/emulator-unlocked-dumpsys-window.txt");
     const PIXEL_UNLOCKED: &str = include_str!("../tests/fixtures/system/pixel-unlocked-dumpsys-window.txt");
+    /// Settings' overflow menu open on the emulator: the focus lines and three window blocks.
+    const EMULATOR_POPUP: &str = include_str!("../tests/fixtures/system/emulator-popup-dumpsys-window.txt");
 
     #[test]
     fn lock_states_from_fixtures() {
@@ -260,11 +290,59 @@ mod tests {
             focus("Application Not Responding: com.example.app").as_deref(),
             Some("Application Not Responding: com.example.app")
         );
+        // A title alone, with no window block in the dump to name its owner, is the last resort.
         assert_eq!(focus("PopupWindow:6b7a2f").as_deref(), Some("PopupWindow:6b7a2f"));
         assert_eq!(focus("com.example.other/.Dialog").as_deref(), Some("com.example.other"));
         // A focused window whose title cannot be read is still not unknown.
         let odd = format!("  mCurrentFocus=Window{{9 uX com.example.app/.Main}}\n{app}");
         assert_eq!(focus_owner(&odd).as_deref(), Some("Window{9 uX com.example.app/.Main}"));
+    }
+
+    /// An app's own popup (an overflow menu) has the focus: its window block names the app, which
+    /// is what a tree read under it names too. Trimmed from the emulator's `dumpsys window` with
+    /// the overflow menu of Settings' app list open.
+    #[test]
+    fn a_popup_is_owned_by_its_app() {
+        assert_eq!(focused_package(EMULATOR_POPUP), None, "the title is no package");
+        assert_eq!(focus_owner(EMULATOR_POPUP).as_deref(), Some("com.android.settings"));
+        // The same dump with the shade focused: its block names SystemUI.
+        let shade = EMULATOR_POPUP.replace(
+            "mCurrentFocus=Window{338e17a u0 Pop-Up Window}",
+            "mCurrentFocus=Window{983bd46 u0 NotificationShade}",
+        );
+        assert_eq!(focus_owner(&shade).as_deref(), Some("com.android.systemui"));
+        // A focused window whose block is not in the dump falls back to its title.
+        let unlisted = EMULATOR_POPUP
+            .replace("mCurrentFocus=Window{338e17a u0 Pop-Up Window}", "mCurrentFocus=Window{1 u0 Pop-Up Window}");
+        assert_eq!(focus_owner(&unlisted).as_deref(), Some("Pop-Up Window"));
+    }
+
+    #[test]
+    fn a_window_block_names_the_owner_of_any_title() {
+        let dump = |title: &str, package: &str| {
+            format!(
+                "  mCurrentFocus=Window{{9 u0 {title}}}\n  mFocusedApp=ActivityRecord{{1 u0 com.example.app/.Main t5}}\n\
+                 WINDOW MANAGER WINDOWS (dumpsys window windows)\n\
+                 \x20 Window #0 Window{{8 u0 Other}}:\n\
+                 \x20   mOwnerUid=10101 showForAllUsers=false package=com.example.other appop=NONE\n\
+                 \x20 Window #1 Window{{9 u0 {title}}}:\n\
+                 \x20   mDisplayId=0 taskId=5 mSession=Session{{1 2:u0a100}}\n\
+                 \x20   mOwnerUid=10100 showForAllUsers=false package={package} appop=NONE\n\
+                 \x20 Window #2 Window{{7 u0 Next}}:\n\
+                 \x20   mOwnerUid=10102 showForAllUsers=false package=com.example.next appop=NONE\n"
+            )
+        };
+        assert_eq!(focus_owner(&dump("PopupWindow:6b7a2f", "com.example.app")).as_deref(), Some("com.example.app"));
+        assert_eq!(
+            focus_owner(&dump("NotificationShade", "com.android.systemui")).as_deref(),
+            Some("com.android.systemui")
+        );
+        // An ANR dialog is the system's: its block names `android`, not the app it is about.
+        let anr = dump("Application Not Responding: com.example.app", "android");
+        assert_eq!(focus_owner(&anr).as_deref(), Some("android"));
+        // A block without a package says nothing: the title decides.
+        let bare = dump("StatusBar", "").replace("package= ", "");
+        assert_eq!(focus_owner(&bare).as_deref(), Some("com.android.systemui"));
     }
 
     #[test]

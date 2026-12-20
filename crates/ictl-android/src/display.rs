@@ -12,8 +12,10 @@ const BASE_DENSITY: f64 = 160.0;
 /// The line of `dumpsys display` with the display info the window manager set on a logical
 /// display: its `rotation N` is the rotation the UI is drawn in.
 const OVERRIDE_INFO_KEY: &str = "mOverrideDisplayInfo=DisplayInfo{";
-/// The field of a `DisplayInfo{…}` that names the built-in display.
-const BUILT_IN_DISPLAY: &str = "displayId 0";
+/// The field of a `DisplayInfo{…}` that names the built-in display. Android 11 prints the name
+/// and the id in one quoted field (`"Built-in Screen, displayId 0"`), so there the field ends with
+/// the closing quote.
+const BUILT_IN_DISPLAY: [&str; 2] = ["displayId 0", "displayId 0\""];
 
 /// The size, density and rotation of one display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,14 +106,17 @@ fn wm_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 ///
 /// It is the `rotation N` of the `mOverrideDisplayInfo` of the built-in display (display 0): the
 /// logical rotation the UI is drawn in, a `Surface.ROTATION_*` value of 0, 1, 2 or 3 quarter
-/// turns. The `mCurrentOrientation=` of a display device is not used: it is the orientation of
-/// the projection onto the panel, which differs from the UI rotation when the panel is mounted
+/// turns. Both formats are read: Android 11's `DisplayInfo{"Built-in Screen, displayId 0", …}`
+/// and the later `DisplayInfo{"Built-in Screen", displayId 0, …}`. `None` also for
+/// `mOverrideDisplayInfo=null`, which display 0 shows for a moment before the window manager sets
+/// it. The `mCurrentOrientation=` of a display device is not used: it is the orientation of the
+/// projection onto the panel, which differs from the UI rotation when the panel is mounted
 /// turned, and the first one in the dump may belong to another display device.
 pub fn parse_rotation(dumpsys_display: &str) -> Option<u16> {
     let info = dumpsys_display
         .lines()
         .filter_map(|line| line.trim().strip_prefix(OVERRIDE_INFO_KEY))
-        .find(|info| info.split(", ").any(|field| field == BUILT_IN_DISPLAY))?;
+        .find(|info| info.split(", ").any(|field| BUILT_IN_DISPLAY.contains(&field)))?;
     let rest = info.split(", ").find_map(|field| field.strip_prefix("rotation "))?;
     match rest.parse::<u16>() {
         Ok(quarters @ 0..=3) => Some(quarters * 90),
@@ -263,6 +268,31 @@ mod tests {
         assert_eq!(d.geometry().id, "2000x1080@480r90");
         let d = Display::parse(EMU_OVERRIDE_SIZE, EMU_OVERRIDE_DENSITY, 270).unwrap();
         assert_eq!(d.px, (2000, 1080));
+    }
+
+    /// Android 11 (API 30) prints the name and the id in one quoted field:
+    /// `DisplayInfo{"Built-in Screen, displayId 0", uniqueId "local:…", …}`; from Android 12 on
+    /// it is `DisplayInfo{"Built-in Screen", displayId 0, …}`. This line was built from AOSP's
+    /// `DisplayInfo.toString` of Android 11, not captured from a device.
+    #[test]
+    fn rotation_of_display_0_in_the_android_11_format() {
+        let line = |id: &str, rotation: u8| {
+            format!(
+                "    mOverrideDisplayInfo=DisplayInfo{{\"Built-in Screen, displayId {id}\", uniqueId \"local:4619827259835644672\", app 2154 x 1080, real 2280 x 1080, largest app 2154 x 2154, smallest app 1080 x 1027, mode 1, defaultMode 1, modes [{{id=1, width=1080, height=2280, fps=60.0}}], colorMode 0, supportedColorModes [0], hdrCapabilities null, rotation {rotation}, density 440 (403.411 x 403.041) dpi, layerStack 0, appVsyncOff 1000000, presDeadline 16666666, type INTERNAL, address {{port=0}}, deviceProductInfo null, state ON, FLAG_SECURE, FLAG_SUPPORTS_PROTECTED_BUFFERS, removeMode 0}}\n"
+            )
+        };
+        assert_eq!(parse_rotation(&line("0", 1)), Some(90));
+        assert_eq!(parse_rotation(&line("0", 0)), Some(0));
+        // Another display's id that starts or ends with 0 is not display 0.
+        assert_eq!(parse_rotation(&line("01", 1)), None);
+        assert_eq!(parse_rotation(&line("10", 1)), None);
+        // Display 0 wins over another display listed before it, in either format.
+        assert_eq!(parse_rotation(&format!("{}{}", line("10", 1), line("0", 3))), Some(270));
+        let newer = "    mOverrideDisplayInfo=DisplayInfo{\"Built-in Screen\", displayId 10, rotation 1, state ON}\n";
+        assert_eq!(parse_rotation(&format!("{newer}{}", line("0", 2))), Some(180));
+        assert_eq!(parse_rotation("    mOverrideDisplayInfo=DisplayInfo{\"x\", displayId 01, rotation 1}\n"), None);
+        // Before the window manager sets it, there is no info to read.
+        assert_eq!(parse_rotation("    mOverrideDisplayInfo=null\n"), None);
     }
 
     /// The rotation of the built-in display (display 0) as the UI sees it, not the first

@@ -18,6 +18,7 @@ const EMU_DENSITY: &str = include_str!("../../tests/fixtures/display/emulator-po
 const EMU_PORTRAIT: &str = include_str!("../../tests/fixtures/display/emulator-portrait-dumpsys-display.txt");
 const EMU_LANDSCAPE: &str = include_str!("../../tests/fixtures/display/emulator-landscape-dumpsys-display.txt");
 const EMU_WINDOW: &str = include_str!("../../tests/fixtures/system/emulator-unlocked-dumpsys-window.txt");
+const EMU_POPUP_WINDOW: &str = include_str!("../../tests/fixtures/system/emulator-popup-dumpsys-window.txt");
 const PIXEL_LOCKED_WINDOW: &str = include_str!("../../tests/fixtures/system/pixel-locked-dumpsys-window.txt");
 const GETPROP: &str = include_str!("../../tests/fixtures/adb/getprop-emulator.txt");
 const SESSION: &str = include_str!("../../tests/fixtures/u2/session.json");
@@ -238,8 +239,8 @@ async fn screen_follows_the_rotation() {
     dev.finish().await;
 }
 
-/// A display 0 without its logical display info (a moment before the window manager sets it,
-/// or Android 11 and older) has no rotation: an error, not an upright screen.
+/// A display 0 without its logical display info (`null` for a moment before the window manager
+/// sets it) has no rotation: an error, not an upright screen.
 #[tokio::test]
 async fn a_rotation_that_cannot_be_read_is_an_error() {
     let missing = "  Display 0:\n    mDisplayId=0\n    mOverrideDisplayInfo=null\n";
@@ -359,6 +360,38 @@ async fn a_cached_upright_tree_is_not_tapped_after_a_turn() {
 async fn a_cached_tree_is_tapped_when_nothing_changed() {
     let dev = FakeDevice::start(upright, settings_agent).await;
     let mut s = dev.surface();
+    let mut c = Caches::default();
+    run::tree(&mut s, &mut c, Duration::ZERO).await.unwrap();
+    let sel = ElementSelector::default();
+    let target = TapTarget {
+        text: "Network & internet",
+        index: 0,
+        max_age: Duration::from_secs(60),
+        scroll: None,
+        selector: &sel,
+    };
+    let (msg, missed) = en(run::tap_element(&mut s, &mut c, target, &mut || true)).await.unwrap();
+    assert!(msg.starts_with("Tapped "), "{msg}");
+    assert!(!missed);
+    assert_eq!(dev.inputs().len(), 1);
+    dev.finish().await;
+}
+
+/// An app's own popup has the focus (Settings' overflow menu): it is the app's, so a cached tap
+/// into the app is not refused as a change of foreground app.
+#[tokio::test]
+async fn a_cached_tap_goes_through_with_the_apps_own_popup_focused() {
+    let dev = FakeDevice::start(
+        |cmd| match cmd {
+            GEOMETRY_CMD => geometry(EMU_PORTRAIT),
+            WINDOW_CMD => EMU_POPUP_WINDOW.into(),
+            other => panic!("unexpected shell command {other:?}"),
+        },
+        settings_agent,
+    )
+    .await;
+    let mut s = dev.surface();
+    assert_eq!(s.foreground().await.unwrap().as_deref(), Some("com.android.settings"));
     let mut c = Caches::default();
     run::tree(&mut s, &mut c, Duration::ZERO).await.unwrap();
     let sel = ElementSelector::default();

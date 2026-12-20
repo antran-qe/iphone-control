@@ -96,8 +96,8 @@ impl AndroidSurface {
 }
 
 /// The display of `serial` now: size, density and rotation. A rotation that cannot be read is an
-/// error, never taken as upright: display 0 has no logical display info for a moment before the
-/// window manager sets it, and none at all on Android 11 and older.
+/// error, never taken as upright: display 0's logical display info is `null` for a moment before
+/// the window manager sets it, and a tap converted with a guessed rotation would land elsewhere.
 pub async fn read_display(adb: &Adb, serial: &str) -> Result<Display, String> {
     let out = adb
         .shell(serial, GEOMETRY_CMD, SHELL_TIMEOUT)
