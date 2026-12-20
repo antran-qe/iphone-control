@@ -9,7 +9,11 @@ use ictl_types::{DisplayGeometry, ScreenSize};
 
 /// The density at which one px is one dp.
 const BASE_DENSITY: f64 = 160.0;
-const ROTATION_KEY: &str = "mCurrentOrientation=";
+/// The line of `dumpsys display` with the display info the window manager set on a logical
+/// display: its `rotation N` is the rotation the UI is drawn in.
+const OVERRIDE_INFO_KEY: &str = "mOverrideDisplayInfo=DisplayInfo{";
+/// The field of a `DisplayInfo{…}` that names the built-in display.
+const BUILT_IN_DISPLAY: &str = "displayId 0";
 
 /// The size, density and rotation of one display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,12 +97,18 @@ fn wm_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// The rotation of the screen in degrees, from `dumpsys display`; `None` when it is not there.
 ///
-/// The key is `mCurrentOrientation=`, the orientation of the display device, which is a
-/// `Surface.ROTATION_*` value: 0, 1, 2 or 3 quarter turns.
+/// It is the `rotation N` of the `mOverrideDisplayInfo` of the built-in display (display 0): the
+/// logical rotation the UI is drawn in, a `Surface.ROTATION_*` value of 0, 1, 2 or 3 quarter
+/// turns. The `mCurrentOrientation=` of a display device is not used: it is the orientation of
+/// the projection onto the panel, which differs from the UI rotation when the panel is mounted
+/// turned, and the first one in the dump may belong to another display device.
 pub fn parse_rotation(dumpsys_display: &str) -> Option<u16> {
-    let rest = &dumpsys_display[dumpsys_display.find(ROTATION_KEY)? + ROTATION_KEY.len()..];
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    match digits.parse::<u16>() {
+    let info = dumpsys_display
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(OVERRIDE_INFO_KEY))
+        .find(|info| info.split(", ").any(|field| field == BUILT_IN_DISPLAY))?;
+    let rest = info.split(", ").find_map(|field| field.strip_prefix("rotation "))?;
+    match rest.parse::<u16>() {
         Ok(quarters @ 0..=3) => Some(quarters * 90),
         _ => None,
     }
@@ -217,6 +227,39 @@ mod tests {
         assert_eq!(parse_rotation(EMU_LANDSCAPE_DUMPSYS), Some(90));
         assert_eq!(parse_rotation(PIXEL_PORTRAIT_DUMPSYS), Some(0));
         assert_eq!(parse_rotation("nothing here"), None);
-        assert_eq!(parse_rotation("    mCurrentOrientation=7\n"), None);
+        assert_eq!(
+            parse_rotation("    mOverrideDisplayInfo=DisplayInfo{\"x\", displayId 0, rotation 7, state ON}\n"),
+            None
+        );
+    }
+
+    /// The rotation of the built-in display (display 0) as the UI sees it, not the first
+    /// orientation in the dump: a second display device listed first must not win, and the
+    /// device's projection orientation (`mCurrentOrientation`) is not the logical rotation.
+    #[test]
+    fn rotation_is_the_logical_rotation_of_display_0() {
+        let dump = "\
+Display Devices: size=2
+  DisplayDeviceInfo{\"Virtual\": uniqueId=\"virtual:x\", 720 x 1280, touch NONE, rotation 0, type VIRTUAL}
+    mCurrentOrientation=0
+  DisplayDeviceInfo{\"Built-in Screen\": uniqueId=\"local:1\", 1080 x 2400, touch INTERNAL, rotation 0, type INTERNAL}
+    mCurrentOrientation=3
+  Logical Displays: size=2
+  Display 2:
+    mDisplayId=2
+    mBaseDisplayInfo=DisplayInfo{\"Virtual\", displayId 2, real 720 x 1280, rotation 0, state ON}
+    mOverrideDisplayInfo=DisplayInfo{\"Virtual\", displayId 2, real 720 x 1280, rotation 0, state ON}
+  Display 0:
+    mDisplayId=0
+    mBaseDisplayInfo=DisplayInfo{\"Built-in Screen\", displayId 0, real 1080 x 2400, rotation 0, state ON}
+    mOverrideDisplayInfo=DisplayInfo{\"Built-in Screen\", displayId 0, real 2400 x 1080, rotation 1, state ON}
+";
+        assert_eq!(parse_rotation(dump), Some(90));
+        // A dump that never names display 0's override info has no rotation to read.
+        assert_eq!(parse_rotation("    mCurrentOrientation=1\n"), None);
+        assert_eq!(
+            parse_rotation("    mOverrideDisplayInfo=DisplayInfo{\"V\", displayId 10, rotation 1, state ON}\n"),
+            None
+        );
     }
 }
