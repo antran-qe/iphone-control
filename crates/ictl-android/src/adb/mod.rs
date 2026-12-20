@@ -8,8 +8,10 @@
 //! device agent's HTTP on.
 
 mod devices;
+mod shell;
 
 pub use devices::{DeviceTracker, Endpoint, EndpointState};
+pub use shell::{ShellChild, ShellOutput};
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

@@ -486,6 +486,345 @@ async fn track_devices_returns_lists_that_arrive_in_one_write() {
     server.finish().await;
 }
 
+const GETPROP_EMULATOR: &str = include_str!("../../tests/fixtures/adb/getprop-emulator.txt");
+
+/// One shell v2 packet: id, `u32` little-endian length, data.
+fn packet(id: u8, data: &[u8]) -> Vec<u8> {
+    let mut out = vec![id];
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// Accept `host:transport:<serial>` and the service, returning the service request.
+async fn accept_service(conn: &mut FakeConn) -> String {
+    assert!(conn.read_request().await.starts_with("host:transport:"));
+    conn.okay().await;
+    let service = conn.read_request().await;
+    conn.okay().await;
+    service
+}
+
+/// Read until the client closes its side, what a handler does to wait for a dropped stream.
+async fn read_until_closed(conn: &mut FakeConn) -> Vec<u8> {
+    let mut rest = Vec::new();
+    conn.stream.read_to_end(&mut rest).await.unwrap();
+    rest
+}
+
+/// A server that plays `wire` as the answer to a shell v2 service and then hangs up.
+async fn shell_server(wire: Vec<u8>) -> FakeAdb {
+    FakeAdb::start(move |mut conn| {
+        let wire = wire.clone();
+        async move {
+            assert_eq!(accept_service(&mut conn).await, "shell,v2,raw:ls");
+            conn.stream.write_all(&wire).await.unwrap();
+        }
+    })
+    .await
+}
+
+const WAIT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn shell_v2_splits_streams_and_exit_code() {
+    let wire = [packet(1, b"a\n"), packet(2, b"b"), packet(3, &[3])].concat();
+    let server = shell_server(wire).await;
+    let out = server.adb().shell("S1", "ls", WAIT).await.unwrap();
+    assert_eq!(out, ShellOutput { stdout: b"a\n".to_vec(), stderr: b"b".to_vec(), code: 3 });
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_joins_output_packets_and_stops_at_exit() {
+    // Split packets, an empty one, and bytes after the exit packet that must be ignored.
+    let wire = [packet(1, b"he"), packet(2, b""), packet(1, b"llo\r\n"), packet(3, &[0]), packet(1, b"late")].concat();
+    let server = shell_server(wire).await;
+    let out = server.adb().shell("S1", "ls", WAIT).await.unwrap();
+    assert_eq!(out.stdout, b"hello\r\n");
+    assert_eq!(out.text(), "hello\n");
+    assert_eq!(out.code, 0);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_reassembles_packets_split_across_writes() {
+    let wire = [packet(1, b"abcdef"), packet(3, &[7])].concat();
+    let server = FakeAdb::start(move |mut conn| {
+        let wire = wire.clone();
+        async move {
+            accept_service(&mut conn).await;
+            conn.stream.set_nodelay(true).unwrap();
+            // Two bytes at a time: every header and every body is cut.
+            for piece in wire.chunks(2) {
+                conn.stream.write_all(piece).await.unwrap();
+                conn.stream.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    })
+    .await;
+    let out = server.adb().shell("S1", "ls", WAIT).await.unwrap();
+    assert_eq!((out.stdout.as_slice(), out.code), (&b"abcdef"[..], 7));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_closes_stdin_so_a_reading_command_ends() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = FakeAdb::start(move |mut conn| {
+        let tx = tx.clone();
+        async move {
+            accept_service(&mut conn).await;
+            let mut close = [0u8; 5];
+            conn.stream.read_exact(&mut close).await.unwrap();
+            tx.send(close).unwrap();
+            conn.stream.write_all(&packet(3, &[0])).await.unwrap();
+        }
+    })
+    .await;
+    server.adb().shell("S1", "cat", WAIT).await.unwrap();
+    assert_eq!(rx.recv().await.unwrap(), [4, 0, 0, 0, 0]);
+    server.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shell_times_out() {
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        conn.stream.write_all(&packet(1, b"partial")).await.unwrap();
+        // No exit packet: the command is still running. Ends when the client gives up.
+        read_until_closed(&mut conn).await;
+    })
+    .await;
+    let err = server.adb().shell("S1", "sleep 99", Duration::from_millis(100)).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_that_ends_without_an_exit_code_is_an_error() {
+    let server = shell_server(packet(1, b"out")).await;
+    let err = server.adb().shell("S1", "ls", WAIT).await.unwrap_err();
+    assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_cut_off_inside_a_packet_is_an_io_error() {
+    let mut wire = packet(1, b"abcdef");
+    wire.truncate(8);
+    let server = shell_server(wire).await;
+    let err = server.adb().shell("S1", "ls", WAIT).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_rejects_unknown_ids_and_absurd_lengths() {
+    let unknown = shell_server(packet(9, b"x")).await;
+    let err = unknown.adb().shell("S1", "ls", WAIT).await.unwrap_err();
+    assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    unknown.finish().await;
+
+    // Header only, promising 4 GiB - 1.
+    let huge = shell_server(vec![1, 0xff, 0xff, 0xff, 0xff]).await;
+    let err = huge.adb().shell("S1", "ls", WAIT).await.unwrap_err();
+    assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    huge.finish().await;
+
+    let empty_exit = shell_server(packet(3, b"")).await;
+    let err = empty_exit.adb().shell("S1", "ls", WAIT).await.unwrap_err();
+    assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    empty_exit.finish().await;
+}
+
+#[tokio::test]
+async fn shell_reports_a_refused_service() {
+    let server = FakeAdb::start(|mut conn| async move {
+        conn.read_request().await;
+        conn.fail("device offline").await;
+    })
+    .await;
+    let err = server.adb().shell("S1", "ls", WAIT).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "device offline"), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn exec_reads_binary_to_eof() {
+    let server = FakeAdb::start(|mut conn| async move {
+        assert_eq!(accept_service(&mut conn).await, "exec:screencap -p");
+        conn.stream.write_all(&[0x89, 0x50, 0x4e]).await.unwrap();
+    })
+    .await;
+    let png = server.adb().exec("S1", "screencap -p", WAIT).await.unwrap();
+    assert_eq!(png, [0x89, 0x50, 0x4e]);
+    server.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn exec_times_out_when_the_stream_never_ends() {
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        read_until_closed(&mut conn).await;
+    })
+    .await;
+    let err = server.adb().exec("S1", "cat", Duration::from_secs(1)).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn getprop_asks_for_one_quoted_key_and_trims_the_newline() {
+    let server = FakeAdb::start(|mut conn| async move {
+        assert_eq!(accept_service(&mut conn).await, "shell,v2,raw:getprop 'ro.build.version.sdk'");
+        conn.stream.write_all(&[packet(1, b"36\n"), packet(3, &[0])].concat()).await.unwrap();
+    })
+    .await;
+    assert_eq!(server.adb().getprop("S1", "ro.build.version.sdk").await.unwrap(), "36");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn getprop_quotes_what_the_shell_would_split() {
+    let server = FakeAdb::start(|mut conn| async move {
+        assert_eq!(accept_service(&mut conn).await, r"shell,v2,raw:getprop 'a b'\''; reboot'");
+        conn.stream.write_all(&[packet(1, b"\n"), packet(3, &[0])].concat()).await.unwrap();
+    })
+    .await;
+    // An unset property prints just a newline.
+    assert_eq!(server.adb().getprop("S1", "a b'; reboot").await.unwrap(), "");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn getprop_failure_carries_the_exit_code_and_stderr() {
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        conn.stream.write_all(&[packet(2, b"getprop: boom\n"), packet(3, &[1])].concat()).await.unwrap();
+    })
+    .await;
+    let err = server.adb().getprop("S1", "x").await.unwrap_err();
+    assert!(
+        matches!(&err, AdbError::Failed(m) if m.contains("exited with 1") && m.contains("getprop: boom")),
+        "{err:?}"
+    );
+    server.finish().await;
+}
+
+#[test]
+fn getprops_parses_brackets() {
+    let props = shell::parse_getprop(GETPROP_EMULATOR);
+    assert_eq!(props["ro.boot.qemu.avd_name"], "Pixel_9a-automation");
+    assert_eq!(props["ro.build.version.sdk"], "36");
+    // A value that runs over several lines, as it does in the real listing.
+    assert_eq!(props["persist.sys.boot.reason.history"].lines().count(), 4);
+    assert!(props["persist.sys.boot.reason.history"].starts_with("reboot,"));
+    assert!(props.values().all(|v| !v.ends_with(']')));
+    // Every `[key]:` line of the fixture is accounted for.
+    let keys = GETPROP_EMULATOR.lines().filter(|l| l.starts_with('[')).count();
+    assert_eq!(props.len(), keys);
+}
+
+#[test]
+fn getprops_handles_empty_values_and_stray_lines() {
+    let props = shell::parse_getprop("\n[a]: []\nnoise\n[b.c]: [x: [y]]\n[open]: [one\ntwo");
+    assert_eq!(props["a"], "");
+    assert_eq!(props["b.c"], "x: [y]");
+    assert_eq!(props["open"], "one\ntwo");
+    assert_eq!(props.len(), 3);
+}
+
+#[tokio::test]
+async fn getprops_runs_a_plain_getprop() {
+    let listing = "[ro.a]: [1]\n[ro.b]: [two]\n";
+    let server = FakeAdb::start(move |mut conn| async move {
+        assert_eq!(accept_service(&mut conn).await, "shell,v2,raw:getprop");
+        conn.stream.write_all(&[packet(1, listing.as_bytes()), packet(3, &[0])].concat()).await.unwrap();
+    })
+    .await;
+    let props = server.adb().getprops("S1").await.unwrap();
+    assert_eq!(props.into_iter().collect::<Vec<_>>(), [("ro.a".into(), "1".into()), ("ro.b".into(), "two".into())]);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_spawn_waits_for_the_exit_code_and_drains_output() {
+    let server = FakeAdb::start(|mut conn| async move {
+        assert_eq!(accept_service(&mut conn).await, "shell,v2,raw:am instrument -w x");
+        let chatter: Vec<u8> =
+            (0..50).flat_map(|i| packet(1 + (i % 2) as u8, b"INSTRUMENTATION_STATUS: x=1\n")).collect();
+        conn.stream.write_all(&[chatter, packet(3, &[2])].concat()).await.unwrap();
+    })
+    .await;
+    let mut child = server.adb().shell_spawn("S1", "am instrument -w x").await.unwrap();
+    assert_eq!(child.wait().await.unwrap(), 2);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_spawn_wait_survives_being_cancelled_mid_packet() {
+    let wire = packet(3, &[5]);
+    let (server, go) = {
+        let go = Arc::new(Notify::new());
+        let server = FakeAdb::start({
+            let go = go.clone();
+            move |mut conn| {
+                let go = go.clone();
+                let wire = wire.clone();
+                async move {
+                    accept_service(&mut conn).await;
+                    // Header and half of nothing first, then the rest of the packet.
+                    conn.stream.write_all(&wire[..3]).await.unwrap();
+                    conn.stream.flush().await.unwrap();
+                    go.notified().await;
+                    conn.stream.write_all(&wire[3..]).await.unwrap();
+                }
+            }
+        })
+        .await;
+        (server, go)
+    };
+    let mut child = server.adb().shell_spawn("S1", "sleep 1").await.unwrap();
+    let cancelled = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
+    assert!(cancelled.is_err(), "the packet is not complete yet");
+    go.notify_one();
+    assert_eq!(child.wait().await.unwrap(), 5);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_spawn_wait_without_an_exit_code_is_an_error() {
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        conn.stream.write_all(&packet(1, b"bye")).await.unwrap();
+    })
+    .await;
+    let mut child = server.adb().shell_spawn("S1", "x").await.unwrap();
+    let err = child.wait().await.unwrap_err();
+    assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn shell_spawn_kill_closes_the_stream() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = FakeAdb::start(move |mut conn| {
+        let tx = tx.clone();
+        async move {
+            accept_service(&mut conn).await;
+            // The close-stdin packet, then nothing until the client hangs up.
+            tx.send(read_until_closed(&mut conn).await).unwrap();
+        }
+    })
+    .await;
+    let child = server.adb().shell_spawn("S1", "sleep 99").await.unwrap();
+    child.kill();
+    assert_eq!(rx.recv().await.unwrap(), [4, 0, 0, 0, 0]);
+    server.finish().await;
+}
+
 #[tokio::test]
 #[should_panic(expected = "handler boom")]
 async fn finish_surfaces_a_handler_panic() {

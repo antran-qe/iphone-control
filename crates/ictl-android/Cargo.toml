@@ -13,3 +13,6 @@ description = "Android device control: the adb server protocol, and the layers b
 ictl-l10n.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
