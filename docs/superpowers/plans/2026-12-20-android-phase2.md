@@ -43,7 +43,7 @@
 2. **Agent zombie:** `/status` `ready:true` nhưng đọc cây lỗi 500 hoặc treo. Coi là sống thì mọi tool cây UI treo 10 s rồi lỗi. → test ở Task C7.
 3. **Hai emulator, hoặc emulator đổi cổng:** id phải đi theo tên AVD. Hai emulator cùng AVD thì báo không xác định được, không chọn bừa. → test ở Task C4.
 4. **Density bị override, hoặc màn hình xoay ngang:** tọa độ dp sai thì mọi cú chạm lệch. → test ở Task C5 (override, xoay 90°, `DisplayGeometry.id` đổi khi xoay hoặc đổi density).
-5. **Bàn phím hoặc dialog che element:** `tap_element` không được chạm vào vùng bị che. → test ở Task C8 (nút nằm dưới bàn phím cho `TapPoint::Covered`; dialog quyền cho `Tree::alert()` có giá trị).
+5. **Bàn phím hoặc dialog che element:** `tap_element` không được chạm vào vùng bị che. → test ở Task C8 (nút nằm dưới bàn phím cho `TapPoint::Covered`, kể cả khi dump liệt kê cửa sổ bàn phím trước cửa sổ app; dialog quyền cho `Tree::alert()` có giá trị).
 
 ---
 
@@ -256,6 +256,7 @@ Quy tắc ánh xạ:
   - package là `ime_package` → `Keyboard`;
   - package nằm trong `dialog_packages`, hoặc cây có `android:id/alertTitle` hay `android:id/button1` → `Alert`;
   - cửa sổ khác không phủ toàn màn hình → `Popover`.
+- **Thứ tự cửa sổ:** `tap_point` coi node đứng sau trong cây là nằm trên. UiAutomator2 không bảo đảm xếp cửa sổ theo thứ tự đè, nên bộ ánh xạ tự sắp các cửa sổ trước khi dựng `Source`: cửa sổ app (không có kind riêng) → `Popover` → `Alert` → `Keyboard`. Trong cùng một hạng, giữ thứ tự gốc (sort ổn định). Không dựa vào thứ tự của dump.
 - Node `scrollable=true` → `ScrollView`, trừ khi class đã cho kind khác: `WebView` vẫn là `WebView`.
 - [ ] **Step 1: Lấy fixtures** bằng U2 `source` với `enableMultiWindows=true`, trên emulator và Pixel. Mỗi file theo dõi kèm một file `.json` ghi `{display, ime_package}` lúc chụp.
   - `settings-home.xml`: trang chính Settings.
@@ -272,6 +273,7 @@ Quy tắc ánh xạ:
   - `kinds_are_normalized`: `TextView` → `StaticText`, `EditText` → `TextField`, `Switch` → `Switch` với `value` `1`/`0`, `RecyclerView` → `ScrollView`.
   - `frames_are_dp`: một node bounds `[0,210][1080,378]` với scale 2.625 cho frame `(0, 80, 411.43, 64)` (sai số 0.01).
   - `button_under_keyboard_is_covered`: trên `keyboard-up`, một element nằm hẳn dưới vùng bàn phím cho `TapPoint::Covered`.
+  - `keyboard_listed_first_still_covers`: tạo `keyboard-first.xml` từ `keyboard-up.xml` bằng cách chuyển cửa sổ bàn phím lên trước cửa sổ app trong dump. Cùng element đó vẫn cho `TapPoint::Covered`, và trong `Source` cửa sổ `Keyboard` đứng sau cửa sổ app.
   - `permission_dialog_is_an_alert`: `tree.alert().is_some()`, và `ictl_behavior::notes::alert_note(&tree)` không rỗng.
   - `chrome_target_is_found`: `ictl_ui::find(&tree.elements, "Target")` có 1 phần tử.
   - `elements_have_text`: mọi element đều có ít nhất một trong `label`/`name`/`value`.
