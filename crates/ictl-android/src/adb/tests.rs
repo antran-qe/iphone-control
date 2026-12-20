@@ -825,6 +825,252 @@ async fn shell_spawn_kill_closes_the_stream() {
     server.finish().await;
 }
 
+/// What the fake device saw of one `sync:` upload.
+#[derive(Debug)]
+struct SyncUpload {
+    /// The `SEND` payload: `<remote path>,<mode>`.
+    send: String,
+    /// Each `DATA` payload, in order.
+    chunks: Vec<Vec<u8>>,
+    /// The mtime that came with `DONE`.
+    mtime: u32,
+}
+
+/// Play the device side of a `sync:` upload up to and including `DONE`; the caller answers.
+async fn read_sync_upload(conn: &mut FakeConn) -> SyncUpload {
+    let mut upload = SyncUpload { send: String::new(), chunks: Vec::new(), mtime: 0 };
+    loop {
+        let mut head = [0u8; 8];
+        conn.stream.read_exact(&mut head).await.unwrap();
+        let value = u32::from_le_bytes(head[4..].try_into().unwrap());
+        match &head[..4] {
+            b"SEND" => {
+                let mut body = vec![0u8; value as usize];
+                conn.stream.read_exact(&mut body).await.unwrap();
+                upload.send = String::from_utf8(body).unwrap();
+            }
+            b"DATA" => {
+                let mut body = vec![0u8; value as usize];
+                conn.stream.read_exact(&mut body).await.unwrap();
+                upload.chunks.push(body);
+            }
+            b"DONE" => {
+                upload.mtime = value;
+                return upload;
+            }
+            other => panic!("unexpected sync id {:?}", String::from_utf8_lossy(other)),
+        }
+    }
+}
+
+/// A file in the temp dir that is removed when the guard drops.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    fn new(name: &str, content: &[u8]) -> Self {
+        let path = std::env::temp_dir().join(format!("ictl-android-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn push_sends_chunks_and_done() {
+    let content: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+    let file = TempFile::new("push.bin", &content);
+    let mtime = std::fs::metadata(&file.0).unwrap().modified().unwrap();
+    let mtime = mtime.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = FakeAdb::start(move |mut conn| {
+        let tx = tx.clone();
+        async move {
+            assert_eq!(accept_service(&mut conn).await, "sync:");
+            tx.send(read_sync_upload(&mut conn).await).unwrap();
+            conn.stream.write_all(&[b"OKAY".as_slice(), &[0; 4]].concat()).await.unwrap();
+        }
+    })
+    .await;
+    server.adb().push("S1", &file.0, "/data/local/tmp/push.bin", 0o644).await.unwrap();
+    let upload = rx.recv().await.unwrap();
+    // The mode is sent as a decimal st_mode of a regular file: 0o100644.
+    assert_eq!(upload.send, "/data/local/tmp/push.bin,33188");
+    assert_eq!(upload.chunks.iter().map(Vec::len).collect::<Vec<_>>(), [65536, 65536, 18928]);
+    assert_eq!(upload.chunks.concat(), content);
+    assert_eq!(upload.mtime, mtime);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn push_of_an_empty_file_sends_no_data() {
+    let file = TempFile::new("empty.bin", b"");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let server = FakeAdb::start(move |mut conn| {
+        let tx = tx.clone();
+        async move {
+            accept_service(&mut conn).await;
+            tx.send(read_sync_upload(&mut conn).await).unwrap();
+            conn.stream.write_all(&[b"OKAY".as_slice(), &[0; 4]].concat()).await.unwrap();
+        }
+    })
+    .await;
+    server.adb().push("S1", &file.0, "/sdcard/e", 0o600).await.unwrap();
+    let upload = rx.recv().await.unwrap();
+    assert_eq!(upload.send, "/sdcard/e,33152");
+    assert!(upload.chunks.is_empty());
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn push_failure_carries_device_message() {
+    let file = TempFile::new("fail.bin", b"hello");
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        read_sync_upload(&mut conn).await;
+        let message = "read-only file system";
+        let wire = [b"FAIL".as_slice(), &(message.len() as u32).to_le_bytes(), message.as_bytes()].concat();
+        conn.stream.write_all(&wire).await.unwrap();
+    })
+    .await;
+    let err = server.adb().push("S1", &file.0, "/system/x", 0o644).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "read-only file system"), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn push_of_a_missing_file_fails_before_connecting() {
+    // Nothing listens here: the error must be the missing file, not NotRunning.
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let missing = std::env::temp_dir().join("ictl-android-test-does-not-exist");
+    let err = Adb::new(addr).push("S1", &missing, "/sdcard/x", 0o644).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::NotFound), "{err:?}");
+}
+
+#[tokio::test]
+async fn push_with_an_unknown_answer_is_a_protocol_error() {
+    let file = TempFile::new("odd.bin", b"x");
+    let server = FakeAdb::start(|mut conn| async move {
+        accept_service(&mut conn).await;
+        read_sync_upload(&mut conn).await;
+        conn.stream.write_all(b"WHAT\0\0\0\0").await.unwrap();
+    })
+    .await;
+    let err = server.adb().push("S1", &file.0, "/sdcard/x", 0o644).await.unwrap_err();
+    assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    server.finish().await;
+}
+
+/// The services a fake device was asked for, in order, over `install`'s connections.
+type Services = Arc<Mutex<Vec<String>>>;
+
+/// A device for `install`: `sync:` accepts the upload; a shell command gets the next `(output,
+/// exit code)` of `shell_answers` (`pm install` first, then `rm`). With `sync_fail`, the upload is
+/// refused with that message.
+async fn install_server(
+    shell_answers: Vec<(&'static str, u8)>,
+    sync_fail: Option<&'static str>,
+) -> (FakeAdb, Services) {
+    let services = Services::default();
+    let answers = Arc::new(Mutex::new(shell_answers.into_iter()));
+    let server = FakeAdb::start({
+        let services = services.clone();
+        move |mut conn| {
+            let services = services.clone();
+            let answers = answers.clone();
+            async move {
+                let service = accept_service(&mut conn).await;
+                services.lock().unwrap().push(service.clone());
+                if service == "sync:" {
+                    read_sync_upload(&mut conn).await;
+                    let wire = match sync_fail {
+                        Some(m) => [b"FAIL".as_slice(), &(m.len() as u32).to_le_bytes(), m.as_bytes()].concat(),
+                        None => [b"OKAY".as_slice(), &[0; 4]].concat(),
+                    };
+                    conn.stream.write_all(&wire).await.unwrap();
+                } else {
+                    let (out, code) = answers.lock().unwrap().next().expect("an unexpected extra shell command");
+                    conn.stream.write_all(&[packet(1, out.as_bytes()), packet(3, &[code])].concat()).await.unwrap();
+                }
+            }
+        }
+    })
+    .await;
+    (server, services)
+}
+
+#[tokio::test]
+async fn install_pushes_runs_pm_and_removes_the_temp_file() {
+    let apk = TempFile::new("app.apk", b"PK-not-really");
+    let name = apk.0.file_name().unwrap().to_str().unwrap().to_string();
+    let (server, services) = install_server(vec![("Success\n", 0), ("", 0)], None).await;
+    server.adb().install("S1", &apk.0).await.unwrap();
+    let remote = format!("/data/local/tmp/ictl-{name}");
+    assert_eq!(
+        *services.lock().unwrap(),
+        [
+            "sync:".to_string(),
+            format!("shell,v2,raw:pm install -r -g '{remote}'"),
+            format!("shell,v2,raw:rm -f '{remote}'")
+        ]
+    );
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn install_reports_pm_output_verbatim() {
+    let apk = TempFile::new("blocked.apk", b"PK");
+    let (server, services) =
+        install_server(vec![("Failure [INSTALL_FAILED_USER_RESTRICTED]\n", 1), ("", 0)], None).await;
+    let err = server.adb().install("S1", &apk.0).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m.contains("Failure [INSTALL_FAILED_USER_RESTRICTED]")), "{err:?}");
+    {
+        let services = services.lock().unwrap();
+        assert_eq!(services.len(), 3, "{services:?}");
+        assert!(services[2].starts_with("shell,v2,raw:rm -f "), "rm runs after pm: {services:?}");
+    }
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn install_removes_the_temp_file_when_the_push_fails() {
+    let apk = TempFile::new("nospace.apk", b"PK");
+    let (server, services) = install_server(vec![("", 0)], Some("No space left on device")).await;
+    let err = server.adb().install("S1", &apk.0).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "No space left on device"), "{err:?}");
+    {
+        let services = services.lock().unwrap();
+        assert_eq!(services.len(), 2, "no pm install after a failed push: {services:?}");
+        assert!(services[1].starts_with("shell,v2,raw:rm -f "), "{services:?}");
+    }
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn install_keeps_the_original_error_when_rm_fails() {
+    let apk = TempFile::new("rmfail.apk", b"PK");
+    let (server, _) =
+        install_server(vec![("Failure [INSTALL_FAILED_INVALID_APK]\n", 1), ("rm: boom\n", 1)], None).await;
+    let err = server.adb().install("S1", &apk.0).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m.contains("INSTALL_FAILED_INVALID_APK")), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn install_quotes_an_awkward_file_name() {
+    let apk = TempFile::new("it's.apk", b"PK");
+    let name = apk.0.file_name().unwrap().to_str().unwrap().to_string();
+    let (server, services) = install_server(vec![("Success\n", 0), ("", 0)], None).await;
+    server.adb().install("S1", &apk.0).await.unwrap();
+    let quoted = shell::sh_quote(&format!("/data/local/tmp/ictl-{name}"));
+    assert_eq!(services.lock().unwrap()[1], format!("shell,v2,raw:pm install -r -g {quoted}"));
+    server.finish().await;
+}
+
 #[tokio::test]
 #[should_panic(expected = "handler boom")]
 async fn finish_surfaces_a_handler_panic() {

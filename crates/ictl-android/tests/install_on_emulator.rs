@@ -1,0 +1,36 @@
+//! Device test for `Adb::install`, against a running emulator. It lives here, not next to the
+//! unit tests, because it reads environment variables, and only integration tests may name
+//! `ICTL_*` variables that `ictl_protocol::env` does not list.
+//!
+//! ```text
+//! ICTL_ANDROID_SERIAL=emulator-5554 ICTL_U2_TEST_APK=<test apk> [ICTL_U2_SERVER_APK=<server apk>] \
+//!     cargo test -p ictl-android -- --ignored install_on_emulator
+//! ```
+
+use ictl_android::adb::Adb;
+use std::path::Path;
+use std::time::Duration;
+
+/// Installs the U2 test APK (and the server APK when given) and checks the package is there and
+/// that no temp file is left on the device.
+#[tokio::test]
+#[ignore = "needs an emulator: see the module docs"]
+async fn install_on_emulator() {
+    let serial = std::env::var("ICTL_ANDROID_SERIAL").expect("ICTL_ANDROID_SERIAL");
+    assert!(serial.starts_with("emulator-"), "this test only runs on an emulator, not {serial}");
+    let adb = Adb::default();
+    let mut apks =
+        vec![(std::env::var("ICTL_U2_TEST_APK").expect("ICTL_U2_TEST_APK"), "io.appium.uiautomator2.server.test")];
+    if let Ok(server_apk) = std::env::var("ICTL_U2_SERVER_APK") {
+        apks.push((server_apk, "io.appium.uiautomator2.server"));
+    }
+    for (apk, package) in apks {
+        adb.install(&serial, Path::new(&apk)).await.unwrap();
+        let listed = adb.shell(&serial, &format!("pm list packages {package}"), Duration::from_secs(10)).await.unwrap();
+        assert!(listed.text().contains(&format!("package:{package}")), "{package} is not installed");
+        let name = Path::new(&apk).file_name().unwrap().to_str().unwrap();
+        let left =
+            adb.shell(&serial, &format!("ls /data/local/tmp/ictl-{name}"), Duration::from_secs(10)).await.unwrap();
+        assert_ne!(left.code, 0, "the temp file was left behind");
+    }
+}

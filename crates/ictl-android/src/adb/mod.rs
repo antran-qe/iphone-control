@@ -9,6 +9,7 @@
 
 mod devices;
 mod shell;
+mod sync;
 
 pub use devices::{DeviceTracker, Endpoint, EndpointState};
 pub use shell::{ShellChild, ShellOutput};

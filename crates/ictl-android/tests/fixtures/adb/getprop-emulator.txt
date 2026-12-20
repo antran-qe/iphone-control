@@ -218,10 +218,10 @@
 [persist.device_config.runtime_native_boot.use_generational_gc]: [true]
 [persist.radio.is_vonr_enabled_0]: [false]
 [persist.sys.boot.reason]: []
-[persist.sys.boot.reason.history]: [reboot,1770100377
-reboot,1764141889
-reboot,1757472054
-reboot,1757301685]
+[persist.sys.boot.reason.history]: [reboot,1700000300
+reboot,1700000200
+reboot,1700000100
+reboot,1700000000]
 [persist.sys.dalvik.vm.lib.2]: [libart.so]
 [persist.sys.disable_rescue]: [true]
 [persist.sys.displayinset.top]: [0]
@@ -229,7 +229,7 @@ reboot,1757301685]
 [persist.sys.gps.lpp]: [2]
 [persist.sys.lmk.reportkills]: [true]
 [persist.sys.locale]: [es-ES]
-[persist.sys.timezone]: [Asia/Ho_Chi_Minh]
+[persist.sys.timezone]: [UTC]
 [persist.sys.usb.config]: [adb]
 [persist.traced.enable]: [1]
 [persist.wm.extensions.activity_embedding_guard_with_android_15]: [false]
@@ -514,7 +514,7 @@ reboot,1757301685]
 [sys.use_memfd]: [false]
 [sys.user.0.ce_available]: [true]
 [vendor.qemu.sf.fake_camera]: [front]
-[vendor.qemu.timezone]: [Asia/Ho_Chi_Minh]
+[vendor.qemu.timezone]: [UTC]
 [vendor.qemu.vport.bluetooth]: [/dev/vport8p3]
 [vendor.qemu.vport.modem]: [/dev/vport9p1]
 [vendor.qemu.vport.uwb]: [/dev/vport8p2]
