@@ -12,6 +12,7 @@ mod shell;
 mod sync;
 
 pub use devices::{DeviceTracker, Endpoint, EndpointState};
+pub(crate) use shell::sh_quote;
 pub use shell::{OUTPUT_TAIL, ShellChild, ShellOutput};
 
 use std::io;

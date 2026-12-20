@@ -4,7 +4,7 @@
 //! The APKs are not part of this crate: a caller passes their paths. This module reads no
 //! environment variables either.
 
-use crate::adb::{Adb, AdbError, ShellChild};
+use crate::adb::{Adb, AdbError, ShellChild, sh_quote};
 use crate::http::HttpError;
 use crate::u2::{U2Client, U2Error};
 use sha2::{Digest, Sha256};
@@ -54,16 +54,13 @@ pub fn verify_apk(path: &Path, expected_sha256: &str) -> Result<(), String> {
 }
 
 /// The `versionName` of the agent's server package on the device, or `None` when it is not
-/// installed.
+/// installed. This is information, not the test for [`ensure_installed`]: a version says nothing
+/// about the test package (its `versionName` is `null`) and not whether an upgrade finished.
 pub async fn installed_version(adb: &Adb, serial: &str) -> Result<Option<String>, AdbError> {
-    package_version(adb, serial, SERVER_PACKAGE).await
-}
-
-async fn package_version(adb: &Adb, serial: &str, package: &str) -> Result<Option<String>, AdbError> {
-    let out = adb.shell(serial, &format!("dumpsys package {package}"), SHELL_TIMEOUT).await?;
+    let out = adb.shell(serial, &format!("dumpsys package {SERVER_PACKAGE}"), SHELL_TIMEOUT).await?;
     if out.code != 0 {
         return Err(AdbError::Failed(format!(
-            "`dumpsys package {package}` exited with {}: {}",
+            "`dumpsys package {SERVER_PACKAGE}` exited with {}: {}",
             out.code,
             String::from_utf8_lossy(&out.stderr).trim()
         )));
@@ -76,11 +73,38 @@ async fn package_version(adb: &Adb, serial: &str, package: &str) -> Result<Optio
         .filter(|v| !v.is_empty()))
 }
 
-/// Install the agent when the device lacks the server package at [`AGENT_VERSION`] or lacks the
-/// test package. The
-/// files are checked against [`SERVER_APK_SHA256`] and [`TEST_APK_SHA256`] before anything is
-/// sent to the device, and are not read at all when the device is up to date. `true` means it
-/// installed.
+/// SHA-256 of the installed `base.apk` of `package`, lower case; `None` when the package is not
+/// installed or the hash cannot be had (then the caller treats the device as not current).
+async fn package_hash(adb: &Adb, serial: &str, package: &str) -> Result<Option<String>, AdbError> {
+    let out = adb.shell(serial, &format!("pm path {package}"), SHELL_TIMEOUT).await?;
+    let Some(path) = (out.code == 0).then(|| base_apk_path(&out.text())).flatten() else {
+        return Ok(None);
+    };
+    // Never `sha256sum` with an empty path: it would hash stdin and "succeed".
+    let out = adb.shell(serial, &format!("sha256sum {}", sh_quote(&path)), SHELL_TIMEOUT).await?;
+    if out.code != 0 {
+        return Ok(None);
+    }
+    Ok(out.text().split_whitespace().next().map(str::to_ascii_lowercase).filter(|h| h.len() == 64))
+}
+
+/// The `base.apk` path in `pm path` output. A split install lists one `package:` line per APK.
+fn base_apk_path(pm_path: &str) -> Option<String> {
+    pm_path
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("package:"))
+        .find(|path| path.ends_with("/base.apk"))
+        .map(str::to_string)
+}
+
+/// Install the agent unless the device already holds exactly these APKs: the `base.apk` of the
+/// server and of the test package must hash to [`SERVER_APK_SHA256`] and [`TEST_APK_SHA256`].
+/// (A version name cannot tell: the test package has none, and an upgrade that stopped half way
+/// leaves a new server beside an old test package.) Anything else, including a package that is
+/// missing or whose hash cannot be read, installs both: the local files are checked against the
+/// hashes first and are not read at all when the device is current. The test package goes in
+/// before the server, so a half-finished install shows in the server version too. `true` means
+/// it installed.
 pub async fn ensure_installed(adb: &Adb, serial: &str, server_apk: &Path, test_apk: &Path) -> Result<bool, String> {
     ensure_installed_expecting(adb, serial, (server_apk, SERVER_APK_SHA256), (test_apk, TEST_APK_SHA256)).await
 }
@@ -93,11 +117,10 @@ async fn ensure_installed_expecting(
     (test_apk, test_sha): (&Path, &str),
 ) -> Result<bool, String> {
     let fail = |e: AdbError| e.to_string();
-    let server_now = package_version(adb, serial, SERVER_PACKAGE).await.map_err(fail)?;
-    let test_now = package_version(adb, serial, TEST_PACKAGE).await.map_err(fail)?;
-    // The test package has no `versionName` (the device says `null`), so for it only being there
-    // can be checked.
-    if server_now.as_deref() == Some(AGENT_VERSION) && test_now.is_some() {
+    let server_now = package_hash(adb, serial, SERVER_PACKAGE).await.map_err(fail)?;
+    let test_now = package_hash(adb, serial, TEST_PACKAGE).await.map_err(fail)?;
+    let is = |now: &Option<String>, sha: &str| now.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(sha.trim()));
+    if is(&server_now, server_sha) && is(&test_now, test_sha) {
         return Ok(false);
     }
     // Both files are checked before the first is installed: a bad one must not leave half an agent.
@@ -106,8 +129,8 @@ async fn ensure_installed_expecting(
         // Hashing a few MB is quick, but it is still blocking work.
         tokio::task::spawn_blocking(move || verify_apk(&apk, &sha)).await.map_err(|e| e.to_string())??;
     }
-    adb.install(serial, server_apk).await.map_err(fail)?;
     adb.install(serial, test_apk).await.map_err(fail)?;
+    adb.install(serial, server_apk).await.map_err(fail)?;
     Ok(true)
 }
 
@@ -186,7 +209,7 @@ async fn alive_within(client: &U2Client, within: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adb::tests::{FakeAdb, accept_service, packet};
+    use crate::adb::tests::{FakeAdb, accept_service, packet, read_sync_upload};
     use crate::u2::tests::{Answer, FakeU2, SESSION_ID, SOURCE, STATUS};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -344,52 +367,160 @@ mod tests {
         assert!(missing.contains("nope.apk"), "{missing}");
     }
 
-    /// A fake device that answers `dumpsys package` with `versions` (server, test) and records
-    /// every service the client asks for. Anything but a dumpsys is answered with a failure.
-    async fn device_with(versions: [Option<&'static str>; 2]) -> (FakeAdb, Arc<Mutex<Vec<String>>>) {
-        let services = Arc::new(Mutex::new(Vec::new()));
-        let server = FakeAdb::start({
-            let services = services.clone();
-            move |mut conn| {
-                let services = services.clone();
-                async move {
-                    let service = accept_service(&mut conn).await;
-                    services.lock().unwrap().push(service.clone());
-                    let reply = match service.as_str() {
-                        s if s == format!("shell,v2,raw:dumpsys package {SERVER_PACKAGE}") => dumpsys(versions[0]),
-                        s if s == format!("shell,v2,raw:dumpsys package {TEST_PACKAGE}") => dumpsys(versions[1]),
-                        _ => packet(2, b"unexpected\n").into_iter().chain(packet(3, &[1])).collect(),
-                    };
-                    conn.stream.write_all(&reply).await.unwrap();
-                    // A client that moved on (a `sync:` upload) may still write: take it before hanging up.
-                    let mut rest = Vec::new();
-                    let _ = conn.stream.read_to_end(&mut rest).await;
-                }
-            }
-        })
-        .await;
-        (server, services)
+    /// What the fake device holds and what was done to it.
+    #[derive(Default)]
+    struct Device {
+        /// SHA-256 of the installed server and test package's `base.apk`; `None` is not installed.
+        server: Option<String>,
+        test: Option<String>,
+        /// Version the server package reports to `dumpsys package`.
+        server_version: Option<&'static str>,
+        /// Every service asked for, and `install <name>` once a `pm install` took.
+        log: Vec<String>,
+        /// The `pm install` of this file name (`test.apk`, `server.apk`) fails.
+        fail_install_of: Option<&'static str>,
+        /// What was uploaded, by remote path: the hash `pm install` then puts on the device.
+        uploads: Vec<(String, String)>,
     }
 
-    /// A `dumpsys package` answer: the version appears in a couple of places, as on a device.
-    fn dumpsys(version: Option<&str>) -> Vec<u8> {
-        let text = match version {
-            Some(v) => format!(
-                "Activity Resolver Table:\n\nPackages:\n  Package [x] (abc):\n    userId=10200\n    versionCode=278 minSdk=26 targetSdk=34\n    versionName={v}\n    flags=[ DEBUGGABLE ]\n"
-            ),
-            None => "Unable to find package: x\n".into(),
-        };
-        [packet(1, text.as_bytes()), packet(3, &[0])].concat()
+    impl Device {
+        fn with(server: Option<&str>, test: Option<&str>) -> Arc<Mutex<Device>> {
+            Arc::new(Mutex::new(Device {
+                server: server.map(str::to_string),
+                test: test.map(str::to_string),
+                ..Device::default()
+            }))
+        }
+    }
+
+    fn shell_answer(stdout: &str, code: u8) -> Vec<u8> {
+        [packet(1, stdout.as_bytes()), packet(3, &[code])].concat()
+    }
+
+    /// A device that plays `pm path`, `sha256sum`, `dumpsys package`, `sync:` uploads, `pm install`
+    /// and `rm` against `device`. Anything else is a failed test (the handler panics).
+    async fn fake_device(device: Arc<Mutex<Device>>) -> FakeAdb {
+        FakeAdb::start(move |mut conn| {
+            let device = device.clone();
+            async move {
+                let service = accept_service(&mut conn).await;
+                device.lock().unwrap().log.push(service.clone());
+                if service == "sync:" {
+                    let upload = read_sync_upload(&mut conn).await;
+                    let remote = upload.send.split(',').next().unwrap().to_string();
+                    device.lock().unwrap().uploads.push((remote, sha256_hex(&upload.chunks.concat())));
+                    conn.stream.write_all(&[b"OKAY".as_slice(), &[0; 4]].concat()).await.unwrap();
+                    return;
+                }
+                let cmd = service.strip_prefix("shell,v2,raw:").unwrap_or_else(|| panic!("unexpected {service}"));
+                let reply = {
+                    let mut d = device.lock().unwrap();
+                    if cmd == format!("pm path {SERVER_PACKAGE}") || cmd == format!("pm path {TEST_PACKAGE}") {
+                        let (hash, dir) = if cmd.ends_with(".test") { (&d.test, "tst") } else { (&d.server, "srv") };
+                        match hash {
+                            // A split APK listed before the base: only `base.apk` is the one to hash.
+                            Some(_) => shell_answer(
+                                &format!(
+                                    "package:/data/app/{dir}/split_config.en.apk\npackage:/data/app/{dir}/base.apk\n"
+                                ),
+                                0,
+                            ),
+                            None => shell_answer("", 1),
+                        }
+                    } else if let Some(path) = cmd.strip_prefix("sha256sum ") {
+                        let hash = if path.contains("/tst/") { &d.test } else { &d.server };
+                        shell_answer(
+                            &format!(
+                                "{}  {}\n",
+                                hash.as_ref().expect("hash of an installed file"),
+                                path.trim_matches('\'')
+                            ),
+                            0,
+                        )
+                    } else if cmd == format!("dumpsys package {SERVER_PACKAGE}") {
+                        let line = d.server_version.map(|v| format!("    versionName={v}\n")).unwrap_or_default();
+                        shell_answer(&format!("Packages:\n  Package [x]:\n{line}"), 0)
+                    } else if let Some(remote) = cmd.strip_prefix("pm install -r -g ") {
+                        let remote = remote.trim_matches('\'').to_string();
+                        let name = if remote.ends_with("test.apk") { "test.apk" } else { "server.apk" };
+                        if d.fail_install_of == Some(name) {
+                            shell_answer("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n", 1)
+                        } else {
+                            let hash = d.uploads.iter().rfind(|(r, _)| *r == remote).expect("uploaded first").1.clone();
+                            if name == "test.apk" {
+                                d.test = Some(hash)
+                            } else {
+                                d.server = Some(hash)
+                            }
+                            d.log.push(format!("install {name}"));
+                            shell_answer("Success\n", 0)
+                        }
+                    } else if cmd.starts_with("rm -f ") {
+                        shell_answer("", 0)
+                    } else {
+                        panic!("unexpected command {cmd}")
+                    }
+                };
+                conn.stream.write_all(&reply).await.unwrap();
+                let mut rest = Vec::new();
+                let _ = conn.stream.read_to_end(&mut rest).await;
+            }
+        })
+        .await
+    }
+
+    /// Local APK files whose bytes the tests give hashes for.
+    struct Apks {
+        _dir: tempfile::TempDir,
+        server: std::path::PathBuf,
+        test: std::path::PathBuf,
+    }
+
+    impl Apks {
+        const SERVER: &'static [u8] = b"server bytes";
+        const TEST: &'static [u8] = b"test bytes";
+
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (server, test) = (dir.path().join("server.apk"), dir.path().join("test.apk"));
+            std::fs::write(&server, Self::SERVER).unwrap();
+            std::fs::write(&test, Self::TEST).unwrap();
+            Self { _dir: dir, server, test }
+        }
+
+        async fn ensure(&self, adb: &Adb) -> Result<bool, String> {
+            ensure_installed_expecting(
+                adb,
+                SERIAL,
+                (&self.server, &sha256_hex(Self::SERVER)),
+                (&self.test, &sha256_hex(Self::TEST)),
+            )
+            .await
+        }
+    }
+
+    fn installs(device: &Mutex<Device>) -> Vec<String> {
+        device.lock().unwrap().log.iter().filter(|l| l.starts_with("install ")).cloned().collect()
     }
 
     #[tokio::test]
     async fn installed_version_reads_version_name() {
-        let (server, _) = device_with([Some("10.6.6"), None]).await;
+        let device = Device::with(None, None);
+        device.lock().unwrap().server_version = Some("10.6.6");
+        let server = fake_device(device.clone()).await;
         assert_eq!(installed_version(&server.adb(), SERIAL).await.unwrap().as_deref(), Some("10.6.6"));
-        server.finish().await;
-        let (server, _) = device_with([None, None]).await;
+        device.lock().unwrap().server_version = None;
         assert_eq!(installed_version(&server.adb(), SERIAL).await.unwrap(), None);
         server.finish().await;
+    }
+
+    #[test]
+    fn base_apk_is_picked_out_of_pm_path() {
+        let split = "package:/data/app/x/split_config.xxhdpi.apk\r\npackage:/data/app/x/base.apk\r\n";
+        assert_eq!(base_apk_path(split).as_deref(), Some("/data/app/x/base.apk"));
+        assert_eq!(base_apk_path("package:/data/app/x/base.apk"), Some("/data/app/x/base.apk".into()));
+        assert_eq!(base_apk_path("package:/data/app/x/split_a.apk\n"), None);
+        assert_eq!(base_apk_path(""), None);
     }
 
     #[tokio::test]
@@ -398,62 +529,92 @@ mod tests {
         let (server_apk, test_apk) = (dir.path().join("server.apk"), dir.path().join("test.apk"));
         std::fs::write(&server_apk, b"tampered").unwrap();
         std::fs::write(&test_apk, b"tampered too").unwrap();
-        let (server, services) = device_with([None, None]).await;
+        let device = Device::with(None, None);
+        let server = fake_device(device.clone()).await;
         let err = ensure_installed(&server.adb(), SERIAL, &server_apk, &test_apk).await.unwrap_err();
         assert!(err.contains("server.apk") && err.contains(SERVER_APK_SHA256), "{err}");
         server.finish().await;
-        let services = services.lock().unwrap().clone();
-        assert!(!services.is_empty(), "the versions were looked at first");
+        let log = device.lock().unwrap().log.clone();
+        assert!(!log.is_empty(), "the device was looked at first");
         assert!(
-            services.iter().all(|s| s.starts_with("shell,v2,raw:dumpsys package ")),
-            "nothing but the version lookups was sent: {services:?}"
+            log.iter().all(|s| s.contains("pm path") || s.contains("sha256sum")),
+            "nothing but the lookups was sent: {log:?}"
         );
     }
 
     #[tokio::test]
-    async fn current_version_is_not_installed_again() {
-        let (server, services) = device_with([Some(AGENT_VERSION), Some("null")]).await;
-        // The files do not even exist: nothing needs them.
+    async fn matching_hashes_on_the_device_skip_the_install_and_the_files() {
+        let device = Device::with(Some(&sha256_hex(Apks::SERVER)), Some(&sha256_hex(Apks::TEST)));
+        let server = fake_device(device.clone()).await;
+        // The files do not exist: nothing may need them.
         let gone = std::path::Path::new("/nonexistent/agent.apk");
-        assert!(!ensure_installed(&server.adb(), SERIAL, gone, gone).await.unwrap());
-        server.finish().await;
-        assert_eq!(services.lock().unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_missing_test_package_counts_as_not_installed() {
-        // The server package is current but its test package is not there (a half-done earlier
-        // install). The files are wrong, so the hash check stops it: install was due, not started.
-        let (server, services) = device_with([Some(AGENT_VERSION), None]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let apk = dir.path().join("a.apk");
-        std::fs::write(&apk, b"x").unwrap();
-        let err = ensure_installed(&server.adb(), SERIAL, &apk, &apk).await.unwrap_err();
-        assert!(err.contains("a.apk"), "{err}");
-        server.finish().await;
-        assert!(services.lock().unwrap().iter().all(|s| s.contains("dumpsys")));
-    }
-
-    #[tokio::test]
-    async fn files_that_match_their_hashes_are_pushed_to_the_device() {
-        let (server, services) = device_with([Some("9.0.0"), Some("null")]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let (server_apk, test_apk) = (dir.path().join("server.apk"), dir.path().join("test.apk"));
-        std::fs::write(&server_apk, b"server bytes").unwrap();
-        std::fs::write(&test_apk, b"test bytes").unwrap();
-        let sha = sha256_hex;
-        // The fake device refuses `sync:`: the install fails, after the hashes passed.
-        let err = ensure_installed_expecting(
+        let ok = ensure_installed_expecting(
             &server.adb(),
             SERIAL,
-            (&server_apk, &sha(b"server bytes")),
-            (&test_apk, &sha(b"test bytes")),
+            (gone, &sha256_hex(Apks::SERVER)),
+            (gone, &sha256_hex(Apks::TEST)),
         )
         .await;
-        assert!(err.is_err());
+        assert!(!ok.unwrap());
         server.finish().await;
-        let services = services.lock().unwrap().clone();
-        assert!(services.iter().any(|s| s == "sync:"), "{services:?}");
+        let log = device.lock().unwrap().log.clone();
+        assert!(log.iter().all(|s| s.contains("pm path") || s.contains("sha256sum")), "{log:?}");
+        assert_eq!(log.len(), 4, "{log:?}");
+    }
+
+    /// The device's hash is compared in either case.
+    #[tokio::test]
+    async fn on_device_hash_in_upper_case_still_matches() {
+        let device = Device::with(Some(&sha256_hex(Apks::SERVER).to_uppercase()), Some(&sha256_hex(Apks::TEST)));
+        let server = fake_device(device.clone()).await;
+        assert!(!Apks::new().ensure(&server.adb()).await.unwrap());
+        server.finish().await;
+    }
+
+    /// An interrupted upgrade: the server is new, the test package is an old build.
+    #[tokio::test]
+    async fn a_stale_test_package_is_reinstalled_though_the_server_is_current() {
+        let device = Device::with(Some(&sha256_hex(Apks::SERVER)), Some(&sha256_hex(b"old test build")));
+        let server = fake_device(device.clone()).await;
+        let apks = Apks::new();
+        assert!(apks.ensure(&server.adb()).await.unwrap());
+        // The test package first, then the server.
+        assert_eq!(installs(&device), ["install test.apk", "install server.apk"]);
+        assert!(!apks.ensure(&server.adb()).await.unwrap(), "and now it is current");
+        server.finish().await;
+        assert_eq!(installs(&device).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_missing_package_is_installed_and_so_is_a_missing_hash() {
+        for (server_hash, test_hash) in [(None, Some(sha256_hex(Apks::TEST))), (Some(sha256_hex(Apks::SERVER)), None)] {
+            let device = Device::with(server_hash.as_deref(), test_hash.as_deref());
+            let server = fake_device(device.clone()).await;
+            assert!(Apks::new().ensure(&server.adb()).await.unwrap());
+            server.finish().await;
+            assert_eq!(installs(&device).len(), 2);
+        }
+    }
+
+    /// The second install fails (or the process dies between the two): the next call must see
+    /// that the device is not current and do both again.
+    #[tokio::test]
+    async fn an_install_that_stopped_half_way_is_repaired_by_the_next_call() {
+        let device = Device::with(Some(&sha256_hex(b"old server")), Some(&sha256_hex(b"old test build")));
+        device.lock().unwrap().fail_install_of = Some("server.apk");
+        let server = fake_device(device.clone()).await;
+        let apks = Apks::new();
+        let err = apks.ensure(&server.adb()).await.unwrap_err();
+        assert!(err.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"), "{err}");
+        // The test package got through, the server did not.
+        assert_eq!(installs(&device), ["install test.apk"]);
+        assert_eq!(device.lock().unwrap().test.as_deref(), Some(sha256_hex(Apks::TEST).as_str()));
+
+        device.lock().unwrap().fail_install_of = None;
+        assert!(apks.ensure(&server.adb()).await.unwrap(), "the server is still old: install again");
+        assert_eq!(installs(&device), ["install test.apk", "install test.apk", "install server.apk"]);
+        assert!(!apks.ensure(&server.adb()).await.unwrap());
+        server.finish().await;
     }
 
     #[tokio::test]

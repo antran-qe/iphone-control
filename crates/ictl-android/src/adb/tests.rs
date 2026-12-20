@@ -882,17 +882,17 @@ async fn shell_spawn_kill_closes_the_stream() {
 
 /// What the fake device saw of one `sync:` upload.
 #[derive(Debug)]
-struct SyncUpload {
+pub(crate) struct SyncUpload {
     /// The `SEND` payload: `<remote path>,<mode>`.
-    send: String,
+    pub(crate) send: String,
     /// Each `DATA` payload, in order.
-    chunks: Vec<Vec<u8>>,
+    pub(crate) chunks: Vec<Vec<u8>>,
     /// The mtime that came with `DONE`.
     mtime: u32,
 }
 
 /// Play the device side of a `sync:` upload up to and including `DONE`; the caller answers.
-async fn read_sync_upload(conn: &mut FakeConn) -> SyncUpload {
+pub(crate) async fn read_sync_upload(conn: &mut FakeConn) -> SyncUpload {
     let mut upload = SyncUpload { send: String::new(), chunks: Vec::new(), mtime: 0 };
     loop {
         let mut head = [0u8; 8];

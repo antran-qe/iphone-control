@@ -114,7 +114,7 @@ async fn close_stdin(stream: &mut AdbStream) {
 }
 
 /// Quote for `sh`, so a key or path is one word whatever it holds.
-pub(super) fn sh_quote(word: &str) -> String {
+pub(crate) fn sh_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
