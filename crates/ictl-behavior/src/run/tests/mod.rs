@@ -1,5 +1,5 @@
 //! The ported loops over [`FakeSurface`], on a paused clock. English wording is copied verbatim from the iOS
-//! daemon (`ictl-daemon/src/tools/observe.rs` and `input/search.rs` at `46b36f6`) or built with the copied
+//! daemon (`ictl-daemon/src/tools/observe.rs`, `input/search.rs` and `scroll.rs` at `46b36f6`) or built with the copied
 //! functions in English.
 //!
 //! Shared helpers and the `Send` asserts live here; each loop's tests are in the file named after its module.
@@ -8,14 +8,15 @@ use std::future::Future;
 use std::time::Duration;
 
 use ictl_l10n::Lang;
-use ictl_protocol::{ElementSelector, ScrollSearch};
+use ictl_protocol::{ElementSelector, ScrollCollect, ScrollSearch};
 use ictl_ui::{ScreenSize, Tree};
 
-use super::{TapTarget, list_elements, settle, tap_element, tree, wait_for};
+use super::{TapTarget, list_elements, scroll_collect, settle, tap_element, tree, wait_for};
 use crate::fake::{FakeSurface, Row, tree_of};
 use crate::surface::{Caches, Surface};
 
 mod observe;
+mod scroll;
 mod tap;
 mod wait;
 
@@ -65,6 +66,7 @@ fn loop_futures_are_send() {
     is_send(settle(&mut s, &mut c, Duration::ZERO));
     is_send(tree(&mut s, &mut c, Duration::ZERO));
     is_send(list_elements(&mut s, &mut c, "", 1, Duration::ZERO));
+    is_send(scroll_collect(&mut s, &mut c, &any_scan(), || true));
 }
 
 /// Ruling R6, for any surface that is `Send` (not only the fake): the daemon spawns these futures
@@ -89,6 +91,12 @@ fn loop_futures_are_send_for_any_send_surface() {
             selector: sel,
         };
         is_send(tap_element(s, c, target, go));
+        is_send(scroll_collect(s, c, &any_scan(), &mut *go));
     }
     let _ = check::<FakeSurface>;
+}
+
+/// A scroll collection with every option set
+fn any_scan() -> ScrollCollect {
+    ScrollCollect { down: true, max_scrolls: 1, filter: "x".into(), until: "y".into(), limit: 1, x: Some(1.0) }
 }
