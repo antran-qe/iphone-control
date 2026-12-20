@@ -14,9 +14,14 @@
 
 pub use ictl_protocol as protocol;
 
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
 pub mod notes;
 pub mod scroll;
 pub mod selector;
 pub mod settle;
+pub mod surface;
 pub mod target;
 pub mod wait;
+
+pub use surface::{Caches, Failure, LockCheck, Surface};

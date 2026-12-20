@@ -16,3 +16,10 @@ ictl-protocol.workspace = true
 ictl-l10n.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[features]
+# A scripted `Surface` for tests in other crates (always available to this crate's own tests)
+fake = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
