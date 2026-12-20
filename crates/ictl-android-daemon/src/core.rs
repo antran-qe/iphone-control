@@ -1,20 +1,61 @@
-//! The daemon's shared state and how a request is answered.
+//! The daemon's shared state, how a request is answered, and the supervision round that finds the device.
 //!
 //! [`Daemon`] is shared (`Arc`) by every connection. What concerns the device is behind one async lock (`Inner`):
 //! requests that act on it take turns. The snapshot `Request::Daemon` returns is kept apart, so it is answered
 //! at once even while a request holds the device.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use ictl_protocol::{DaemonSnapshot, Data, DeviceState, InstanceIdentity, Outcome, Request, Response, StatusData};
-use tokio::sync::{Mutex, watch};
+use ictl_android::identity::{Device, DeviceId};
+use ictl_protocol::{
+    DaemonSnapshot, Data, DeviceInfo, DeviceState, InstanceIdentity, Outcome, Request, Response, StatusData,
+};
+use tokio::sync::{Mutex, Notify, watch};
 
-use crate::Config;
+use crate::devices::{self, Found, Pick, PropsCache};
+use crate::lease::{self, Claim, Holder, Lease};
+use crate::state::{self, Saved};
+use crate::{Config, registry};
+
+/// How often the supervision round runs, as the iOS daemon's (`ictl-daemon/src/core.rs` `TICK`); adb's device
+/// tracking wakes it sooner
+pub const TICK: Duration = Duration::from_secs(10);
+/// Rounds in a row the device list can't be had before the device counts as gone (adb restarting is a blip), as the
+/// iOS daemon's `LIST_ERRORS_OFFLINE`
+const LIST_ERRORS_OFFLINE: u32 = 3;
+
+/// The device controlled now
+pub(crate) struct Current {
+    pub(crate) id: DeviceId,
+    /// The adb serial it is reached by now (a cable first): it changes with the port or the address, the id doesn't
+    #[cfg_attr(not(test), expect(dead_code, reason = "the agent's supervision (D5) reaches the device by it"))]
+    pub(crate) serial: String,
+    pub(crate) info: DeviceInfo,
+    /// Its system properties, as read when it was found
+    #[cfg_attr(not(test), expect(dead_code, reason = "the agent's supervision (D5) reads them"))]
+    pub(crate) props: BTreeMap<String, String>,
+}
 
 /// What only one request at a time may use: the device and what is known of it
 pub(crate) struct Inner {
     pub(crate) state: DeviceState,
+    /// Why, when that is more than the state says ([`DaemonSnapshot::state_reason`])
+    pub(crate) state_reason: Option<String>,
+    /// Controlled now: found, and its lease held
+    pub(crate) current: Option<Current>,
+    /// This instance's device lease. Kept while a device pinned or selected is away, so it is this instance's again
+    /// when it comes back
+    pub(crate) lease: Option<Lease>,
+    /// What adb reached at the last round
+    pub(crate) found: Found,
+    props_cache: PropsCache,
+    /// Rounds in a row the device list couldn't be had
+    list_errors: u32,
+    /// What is kept across restarts ([`Config::state_file`])
+    pub(crate) saved: Saved,
 }
 
 pub struct Daemon {
@@ -26,24 +67,37 @@ pub struct Daemon {
     pub(crate) task_opening: AtomicUsize,
     /// New at every start ([`InstanceIdentity::boot_id`])
     boot_id: String,
+    /// Asks for a supervision round now (adb's device list changed)
+    pub(crate) wake: Arc<Notify>,
 }
 
 impl Daemon {
     pub fn new(cfg: Config) -> Arc<Self> {
+        let saved = Saved::load(&cfg.state_file());
         let first = DaemonSnapshot {
             version: Some(env!("CARGO_PKG_VERSION").into()),
             pid: Some(std::process::id()),
             state: DeviceState::Absent,
-            pinned: cfg.device.clone(),
+            pinned: cfg.device.clone().or_else(|| saved.selected.clone()),
             pinned_by_env: cfg.device.is_some(),
             ..Default::default()
         };
         Arc::new(Self {
             cfg,
-            inner: Mutex::new(Inner { state: DeviceState::Absent }),
+            inner: Mutex::new(Inner {
+                state: DeviceState::Absent,
+                state_reason: None,
+                current: None,
+                lease: None,
+                found: Found::default(),
+                props_cache: PropsCache::new(),
+                list_errors: 0,
+                saved,
+            }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
             boot_id: uuid::Uuid::new_v4().to_string(),
+            wake: Arc::new(Notify::new()),
         })
     }
 
@@ -86,9 +140,205 @@ impl Daemon {
             )),
         }
     }
+
+    // ------------------------------------------------------------------ supervision
+
+    /// One supervision round: every [`TICK`], and when adb's device list changes. Skipped while a request holds the
+    /// device, or an update holds the maintenance lease. Returns whether it ran (one asked for that couldn't take the
+    /// device is asked for again shortly, see `server.rs`)
+    pub async fn tick(self: Arc<Self>) -> bool {
+        let _maintenance = match self.cfg.maintenance_shared() {
+            Ok(lease) => lease,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(e) => {
+                tracing::warn!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "获取维护共享锁失败（非升级占用）：{e}",
+                        "Failed to acquire shared maintenance lock (not held by an update): {e}"
+                    )
+                );
+                return true;
+            }
+        };
+        let Ok(mut g) = self.inner.try_lock() else { return false };
+        self.round(&mut g).await;
+        self.publish(&g);
+        true
+    }
+
+    /// Finds the devices, picks the one to control and takes its lease
+    async fn round(&self, g: &mut Inner) {
+        let found = match devices::discover(&self.cfg.adb, &mut g.props_cache).await {
+            Ok(found) => {
+                g.list_errors = 0;
+                found
+            }
+            Err(e) => {
+                g.list_errors += 1;
+                tracing::debug!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "列设备失败（第 {} 次）：{e}",
+                        "Listing devices failed (attempt {}): {e}",
+                        g.list_errors
+                    )
+                );
+                if g.list_errors < LIST_ERRORS_OFFLINE {
+                    return;
+                }
+                Found { warnings: vec![e.to_string()], ..Found::default() }
+            }
+        };
+        let restricted = registry::restricted(&self.cfg);
+        let fixed = self.cfg.device.is_some() || g.saved.selected.is_some();
+        let held = g.current.as_ref().map(|c| c.id.clone());
+        let pinned = self.cfg.device.as_deref();
+        match devices::pick(&found.devices, pinned, g.saved.selected.as_deref(), held.as_ref(), restricted) {
+            Pick::Device(id) => self.control(g, &found, id, !fixed && !restricted).await,
+            Pick::NeedsSelection => {
+                self.let_go(g);
+                g.state = DeviceState::NeedsSelection;
+                g.state_reason = state::join_reasons(found.warnings.iter().cloned());
+            }
+            Pick::Waiting => {
+                self.let_go(g);
+                (g.state, g.state_reason) = state::unpicked(&found, None);
+            }
+            Pick::Offline(id) => {
+                // pinned or selected: the device stays this instance's while it is away (its lease kept)
+                g.current = None;
+                if g.lease.as_ref().is_some_and(|l| !l.is_for(&id)) {
+                    self.let_go(g);
+                }
+                (g.state, g.state_reason) = state::unpicked(&found, Some(&id));
+            }
+        }
+        g.found = found;
+    }
+
+    /// Controls `id` (found), its lease taken if this instance doesn't hold it yet. `automatic` (nothing pinned or
+    /// selected): when another instance holds it, the other devices found are tried in turn
+    async fn control(&self, g: &mut Inner, found: &Found, id: DeviceId, automatic: bool) {
+        if !g.lease.as_ref().is_some_and(|l| l.is_for(&id)) {
+            // the device of before is gone, or isn't the one to control: its lease goes first
+            self.let_go(g);
+            let others: Vec<DeviceId> =
+                found.devices.iter().map(|d| d.id.clone()).filter(|d| automatic && d != &id).collect();
+            let order: Vec<DeviceId> = std::iter::once(id).chain(others).collect();
+            let (mut elsewhere, mut not_now) = (None, false);
+            for candidate in order {
+                match self.claim(&candidate, self.holder(&found.info(&candidate))).await {
+                    Ok(Claim::Got(lease)) => {
+                        tracing::info!("took the lease of {candidate}");
+                        g.lease = Some(lease);
+                        break;
+                    }
+                    Ok(Claim::Held(Some(h))) if h.instance_name().is_some_and(|n| n != self.cfg.instance_name()) => {
+                        elsewhere = elsewhere.or_else(|| h.instance_name().map(str::to_owned));
+                    }
+                    // a probe holding it for an instant, this instance's own hint, or a holder that doesn't say who
+                    // it is: next round
+                    Ok(Claim::Held(_)) => not_now = true,
+                    Err(e) => {
+                        tracing::warn!("taking the lease of {candidate} failed: {e}");
+                        not_now = true;
+                    }
+                }
+            }
+            if g.lease.is_none() {
+                (g.state, g.state_reason) = match (elsewhere, automatic) {
+                    // the one pinned or selected is someone else's: said so
+                    (Some(by), false) => (DeviceState::ClaimedElsewhere { by }, None),
+                    // automatic, every device someone else's: none here
+                    (Some(by), true) if !not_now => {
+                        (DeviceState::Absent, Some(DeviceState::ClaimedElsewhere { by }.describe()))
+                    }
+                    // tried again next round
+                    _ => (DeviceState::Absent, None),
+                };
+                return;
+            }
+        }
+        let Some(lease) = &mut g.lease else { return };
+        let Some(device) = lease_device(found, lease) else { return };
+        let props = found.props.get(&device.id).cloned().unwrap_or_default();
+        let info = devices::device_info(&device.id, &props);
+        if let Err(e) = lease.describe(self.holder(&info)) {
+            tracing::debug!("describing the lease of {} failed: {e}", device.id);
+        }
+        g.current = Some(Current { id: device.id.clone(), serial: device.endpoints[0].serial.clone(), info, props });
+        // the agent is started from here on (`WdaStarting` until it is ready)
+        if !matches!(g.state, DeviceState::WdaStarting { .. } | DeviceState::Ready) {
+            g.state = DeviceState::WdaStarting { last_error: None };
+        }
+        g.state_reason = state::join_reasons(found.warnings.iter().cloned());
+    }
+
+    /// How this instance's lease describes it, with the device `info`
+    fn holder(&self, info: &DeviceInfo) -> Holder {
+        Holder {
+            name: info.name.clone(),
+            model: info.product_type.clone(),
+            android: info.product_version.clone(),
+            ..Holder::instance(self.cfg.instance_name())
+        }
+    }
+
+    /// The lease of `id`, taken if no one holds it ([`lease::try_claim`], which may wait a few milliseconds: on a
+    /// blocking thread)
+    async fn claim(&self, id: &DeviceId, holder: Holder) -> std::io::Result<Claim> {
+        let (dir, id) = (self.cfg.devices_dir(), id.clone());
+        tokio::task::spawn_blocking(move || lease::try_claim(&dir, &id, &holder))
+            .await
+            .map_err(std::io::Error::other)?
+    }
+
+    /// No device controlled and no lease held any more
+    fn let_go(&self, g: &mut Inner) {
+        g.current = None;
+        if g.lease.take().is_some() {
+            tracing::info!("let go of the device lease");
+        }
+    }
+
+    /// Publishes what the round found, for `Request::Daemon`
+    fn publish(&self, g: &Inner) {
+        let devices: Vec<DeviceInfo> = g.found.devices.iter().map(|d| g.found.info(&d.id)).collect();
+        let links: HashMap<_, _> = g
+            .found
+            .devices
+            .iter()
+            .map(|d| (d.id.to_string(), devices::wire_links(d)))
+            .filter(|(_, l)| !l.is_empty())
+            .collect();
+        let link = g
+            .current
+            .as_ref()
+            .and_then(|c| g.found.device(&c.id))
+            .and_then(|d| devices::wire_links(d).first().copied());
+        let pinned = self.cfg.device.clone().or_else(|| g.saved.selected.clone());
+        self.snap.send_modify(|s| {
+            s.state = g.state.clone();
+            s.state_reason = g.state_reason.clone();
+            s.device = g.current.as_ref().map(|c| c.info.clone());
+            s.link = link;
+            s.links = links;
+            s.devices = devices;
+            s.pinned = pinned;
+        });
+    }
+}
+
+/// The device found that `lease` is for
+fn lease_device<'a>(found: &'a Found, lease: &Lease) -> Option<&'a Device> {
+    found.devices.iter().find(|d| lease.is_for(&d.id))
 }
 
 /// The status for people and agents, and the same as data for programs. Without a device: the daemon's line alone
 fn status(g: &Inner) -> (String, StatusData) {
     (ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe()), StatusData::default())
 }
+
+#[cfg(test)]
+mod tests;

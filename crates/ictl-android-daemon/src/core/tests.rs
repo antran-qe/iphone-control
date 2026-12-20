@@ -1,0 +1,287 @@
+//! The supervision round against a fake adb server ([`crate::fake_adb`]): never the host's adb server.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ictl_android::identity::DeviceId;
+use ictl_protocol::{DeviceState, Link, instance};
+
+use super::*;
+use crate::fake_adb::{FakeAdb, FakeEndpoint};
+
+fn config(root: &Path, adb: ictl_android::adb::Adb) -> Config {
+    Config {
+        data_dir: root.join("data"),
+        root: root.join("data"),
+        instance: None,
+        instance_id: instance::DEFAULT_ID.into(),
+        registry: root.join("instances"),
+        socket: root.join("ctl.sock"),
+        device: None,
+        agent_apks: (root.join("server.apk"), root.join("test.apk")),
+        offline_alert: Duration::ZERO,
+        maintenance_dir: Some(root.join("maintenance")),
+        adb,
+    }
+}
+
+fn emulator(serial: &str, avd: &str, transport: u64) -> FakeEndpoint {
+    FakeEndpoint::device(serial, transport)
+        .prop("ro.boot.qemu.avd_name", avd)
+        .prop("ro.product.model", "sdk_gphone64_arm64")
+        .prop("ro.build.version.release", "16")
+}
+
+fn phone_on_wifi(serial: &str, address: &str, transport: u64) -> FakeEndpoint {
+    FakeEndpoint::device(address, transport)
+        .prop("ro.serialno", serial)
+        .prop("ro.product.model", "Pixel 8a")
+        .prop("ro.build.version.release", "16")
+}
+
+fn id(text: &str) -> DeviceId {
+    DeviceId::parse(text).unwrap()
+}
+
+async fn round(d: &Arc<Daemon>) {
+    assert!(d.clone().tick().await, "the round ran");
+}
+
+/// Who holds the lease of `id`, as its hint says; `None` when no one does (the lease is then taken and let go of)
+fn holder(cfg: &Config, id: &DeviceId) -> Option<Holder> {
+    match lease::try_claim(&cfg.devices_dir(), id, &Holder::instance("probe")).unwrap() {
+        Claim::Got(_) => None,
+        Claim::Held(h) => Some(h.expect("a hint")),
+    }
+}
+
+fn en<T>(f: impl FnOnce() -> T) -> T {
+    ictl_l10n::with_lang(ictl_l10n::Lang::En, f)
+}
+
+#[tokio::test]
+async fn the_device_found_is_controlled_and_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+
+    let s = d.snapshot();
+    assert_eq!(s.state, DeviceState::WdaStarting { last_error: None });
+    assert_eq!(s.state_reason, None);
+    let device = s.device.expect("controlled");
+    assert_eq!(en(|| devices::device_label(&device)), "Pixel_9a (sdk_gphone64_arm64 Android 16, emulator:Pixel_9a)");
+    assert_eq!(s.devices, [device]);
+    assert_eq!(s.link, None, "an emulator is no USB or Wi-Fi link");
+    assert!(s.links.is_empty());
+    {
+        let g = d.inner.lock().await;
+        let current = g.current.as_ref().unwrap();
+        assert_eq!((current.id.to_string().as_str(), current.serial.as_str()), ("emulator:Pixel_9a", "emulator-5554"));
+        assert_eq!(current.props["ro.build.version.release"], "16");
+    }
+    let h = holder(&d.cfg, &id("emulator:Pixel_9a")).expect("its lease held");
+    assert_eq!(
+        (h.by.as_str(), h.name.as_str(), h.model.as_str(), h.android.as_str()),
+        ("instance:default", "Pixel_9a", "sdk_gphone64_arm64", "16")
+    );
+    // the next round keeps it, the properties not read again
+    round(&d).await;
+    assert_eq!(adb.props_reads(), 1);
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    drop(d);
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_phone_on_wifi_is_published_with_its_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_wifi("0A1B2C3D4E5F", "192.0.2.10:5555", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!(s.device.unwrap().udid, "0A1B2C3D4E5F");
+    assert_eq!(s.link, Some(Link::Wifi));
+    assert_eq!(s.links.get("0A1B2C3D4E5F").map(Vec::as_slice), Some(&[Link::Wifi][..]));
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn pinned_device_held_elsewhere_is_claimed_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "A", 1), emulator("emulator-5556", "B", 2)]).await;
+    let mut cfg = config(tmp.path(), adb.adb());
+    cfg.device = Some("emulator:A".into());
+    let other = match lease::try_claim(&cfg.devices_dir(), &id("emulator:A"), &Holder::instance("other")).unwrap() {
+        Claim::Got(l) => l,
+        Claim::Held(_) => panic!("free"),
+    };
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!(s.state, DeviceState::ClaimedElsewhere { by: "other".into() });
+    assert_eq!(s.device, None, "B isn't taken in its place");
+    assert_eq!(s.pinned.as_deref(), Some("emulator:A"));
+    assert!(holder(&d.cfg, &id("emulator:B")).is_none(), "nor its lease");
+    // let go of: taken over
+    drop(other);
+    round(&d).await;
+    assert_eq!(d.snapshot().device.unwrap().udid, "emulator:A");
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn automatic_takes_another_device_when_the_first_is_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "A", 1), emulator("emulator-5556", "B", 2)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    let _other = match lease::try_claim(&cfg.devices_dir(), &id("emulator:A"), &Holder::instance("other")).unwrap() {
+        Claim::Got(l) => l,
+        Claim::Held(_) => panic!("free"),
+    };
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    assert_eq!(d.snapshot().device.unwrap().udid, "emulator:B");
+    // another instance on the same leases: every device someone else's, none here, and said whose
+    let tmp2 = tempfile::tempdir().unwrap();
+    let mut cfg = config(tmp2.path(), adb.adb());
+    cfg.root = d.cfg.root.clone();
+    cfg.instance = Some("y".into());
+    let second = Daemon::new(cfg);
+    round(&second).await;
+    let s = second.snapshot();
+    assert_eq!(s.state, DeviceState::Absent);
+    assert_eq!(s.device, None);
+    assert_eq!(en(|| s.state_reason.unwrap()), en(|| DeviceState::ClaimedElsewhere { by: "other".into() }.describe()));
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn two_emulators_of_one_avd_are_neither_controlled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb =
+        FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1), emulator("emulator-5556", "Pixel_9a", 2)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    ictl_l10n::scope(ictl_l10n::Lang::En, round(&d)).await;
+    let s = d.snapshot();
+    assert_eq!(s.state, DeviceState::Absent);
+    assert_eq!(s.device, None);
+    assert!(s.devices.is_empty());
+    assert_eq!(
+        s.state_reason.as_deref(),
+        Some("Two emulators are running the AVD Pixel_9a, so it cannot be told which device is which")
+    );
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none(), "no lease taken");
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn an_unauthorized_phone_alone_needs_trust() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![FakeEndpoint::unauthorized("0A1B2C3D4E5F")]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    ictl_l10n::scope(ictl_l10n::Lang::En, round(&d)).await;
+    let s = d.snapshot();
+    assert_eq!(s.state, DeviceState::NeedsTrust);
+    assert_eq!(
+        s.state_reason.as_deref(),
+        Some("0A1B2C3D4E5F hasn't allowed USB debugging yet: tap “Allow” on the device")
+    );
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn restricted_default_instance_needs_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    let android = registry::android_registry_dir(&cfg);
+    std::fs::create_dir_all(&android).unwrap();
+    let named = instance::Registered {
+        name: "x".into(),
+        managed: instance::Managed {
+            socket: tmp.path().join("x.sock"),
+            data_dir: tmp.path().join("x"),
+            udid: "emulator:Other".into(),
+            port: 8801,
+            id: "id-x".into(),
+        },
+        settings: vec![],
+    };
+    instance::write_file(&android, "x.env", instance::render(&named).unwrap().as_bytes()).unwrap();
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!(s.state, DeviceState::NeedsSelection);
+    assert_eq!(s.device, None);
+    assert_eq!(s.devices.len(), 1, "the devices found are still listed");
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none());
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_selected_device_away_keeps_its_lease_an_automatic_one_lets_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let selected = tmp.path().join("selected");
+    let cfg = config(&selected, adb.adb());
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    Saved { selected: Some("emulator:Pixel_9a".into()) }.save(&cfg.state_file()).unwrap();
+    let sel = Daemon::new(cfg);
+    assert_eq!(sel.snapshot().pinned.as_deref(), Some("emulator:Pixel_9a"), "the selection is read at start");
+    round(&sel).await;
+    assert_eq!(sel.snapshot().device.unwrap().udid, "emulator:Pixel_9a");
+
+    adb.set(vec![]);
+    round(&sel).await;
+    let s = sel.snapshot();
+    assert_eq!((s.state, s.device), (DeviceState::Absent, None));
+    let h = holder(&sel.cfg, &id("emulator:Pixel_9a")).expect("still held");
+    assert_eq!(h.by, "instance:default");
+    // back, on another port: the same device
+    adb.set(vec![emulator("emulator-5556", "Pixel_9a", 2)]);
+    round(&sel).await;
+    assert_eq!(sel.inner.lock().await.current.as_ref().unwrap().serial, "emulator-5556");
+    drop(sel);
+
+    let auto = Daemon::new(config(&tmp.path().join("auto"), adb.adb()));
+    round(&auto).await;
+    assert_eq!(auto.snapshot().device.unwrap().udid, "emulator:Pixel_9a");
+    adb.set(vec![]);
+    round(&auto).await;
+    assert_eq!(auto.snapshot().state, DeviceState::Absent);
+    assert!(holder(&auto.cfg, &id("emulator:Pixel_9a")).is_none(), "let go of with the device");
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn the_device_counts_as_gone_only_after_three_rounds_without_adb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    adb.close().await;
+    for _ in 0..LIST_ERRORS_OFFLINE - 1 {
+        round(&d).await;
+        assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None }, "a blip");
+    }
+    ictl_l10n::scope(ictl_l10n::Lang::En, round(&d)).await;
+    let s = d.snapshot();
+    assert_eq!((s.state, s.device), (DeviceState::Absent, None));
+    assert_eq!(s.state_reason.as_deref(), Some("The adb server is not running (connection refused)"));
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none());
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_round_is_skipped_while_a_request_holds_the_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    let g = d.inner.lock().await;
+    assert!(!d.clone().tick().await);
+    drop(g);
+    round(&d).await;
+    adb.finish().await;
+}

@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::bail;
+use ictl_android::adb::Adb;
 use ictl_protocol::{Request, RequestEnvelope, Response, instance, stopping_marker};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::task::JoinSet;
+use tokio::sync::Notify;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::{Config, Daemon, registry};
+use crate::devices::{ADB_TIMEOUT, within};
+use crate::{Config, Daemon, core, registry};
 
 /// The longest request line (a normal one is under 1 KB; typed text too)
 const MAX_REQUEST_LINE: u64 = 1024 * 1024;
@@ -25,6 +28,16 @@ const CONN_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONNECTIONS: usize = 256;
 /// Bounded grace window for in-flight control connections to finish writing their reply on SIGTERM/SIGINT
 const SHUTDOWN_CONN_DRAIN: Duration = Duration::from_secs(3);
+/// A round asked for that couldn't take the device is asked for again after this, doubling up to
+/// [`RETRY_ROUND_MAX`] (the iOS daemon's `retry_round_delay`)
+const RETRY_ROUND: Duration = Duration::from_millis(200);
+const RETRY_ROUND_MAX: Duration = Duration::from_secs(1);
+/// Watching adb's device list: the first wait before connecting again, and the longest (the iOS daemon's `watch.rs`)
+const WATCH_BACKOFF_MIN: Duration = Duration::from_secs(1);
+const WATCH_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// How long a watch must have lasted for the wait to start again from [`WATCH_BACKOFF_MIN`]: adb pushes the whole list
+/// as soon as one connects, so an adb server that keeps restarting would otherwise be asked again every second
+const WATCH_STABLE_AFTER: Duration = Duration::from_secs(10);
 
 /// Runs the daemon until SIGTERM / SIGINT
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
@@ -117,14 +130,62 @@ async fn single_instance(socket: &Path, wait: Duration) -> anyhow::Result<ictl_f
 async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tracing::info!("{}", ictl_l10n::log_tr!("安卓守护进程启动", "Android daemon started"));
+    let watcher = tokio::spawn(watch_devices(daemon.cfg.adb.clone(), daemon.wake.clone(), Policy::default()));
     let shutdown = CancellationToken::new();
     // one task per connection: a request waits for the device in its own task, the loop never blocks
     let mut conns = JoinSet::new();
+    let mut tick = tokio::time::interval(core::TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // the round running, and whether it was asked for (`Daemon::wake`)
+    let mut ticking: Option<(JoinHandle<bool>, bool)> = None;
+    // a round asked for while one was running starts once that one is done; one asked for that couldn't take the
+    // device (a request held it) is asked for again shortly
+    let mut woken = false;
+    let mut retry: Option<tokio::time::Instant> = None;
+    let mut retry_misses: u32 = 0;
     loop {
+        if woken && ticking.is_none() {
+            woken = false;
+            retry = None;
+            ticking = Some((tokio::spawn(daemon.clone().tick()), true));
+        }
         tokio::select! {
             biased;
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
+            r = async { (&mut ticking.as_mut().expect("guarded").0).await }, if ticking.is_some() => {
+                let asked = ticking.take().is_some_and(|(_, asked)| asked);
+                if let Err(e) = &r
+                    && e.is_panic()
+                {
+                    tracing::warn!("supervision round panicked: {e}");
+                }
+                match r.unwrap_or(true) {
+                    true => {
+                        retry = None;
+                        retry_misses = 0;
+                    }
+                    false if asked => {
+                        retry_misses = retry_misses.saturating_add(1);
+                        retry = Some(tokio::time::Instant::now() + retry_round_delay(retry_misses));
+                    }
+                    false => {}
+                }
+            }
+            // the rounds before new clients: a stream of short connections mustn't starve the supervision
+            _ = tick.tick() => {
+                if ticking.is_none() {
+                    ticking = Some((tokio::spawn(daemon.clone().tick()), false));
+                }
+            }
+            () = daemon.wake.notified() => {
+                woken = true;
+                retry_misses = 0;
+            }
+            () = tokio::time::sleep_until(retry.unwrap_or_else(tokio::time::Instant::now)), if retry.is_some() => {
+                retry = None;
+                woken = true;
+            }
             Some(res) = conns.join_next(), if !conns.is_empty() => log_join_error(res),
             // at most MAX_CONNECTIONS clients at once: more wait in the socket's queue
             r = listener.accept(), if conns.len() < MAX_CONNECTIONS => match r {
@@ -144,6 +205,13 @@ async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyho
     let _ = std::fs::write(stopping_marker(&daemon.cfg.socket), b"");
     drop(listener);
     let _ = std::fs::remove_file(&daemon.cfg.socket);
+    // the watch and the round end first (the round's adb requests are bounded, and it holds no input to finish)
+    watcher.abort();
+    let _ = watcher.await;
+    if let Some((t, _)) = ticking {
+        t.abort();
+        let _ = t.await;
+    }
     // connections that already have a request get a short while to write their reply
     shutdown.cancel();
     let _ = tokio::time::timeout(SHUTDOWN_CONN_DRAIN, async {
@@ -154,6 +222,98 @@ async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyho
     .await;
     conns.shutdown().await;
     Ok(())
+}
+
+fn retry_round_delay(misses: u32) -> Duration {
+    let shift = misses.saturating_sub(1).min(3);
+    RETRY_ROUND.saturating_mul(1u32 << shift).min(RETRY_ROUND_MAX)
+}
+
+/// How watching adb's device list connects again
+#[derive(Debug, Clone, Copy)]
+struct Policy {
+    /// The longest starting to watch may take (a server that accepts and says nothing)
+    connect_timeout: Duration,
+    min_backoff: Duration,
+    max_backoff: Duration,
+    stable_after: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            connect_timeout: ADB_TIMEOUT,
+            min_backoff: WATCH_BACKOFF_MIN,
+            max_backoff: WATCH_BACKOFF_MAX,
+            stable_after: WATCH_STABLE_AFTER,
+        }
+    }
+}
+
+/// The wait before watching again, doubling up to the policy's longest, as the iOS daemon's `watch.rs`
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    current: Duration,
+    policy: Policy,
+}
+
+impl Backoff {
+    fn new(policy: Policy) -> Self {
+        Self { current: policy.min_backoff, policy }
+    }
+
+    /// The wait before the next try: from the shortest again after a watch that lasted (`connected_for`)
+    fn next_delay(&mut self, connected_for: Option<Duration>) -> Duration {
+        if connected_for.is_some_and(|d| d >= self.policy.stable_after) {
+            self.current = self.policy.min_backoff;
+        }
+        let delay = self.current;
+        self.current = self.current.saturating_mul(2).min(self.policy.max_backoff);
+        delay
+    }
+}
+
+/// Watches adb's device list (`host:track-devices-l`) and asks for a supervision round (`wake`) each time it changes,
+/// so a device plugged in or out is seen at once rather than at the next [`core::TICK`]. When adb isn't running or the
+/// watch ends, it connects again after a wait ([`Backoff`]); the rounds every [`core::TICK`] go on meanwhile
+async fn watch_devices(adb: Adb, wake: Arc<Notify>, policy: Policy) {
+    let mut backoff = Backoff::new(policy);
+    loop {
+        let mut connected_at = None;
+        let res = async {
+            let mut tracker = within(policy.connect_timeout, adb.track_devices()).await?;
+            connected_at = Some(Instant::now());
+            while let Some(list) = tracker.next().await {
+                // a list that can't be read is a change too: the round reads the list again itself
+                if let Err(e) = list {
+                    tracing::debug!("adb's device list could not be read: {e}");
+                }
+                wake.notify_one();
+            }
+            Ok::<_, ictl_android::adb::AdbError>(())
+        }
+        .await;
+        let delay = backoff.next_delay(connected_at.map(|t: Instant| t.elapsed()));
+        match res {
+            Ok(()) => tracing::debug!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "adb 设备监视已结束，{} 秒后重连",
+                    "Watching adb's devices ended, connecting again in {} s",
+                    delay.as_secs()
+                )
+            ),
+            Err(e) => tracing::debug!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "adb 设备监视失败（{e}），{} 秒后重连",
+                    "Watching adb's devices failed ({e}), connecting again in {} s",
+                    delay.as_secs()
+                )
+            ),
+        }
+        tokio::time::sleep(delay).await;
+    }
 }
 
 fn log_join_error(res: Result<(), tokio::task::JoinError>) {
@@ -219,4 +379,79 @@ async fn answer(daemon: &Arc<Daemon>, req: Request) -> Response {
 fn parse_request(line: &[u8]) -> serde_json::Result<(Request, ictl_l10n::Lang)> {
     let env = RequestEnvelope::from_slice(line)?;
     Ok((env.request, env.meta.resolved_lang()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_adb::{FakeAdb, FakeEndpoint};
+
+    fn fast() -> Policy {
+        Policy {
+            connect_timeout: Duration::from_millis(50),
+            min_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(40),
+            stable_after: Duration::from_secs(10),
+        }
+    }
+
+    #[test]
+    fn retry_round_delay_backs_off_and_caps() {
+        assert_eq!(retry_round_delay(1), Duration::from_millis(200));
+        assert_eq!(retry_round_delay(2), Duration::from_millis(400));
+        assert_eq!(retry_round_delay(3), Duration::from_millis(800));
+        assert_eq!(retry_round_delay(4), Duration::from_secs(1));
+        assert_eq!(retry_round_delay(20), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn watch_backoff_doubles_caps_and_resets_after_stable_session() {
+        let mut b = Backoff::new(Policy::default());
+        assert_eq!(b.next_delay(None), Duration::from_secs(1));
+        assert_eq!(b.next_delay(None), Duration::from_secs(2));
+        assert_eq!(b.next_delay(None), Duration::from_secs(4));
+        assert_eq!(b.next_delay(None), Duration::from_secs(8));
+        // a short watch doesn't start again from the shortest wait
+        assert_eq!(b.next_delay(Some(Duration::from_secs(9))), Duration::from_secs(16));
+        assert_eq!(b.next_delay(None), Duration::from_secs(30));
+        assert_eq!(b.next_delay(None), Duration::from_secs(30));
+        assert_eq!(b.next_delay(Some(Duration::from_secs(10))), Duration::from_secs(1));
+        assert_eq!(b.next_delay(None), Duration::from_secs(2));
+    }
+
+    /// Waits for `wake` up to 5 s
+    async fn woken(wake: &Notify) {
+        tokio::time::timeout(Duration::from_secs(5), wake.notified()).await.expect("woken");
+    }
+
+    #[tokio::test]
+    async fn a_change_in_the_device_list_wakes_the_round() {
+        let adb = FakeAdb::start(vec![]).await;
+        let wake = Arc::new(Notify::new());
+        let watcher = tokio::spawn(watch_devices(adb.adb(), wake.clone(), fast()));
+        // the list as it is, when the watch starts
+        woken(&wake).await;
+        adb.set(vec![FakeEndpoint::device("emulator-5554", 1)]);
+        woken(&wake).await;
+        adb.set(vec![]);
+        woken(&wake).await;
+        watcher.abort();
+        let _ = watcher.await;
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_adb_server_is_watched_again_after_a_wait() {
+        let silent = FakeAdb::silent().await;
+        let wake = Arc::new(Notify::new());
+        let watcher = tokio::spawn(watch_devices(silent.adb(), wake.clone(), fast()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while silent.connections() < 3 {
+            assert!(Instant::now() < deadline, "tried {} times", silent.connections());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        watcher.abort();
+        let _ = watcher.await;
+        silent.finish().await;
+    }
 }

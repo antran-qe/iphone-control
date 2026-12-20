@@ -6,9 +6,13 @@
 
 pub mod config;
 pub mod core;
+pub mod devices;
+#[cfg(test)]
+mod fake_adb;
 pub mod lease;
 pub mod registry;
 mod server;
+pub mod state;
 
 pub use config::Config;
 pub use core::Daemon;

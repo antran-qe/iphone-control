@@ -172,7 +172,17 @@ async fn unserved_request_is_an_error() {
 async fn maintenance_refuses_device_requests_not_the_snapshot() {
     let d = start().await;
     let dir = d.cfg.maintenance_dir.clone().unwrap();
-    let _update = ictl_fs::FileLock::try_lock_exclusive(&dir.join("maintenance.lock")).unwrap();
+    // taken between two supervision rounds (each holds the shared lease while it runs)
+    let deadline = std::time::Instant::now() + WAIT;
+    let _update = loop {
+        match ictl_fs::FileLock::try_lock_exclusive(&dir.join("maintenance.lock")) {
+            Ok(lock) => break lock,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
     let r = call(&socket_of(&d), &Request::Status).await.unwrap();
     assert!(matches!(r, Response::Error { .. }), "{r:?}");
     let s = snapshot(call(&socket_of(&d), &Request::Daemon).await.unwrap());
