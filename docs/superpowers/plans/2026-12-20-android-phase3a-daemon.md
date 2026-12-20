@@ -605,7 +605,11 @@
 2. **`list_apps` trả package id làm tên.** Tra theo tên hiển thị để phase 4. Android không có cách đọc nhãn app rẻ qua adb mà không cài thêm gì. Nếu sai: agent phải gọi bằng package id, như đường Shell trong spec.
 3. **Mở khóa:** 3a chỉ mở được máy không có mã (`WAKEUP` + `wm dismiss-keyguard`). Máy có mã thì báo lỗi trước khi gửi gì. Mở bằng mã là việc của phase 4.
 4. **APK agent:** đọc từ `<root>/android-agent/v10.6.6/` hoặc từ `ICTL_U2_*_APK`. Đóng gói vào bản release là việc của phase 4. Agent đã cài sẵn và đúng SHA thì không cần file.
-5. **Viewer:** trên Android, `ScreenStream` và `Touch` bị từ chối (spec 5.13: làm sau).
+5. **Viewer:** trong 3a, `ScreenStream` và `Touch` trên Android bị từ chối (spec 5.13). Người dùng đã duyệt để viewer sang sau, nhưng nó là **plan kế tiếp ngay sau 3b**, vì tính năng này quan trọng. Hướng đã khảo sát cho bản đầu, chỉ sửa crate daemon Android, không đụng viewer:
+   - `MjpegStream` phát từ ảnh chụp liên tục (2–5 hình/giây).
+   - `Touch` `Down` trả lỗi kèm `retry_as_gesture`. Viewer khi đó chuyển sang gửi `Tap`/`Swipe` (`ictl-viewer/web/js/screen.js:154`).
+
+   Bản mượt dùng H.264 qua `scrcpy-server` làm sau bản đầu này.
 6. **Kiểu của protocol giữ nguyên:**
    - `wda_ready` mang nghĩa agent đã sẵn sàng;
    - `WdaStarting` mang nghĩa agent đang khởi động;
