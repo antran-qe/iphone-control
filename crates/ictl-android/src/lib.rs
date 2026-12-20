@@ -1,0 +1,9 @@
+//! Android device control for the Android daemon.
+//!
+//! This crate holds no state machine: it is the layers a daemon builds on. [`adb`] speaks the
+//! adb server's wire protocol over TCP (written by hand, no adb binary is run), and later
+//! modules add the device agent and the identity of a device on top of it.
+//!
+//! See section 5 of the Android spec.
+
+pub mod adb;
