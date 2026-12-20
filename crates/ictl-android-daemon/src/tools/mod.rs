@@ -1,10 +1,12 @@
 //! The tools a request runs on the device, with the device lock held ([`crate::dispatch`] picks one): the status and
 //! the screenshot here, the element tree's tools in [`observe`], the system alert in [`alert`], taps and swipes in
-//! [`gesture`]. The iOS daemon's `ictl-daemon/src/tools/`, their words; the loops they share with it are `ictl_behavior::run`'s.
+//! [`gesture`], typing in [`text`]. The iOS daemon's `ictl-daemon/src/tools/`, their words; the loops they share
+//! with it are `ictl_behavior::run`'s.
 
 pub(crate) mod alert;
 pub(crate) mod gesture;
 pub(crate) mod observe;
+pub(crate) mod text;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -212,4 +214,5 @@ fn encode(jpeg: &[u8]) -> String {
 mod tests {
     mod gesture;
     mod observe;
+    mod text;
 }

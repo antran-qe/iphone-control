@@ -1,0 +1,254 @@
+//! Typing and replacing text through the request pipeline against a scripted device
+//! ([`ictl_android::fake::FakeDevice`]): the agent's `setText` first, `input text` only when the agent took nothing, a
+//! field read back before Return
+
+use ictl_android::ops::FocusedField;
+use ictl_behavior::{Failure, LockCheck};
+use ictl_protocol::{ActionFailure, Delivery, FailureStage, Outcome, Request, Response};
+
+use crate::core::CallCtx;
+use crate::dispatch::tests::{PREFLIGHT, Rig, device, error, rig};
+
+/// The iOS daemon's words (`ictl-daemon/src/tools/input/text.rs` `type_text`, #32)
+const NO_KEYBOARD: &str = "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up";
+const NOT_ASCII: &str =
+    "This field doesn't accept text from the agent and the text isn't plain ASCII; nothing was typed";
+/// The iOS daemon's words (`finish_wda_type`)
+const UNVERIFIED: &str = " (field contents could not be verified; inspect the screen)";
+const PASSWORD_HOLDS_TEXT: &str = "The password field already has text and can't be added to; use replace to retype it";
+/// The iOS daemon's words (`wda_replace`)
+const REPLACE_PASSWORD: &str = "The focused field is a password field: it can't be read back, so nothing was replaced";
+const ENTER: &str = "key(66)";
+const SENT: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sent, stage: FailureStage::Send });
+const READBACK: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sent, stage: FailureStage::Readback });
+
+fn field(kind: &str, text: &str) -> Option<FocusedField> {
+    Some(FocusedField { id: "f1".into(), kind: kind.into(), text: text.into() })
+}
+
+fn type_text(text: &str, submit: bool) -> Request {
+    Request::TypeText { text: text.into(), submit }
+}
+
+fn replace(text: &str, submit: bool) -> Request {
+    Request::ReplaceText { text: text.into(), submit }
+}
+
+async fn call(r: &Rig, req: Request) -> Response {
+    r.call(req, CallCtx::default()).await
+}
+
+/// The text of an answer that went through, and its outcome
+fn done(r: Response) -> (String, Outcome) {
+    match r {
+        Response::Text { text, outcome, .. } => (text, outcome.expect("an outcome")),
+        other => panic!("not a text: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn no_focus_no_keyboard_types_nothing() {
+    let r = rig(device().with_focused([None]).with_ime([false])).await;
+    let (message, failure) = error(call(&r, type_text("hello", true)).await);
+    assert_eq!((message.as_str(), failure), (NO_KEYBOARD, PREFLIGHT));
+    assert!(r.ops().await.is_empty(), "nothing sent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn locked_with_passcode_types_nothing() {
+    let locked = LockCheck { locked: true, uncertain: false };
+    let r = rig(device().with_surface(|s| s.with_locks([locked])).with_focused([field("TextField", "")])).await;
+    let (message, failure) = error(call(&r, type_text("hello", false)).await);
+    assert!(message.starts_with("The phone is locked with a passcode"), "{message}");
+    assert_eq!(failure, PREFLIGHT);
+    assert!(!r.ops().await.iter().any(|op| op.starts_with("set_text")), "{:?}", r.ops().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unicode_goes_through_set_text() {
+    let r = rig(device().with_focused([field("TextField", "Hi "), field("TextField", "Hi Xin chào")])).await;
+    let (text, outcome) = done(call(&r, type_text("Xin chào", true)).await);
+    assert_eq!(text, "Typed 8 characters and pressed Return");
+    assert_eq!(outcome.field_verified, Some(true));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "Xin chào", false)"#, ENTER]);
+}
+
+/// The field read back the first time doesn't hold the text yet: read again, 300 ms later
+#[tokio::test(start_paused = true)]
+async fn a_slow_field_is_read_twice() {
+    let r =
+        rig(device().with_focused([field("TextField", ""), field("TextField", ""), field("TextField", "abc")])).await;
+    let (text, outcome) = done(call(&r, type_text("abc", false)).await);
+    assert_eq!((text.as_str(), outcome.field_verified), ("Typed 3 characters", Some(true)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ascii_fallback_only_when_agent_refused_before_sending() {
+    let refused = Failure::action(Delivery::NotSent, FailureStage::Connect, "the agent is gone");
+    let r = rig(device()
+        .with_focused([field("TextField", "x"), field("TextField", "xhello")])
+        .fail_op("set_text", refused))
+    .await;
+    let (text, outcome) = done(call(&r, type_text("hello", false)).await);
+    assert_eq!((text.as_str(), outcome.field_verified), ("Typed 5 characters", Some(true)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#, r#"input_text_ascii("hello")"#]);
+
+    // the keyboard is up but no element has the focus (a game, a custom view): `input text` at once
+    let r = rig(device().with_focused([None]).with_ime([true])).await;
+    let (text, outcome) = done(call(&r, type_text("hello", false)).await);
+    assert_eq!(text, format!("Typed 5 characters{UNVERIFIED}"));
+    assert_eq!(outcome.field_verified, Some(false));
+    assert_eq!(r.ops().await, [r#"input_text_ascii("hello")"#]);
+}
+
+/// Review focus 1: a `setText` that may have landed is never typed again another way
+#[tokio::test]
+async fn sent_set_text_is_not_retyped() {
+    for delivery in [Delivery::Sent, Delivery::Unknown] {
+        let lost = Failure::action(delivery, FailureStage::Reply, "HTTP 400: Cannot set the element");
+        let r = rig(device().with_focused([field("TextField", "")]).fail_op("set_text", lost)).await;
+        let (message, failure) = error(call(&r, type_text("hello", true)).await);
+        assert_eq!(failure, Some(ActionFailure { delivery, stage: FailureStage::Reply }));
+        assert_eq!(
+            message,
+            "Typing the text failed (HTTP 400: Cannot set the element); the text may have gone in. Check with a screenshot before trying again"
+        );
+        assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#], "no input text, no Return");
+    }
+}
+
+#[tokio::test]
+async fn non_ascii_without_set_text_is_refused() {
+    let refused = Failure::preflight("Cannot read what the field holds, nothing was typed: gone");
+    let r = rig(device().with_focused([field("TextField", "")]).fail_op("set_text", refused)).await;
+    let (message, failure) = error(call(&r, type_text("Xin chào", false)).await);
+    assert_eq!((message.as_str(), failure), (NOT_ASCII, PREFLIGHT));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "Xin chào", false)"#]);
+
+    let r = rig(device().with_focused([None]).with_ime([true])).await;
+    let (message, failure) = error(call(&r, type_text("Xin chào", false)).await);
+    assert_eq!((message.as_str(), failure), (NOT_ASCII, PREFLIGHT));
+    assert!(r.ops().await.is_empty());
+}
+
+/// Ruling R21: an empty password field is typed into whole (its mask can't be added to); one that holds text is
+/// refused. Neither is read back
+#[tokio::test]
+async fn secure_field_not_read_back() {
+    let r = rig(device().with_focused([field("SecureTextField", "")])).await;
+    let (text, outcome) = done(call(&r, type_text("s3cret", true)).await);
+    assert_eq!(text, format!("Typed 6 characters{UNVERIFIED} and pressed Return"));
+    assert_eq!(outcome.field_verified, Some(false));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#, ENTER]);
+
+    let r = rig(device().with_focused([field("SecureTextField", "•••")])).await;
+    let (message, failure) = error(call(&r, type_text("s3cret", false)).await);
+    assert_eq!((message.as_str(), failure), (PASSWORD_HOLDS_TEXT, PREFLIGHT));
+    assert!(r.ops().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn submit_failure_after_typing_is_sent() {
+    let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "agent went away");
+    let r =
+        rig(device().with_focused([field("TextField", ""), field("TextField", "hello")]).fail_op("key", lost)).await;
+    let (message, failure) = error(call(&r, type_text("hello", true)).await);
+    assert_eq!((message.as_str(), failure), ("Text typed, pressing Return failed: agent went away", SENT));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#, ENTER]);
+}
+
+/// The field reads otherwise twice: a readback failure (iOS words), and no Return
+#[tokio::test(start_paused = true)]
+async fn a_field_that_reads_otherwise_is_a_readback_failure() {
+    let r = rig(device().with_focused([field("TextField", ""), field("TextField", "hel")])).await;
+    let (message, failure) = error(call(&r, type_text("hello", true)).await);
+    assert_eq!(
+        message,
+        "Typed 5 characters, but the field now contains “hel”, which doesn't match “hello” (the app may have swallowed some characters), Return not pressed; check with a screenshot before going on"
+    );
+    assert_eq!(failure, READBACK);
+    assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#], "no Return");
+}
+
+/// Nothing to type: only Return, and the keyboard still has to be up
+#[tokio::test]
+async fn empty_text_presses_return_only() {
+    let r = rig(device().with_focused([field("TextField", "wifi")])).await;
+    let (text, outcome) = done(call(&r, type_text("", true)).await);
+    assert_eq!((text.as_str(), outcome.field_verified), ("Typed 0 characters and pressed Return", None));
+    assert_eq!(r.ops().await, [ENTER]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replace_reads_back_before_return() {
+    let r = rig(device().with_focused([
+        field("TextField", "old"),
+        field("TextField", "old"),
+        field("TextField", "new text"),
+    ]))
+    .await;
+    let (text, outcome) = done(call(&r, replace("new text", true)).await);
+    assert_eq!(text, "Replaced the field with 8 characters and pressed Return");
+    assert_eq!((outcome.field_verified, outcome.delivery), (Some(true), Some(Delivery::Sent)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "new text", true)"#, ENTER]);
+
+    // never reads as the text: no Return
+    let r = rig(device().with_focused([field("TextField", "old")])).await;
+    let (message, failure) = error(call(&r, replace("new", true)).await);
+    assert_eq!(
+        message,
+        "the old text is gone, but the field now holds “old”, which doesn't match “new”, Return not pressed; check with a screenshot before going on"
+    );
+    assert_eq!(failure, READBACK);
+    assert_eq!(r.ops().await, [r#"set_text(f1, "new", true)"#]);
+}
+
+/// The field already holds the text: nothing is sent, and the answer says so
+#[tokio::test]
+async fn replace_with_the_same_text_sends_nothing() {
+    let r = rig(device().with_focused([field("TextField", "same")])).await;
+    let (text, outcome) = done(call(&r, replace("same", false)).await);
+    assert_eq!(text, "Replaced the field with 4 characters");
+    assert_eq!((outcome.field_verified, outcome.delivery), (Some(true), Some(Delivery::NotSent)));
+    assert!(r.ops().await.is_empty());
+
+    let r = rig(device().with_focused([field("TextField", "x"), field("TextField", "")])).await;
+    let (text, _) = done(call(&r, replace("", false)).await);
+    assert_eq!(text, "Emptied the field");
+}
+
+#[tokio::test]
+async fn replace_refuses_what_is_not_a_text_field() {
+    let r = rig(device().with_focused([field("SecureTextField", "")])).await;
+    let (message, failure) = error(call(&r, replace("s3cret", false)).await);
+    assert_eq!((message.as_str(), failure), (REPLACE_PASSWORD, PREFLIGHT));
+
+    let r = rig(device().with_focused([field("Button", "OK")])).await;
+    let (message, failure) = error(call(&r, replace("x", false)).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        ("The focused element is a Button, not a text field; nothing was replaced", PREFLIGHT)
+    );
+
+    let r = rig(device().with_focused([None]).with_ime([false])).await;
+    let (message, failure) = error(call(&r, replace("x", false)).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        ("No keyboard on screen; tap the field you want to replace first", PREFLIGHT)
+    );
+    assert!(r.ops().await.is_empty());
+}
+
+/// A replacement that may have landed is never sent again, and the answer says to look
+#[tokio::test]
+async fn replace_failure_keeps_its_delivery() {
+    let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "HTTP 500");
+    let r = rig(device().with_focused([field("TextField", "old")]).fail_op("set_text", lost)).await;
+    let (message, failure) = error(call(&r, replace("new", true)).await);
+    assert_eq!(failure, Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Reply }));
+    assert_eq!(
+        message,
+        "Replacing the text failed (HTTP 500), Return not pressed; the field may have changed, check with a screenshot"
+    );
+    assert_eq!(r.ops().await, [r#"set_text(f1, "new", true)"#]);
+}

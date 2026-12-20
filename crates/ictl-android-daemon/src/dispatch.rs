@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, MutexGuard, oneshot};
 use crate::core::{CallCtx, Daemon, Inner, MAX_GESTURE_SECONDS, MAX_WAIT_MS, STALE, describe_state};
 use crate::scope::Gated;
 use crate::tools::gesture::{self, Stroke};
-use crate::tools::{self, alert, observe};
+use crate::tools::{self, alert, observe, text};
 use crate::unlock::with_unlock_note;
 
 /// The caller's going away ([`CallCtx::gone`])
@@ -277,6 +277,16 @@ impl Daemon {
             Request::LongPress { x, y, seconds } => gesture::long_press(g, x, y, seconds, view).await,
             Request::Swipe { from, to, seconds, hold } => {
                 gesture::swipe(g, Stroke { from, to, seconds, hold }, view, watched).await
+            }
+            Request::TypeText { ref text, submit } => {
+                text::type_text(g, text, submit, &mut outcome.field_verified).await
+            }
+            Request::ReplaceText { ref text, submit } => {
+                text::replace_text(g, text, submit).await.map(|(t, delivery)| {
+                    outcome.delivery = Some(delivery);
+                    outcome.field_verified = Some(true);
+                    t
+                })
             }
             _ => Err(Failure::preflight(ictl_l10n::tr!(
                 "安卓守护进程还不支持这个请求",

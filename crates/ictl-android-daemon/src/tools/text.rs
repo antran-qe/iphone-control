@@ -1,0 +1,337 @@
+//! Typing and replacing text (spec 5.7): the agent's `setText` on the focused field, which takes any text; the shell's
+//! `input text` (printable ASCII alone) only when the agent took nothing, or no text field has the focus. The field is
+//! read back before Return. The iOS daemon's `tools/input/text.rs`, its words. An input that may have landed is never
+//! sent again, not even the other way.
+
+use std::time::Duration;
+
+use ictl_android::ops::{AndroidOps, ENTER, FocusedField};
+use ictl_behavior::Failure;
+use ictl_protocol::{Delivery, FailureStage};
+
+use super::device;
+use crate::core::Inner;
+use crate::dev::Dev;
+use crate::unlock::ensure_unlocked;
+
+/// After typing, the field is read this many times, [`READBACK_EVERY`] apart, until it holds the text (the iOS
+/// daemon's `verify_typed`)
+const TYPE_READS: u32 = 2;
+/// After a replacement, the field is read this many times (the iOS daemon's `READBACK_TRIES`)
+const READBACK_TRIES: u32 = 5;
+const READBACK_EVERY: Duration = Duration::from_millis(300);
+/// Field kinds whose text the agent sets and reads: the iOS daemon's `REPLACEABLE`
+const REPLACEABLE: [&str; 3] = ["TextField", "SearchField", "TextView"];
+const SECURE: &str = "SecureTextField";
+
+/// What the read back after typing found (the iOS daemon's `Typed`, without the repair: `setText` writes the whole
+/// text at once, and `input text` isn't sent twice)
+enum Typed {
+    Ok,
+    /// Can't be checked: a password field, no readable field, or the read failed
+    Unknown,
+    /// What the field holds now, which isn't the text
+    Mismatch(String),
+}
+
+/// Types `text` into the field that has the focus, after what it holds, then presses Return when `submit`. Through
+/// the agent's `setText` ([`AndroidOps::set_text`]): any text, read back after. `input text` only when the agent
+/// took nothing (`NotSent`) or the focus is on no text field, and only for printable ASCII. An empty password field
+/// is typed into whole (ruling R21: its mask can't be added to), one that holds text is refused; neither is read
+/// back. `field_verified`: whether the field was seen to hold the text (`None` for no text). The iOS daemon's
+/// `type_text` and `finish_wda_type`, their words
+pub(crate) async fn type_text(
+    g: &mut Inner,
+    text: &str,
+    submit: bool,
+    field_verified: &mut Option<bool>,
+) -> Result<String, Failure> {
+    ensure_unlocked(g).await?;
+    let dev = device(g)?;
+    // a text field the agent writes to; the focus elsewhere (a game, a custom view) gets `input text`, keyboard up
+    let field = dev.focused_field().await.map_err(|f| Failure::preflight(f.message))?.filter(is_text_field);
+    if field.is_none() && !dev.ime_shown().await.map_err(|f| Failure::preflight(f.message))? {
+        return Err(Failure::preflight(ictl_l10n::tr!(
+            "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
+            "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
+        )));
+    }
+    let n = text.chars().count();
+    *field_verified = (!text.is_empty()).then_some(false);
+    let secure = field.as_ref().is_some_and(|f| f.kind == SECURE);
+    if !text.is_empty() {
+        send_text(dev, field.as_ref(), text).await?;
+    }
+    let typed = match &field {
+        _ if text.is_empty() => Typed::Ok,
+        Some(f) if !secure => verify_typed(dev, &f.text, text).await,
+        // a password field isn't read back; with no text field there is nothing to read
+        _ => Typed::Unknown,
+    };
+    let note = match typed {
+        Typed::Ok => String::new(),
+        Typed::Unknown if text.chars().any(|c| !c.is_control()) => ictl_l10n::tr!(
+            "(无法读回输入框，请查看屏幕确认)",
+            " (field contents could not be verified; inspect the screen)"
+        )
+        .into(),
+        Typed::Unknown => String::new(),
+        Typed::Mismatch(now) => {
+            let before = field.as_ref().map(|f| f.text.as_str());
+            return Err(Failure::readback(mismatch_message(before, &now, text, submit)));
+        }
+    };
+    if !text.is_empty() {
+        *field_verified = Some(matches!(typed, Typed::Ok));
+    }
+    if submit {
+        dev.key(ENTER).await.map_err(|e| {
+            if text.is_empty() {
+                return e;
+            }
+            Failure::action(
+                Delivery::Sent,
+                FailureStage::Send,
+                ictl_l10n::trf!("文字已输入{note},按回车失败:{e}", "Text typed{note}, pressing Return failed: {e}"),
+            )
+        })?;
+    }
+    Ok(ictl_l10n::trf!(
+        "已输入 {n} 个字符{note}{}",
+        "Typed {n} characters{note}{}",
+        if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
+    ))
+}
+
+/// `text` into `field` (a text field, or `None`: the focus is elsewhere). Through the agent, after what the field
+/// holds; a password field only when empty, in place of it. `input text` when the agent took nothing, or there is no
+/// text field: what may have landed is never sent again
+async fn send_text(dev: &mut Dev, field: Option<&FocusedField>, text: &str) -> Result<(), Failure> {
+    let Some(f) = field else { return type_ascii(dev, text).await };
+    let secure = f.kind == SECURE;
+    if secure && !f.text.is_empty() {
+        return Err(Failure::preflight(ictl_l10n::tr!(
+            "密码框里已有内容，无法追加；如需重新输入请用 replace",
+            "The password field already has text and can't be added to; use replace to retype it"
+        )));
+    }
+    match dev.set_text(&f.id, text, secure).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.action.is_some_and(|a| a.delivery == Delivery::NotSent) => type_ascii(dev, text).await,
+        Err(e) => Err(may_have_landed(e, |e| {
+            ictl_l10n::trf!(
+                "输入文字失败（{e}），文字可能已经输进去了；截图确认，不要直接重试",
+                "Typing the text failed ({e}); the text may have gone in. Check with a screenshot before trying again"
+            )
+        })),
+    }
+}
+
+/// `text` with `input text`, when it is printable ASCII; anything else is refused, nothing typed
+async fn type_ascii(dev: &mut Dev, text: &str) -> Result<(), Failure> {
+    if !text.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        return Err(Failure::preflight(ictl_l10n::tr!(
+            "这个输入框不接受代理写入的文字，而这段文字不全是可打印的 ASCII；什么都没有输入",
+            "This field doesn't accept text from the agent and the text isn't plain ASCII; nothing was typed"
+        )));
+    }
+    dev.input_text_ascii(text).await
+}
+
+/// A failed input that may have landed, in `words` with what failed, its delivery kept
+fn may_have_landed(f: Failure, words: impl FnOnce(&str) -> String) -> Failure {
+    let message = words(&f.message);
+    match f.action {
+        Some(a) => Failure::action(a.delivery, a.stage, message),
+        None => Failure::action(Delivery::Unknown, FailureStage::Reply, message),
+    }
+}
+
+/// Whether the agent can write to `f`: a text field, or a password field
+fn is_text_field(f: &FocusedField) -> bool {
+    f.kind == SECURE || REPLACEABLE.contains(&f.kind.as_str())
+}
+
+/// The focused field read back after typing, [`TYPE_READS`] times at most: verified once it holds `text` as added
+/// to what it held (`before`). The iOS daemon's `verify_typed`, its judgments
+async fn verify_typed(dev: &mut Dev, before: &str, text: &str) -> Typed {
+    let mut now = String::new();
+    for attempt in 0..TYPE_READS {
+        if attempt > 0 {
+            tokio::time::sleep(READBACK_EVERY).await;
+        }
+        now = match dev.focused_field().await {
+            Ok(Some(f)) if REPLACEABLE.contains(&f.kind.as_str()) => f.text,
+            _ => return Typed::Unknown,
+        };
+        // `setText` adds at the end; `input text` types at the cursor
+        if now.ends_with(text) || newly_typed(before, &now, text) {
+            return Typed::Ok;
+        }
+        if bare(&now).ends_with(&bare(text)) && !bare(text).is_empty() {
+            // the visible text arrived, but the field can't confirm the whitespace it was sent with
+            return Typed::Unknown;
+        }
+        if now.contains(text) && (now == before || !now.starts_with(before)) {
+            // a selection replaced can't be told apart from the text having been there (iOS)
+            return Typed::Unknown;
+        }
+    }
+    Typed::Mismatch(now)
+}
+
+/// Whether `now` is `before` with `text` put in somewhere (phone numbers may gain display spaces). Copy of the iOS
+/// daemon's `newly_typed` (`ictl-daemon/src/tools/input/text.rs`)
+fn newly_typed(before: &str, now: &str, text: &str) -> bool {
+    fn inserted(before: &str, now: &str, text: &str) -> bool {
+        if text.is_empty() || now.len().checked_sub(before.len()) != Some(text.len()) {
+            return false;
+        }
+        now.match_indices(text)
+            .any(|(i, _)| before.get(..i) == Some(&now[..i]) && before.get(i..) == Some(&now[i + text.len()..]))
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        let digits = |s: &str| s.split_whitespace().collect::<String>();
+        inserted(&digits(before), &digits(now), text)
+    } else {
+        inserted(before, now, text)
+    }
+}
+
+/// `s` without its whitespace
+fn bare(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// A field that doesn't hold what was typed, without claiming `now` fails to match `text` when the field held text
+/// before. Copy of the iOS daemon's `mismatch_message`, its words
+fn mismatch_message(before: Option<&str>, now: &str, text: &str, submit: bool) -> String {
+    let n = text.chars().count();
+    let not_submitted = if submit { ictl_l10n::tr!(",没有按回车", ", Return not pressed") } else { "" };
+    match before.filter(|b| !b.is_empty()) {
+        Some(old) => ictl_l10n::trf!(
+            "输入了 {n} 个字符,但输入框从「{old}」变成了「{now}」,不是在原内容里追加「{text}」(可能是替换了选中内容,或 App 吞掉了部分字符){not_submitted};截图确认后再处理",
+            "Typed {n} characters, but the field changed from “{old}” to “{now}” instead of adding “{text}” (a selection may have been replaced, or the app may have swallowed some characters){not_submitted}; check with a screenshot before going on"
+        ),
+        None => ictl_l10n::trf!(
+            "输入了 {n} 个字符,但输入框里现在是「{now}」,和要输入的「{text}」对不上(App 可能吞掉了部分字符){not_submitted};截图确认后再处理",
+            "Typed {n} characters, but the field now contains “{now}”, which doesn't match “{text}” (the app may have swallowed some characters){not_submitted}; check with a screenshot before going on"
+        ),
+    }
+}
+
+/// Replaces the text of the focused field (empty `text` empties it) with the agent's `setText`, reads it back up to
+/// [`READBACK_TRIES`] times, and presses Return only once it holds exactly `text`. A field that already holds it is
+/// sent nothing (`Delivery::NotSent` unless Return is pressed). A password field can't be read back and is refused.
+/// The iOS daemon's `wda_replace`, its words, without the repair of dropped keys: `setText` writes the whole text
+pub(crate) async fn replace_text(g: &mut Inner, text: &str, submit: bool) -> Result<(String, Delivery), Failure> {
+    ensure_unlocked(g).await?;
+    let dev = device(g)?;
+    let field = match dev.focused_field().await.map_err(|f| Failure::preflight(f.message))? {
+        Some(f) if REPLACEABLE.contains(&f.kind.as_str()) => f,
+        Some(f) if f.kind == SECURE => {
+            return Err(Failure::preflight(ictl_l10n::tr!(
+                "获得焦点的是密码框，读不出内容、核对不了，没有替换",
+                "The focused field is a password field: it can't be read back, so nothing was replaced"
+            )));
+        }
+        Some(f) => {
+            return Err(Failure::preflight(ictl_l10n::trf!(
+                "获得焦点的是 {}，不是普通输入框，没有替换",
+                "The focused element is a {}, not a text field; nothing was replaced",
+                f.kind
+            )));
+        }
+        None if !dev.ime_shown().await.map_err(|f| Failure::preflight(f.message))? => {
+            return Err(Failure::preflight(ictl_l10n::tr!(
+                "屏幕上没有键盘，先点一下要替换的输入框",
+                "No keyboard on screen; tap the field you want to replace first"
+            )));
+        }
+        None => {
+            return Err(Failure::preflight(ictl_l10n::tr!(
+                "无法确认当前聚焦的是可读的普通输入框，没有替换文字",
+                "Couldn't identify a readable focused text field; no text was replaced"
+            )));
+        }
+    };
+    let old = field.text.as_str();
+    let not_submitted = if submit { ictl_l10n::tr!("，没有按回车", ", Return not pressed") } else { "" };
+    if old != text {
+        dev.set_text(&field.id, text, true).await.map_err(|e| {
+            if e.action.is_some_and(|a| a.delivery == Delivery::NotSent) {
+                return e;
+            }
+            may_have_landed(e, |e| {
+                ictl_l10n::trf!(
+                    "替换文字失败（{e}）{not_submitted}；输入框可能已经改了，截图确认",
+                    "Replacing the text failed ({e}){not_submitted}; the field may have changed, check with a screenshot"
+                )
+            })
+        })?;
+        let gone = if old.is_empty() {
+            ictl_l10n::tr!("输入框原本是空的", "the field was empty")
+        } else {
+            ictl_l10n::tr!("原来的文字已经删掉了", "the old text is gone")
+        };
+        let mut now = String::new();
+        for attempt in 0..READBACK_TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(READBACK_EVERY).await;
+            }
+            now = match dev.focused_field().await {
+                Ok(Some(f)) => f.text,
+                Ok(None) => {
+                    let e = ictl_l10n::tr!("没有元素获得焦点", "no element has the focus");
+                    return Err(unread(gone, e, not_submitted));
+                }
+                Err(e) => return Err(unread(gone, &e.message, not_submitted)),
+            };
+            if now == text {
+                break;
+            }
+        }
+        if now != text {
+            return Err(Failure::readback(ictl_l10n::trf!(
+                "{gone}，但输入框里现在是「{now}」，和要替换成的「{text}」对不上{not_submitted}；截图确认后再处理",
+                "{gone}, but the field now holds “{now}”, which doesn't match “{text}”{not_submitted}; check with a screenshot before going on"
+            )));
+        }
+    }
+    if submit {
+        dev.key(ENTER).await.map_err(|e| {
+            let message = ictl_l10n::trf!(
+                "已替换为「{text}」，按回车失败：{e}",
+                "Replaced the field with “{text}”, pressing Return failed: {e}"
+            );
+            match e.action {
+                Some(a) if old == text => Failure::action(a.delivery, a.stage, message),
+                _ => Failure::action(Delivery::Sent, FailureStage::Send, message),
+            }
+        })?;
+    }
+    let delivery = if old != text || submit { Delivery::Sent } else { Delivery::NotSent };
+    Ok((replaced(text, submit), delivery))
+}
+
+/// The field couldn't be read back after a replacement (iOS words)
+fn unread(gone: &str, e: &str, not_submitted: &str) -> Failure {
+    Failure::readback(ictl_l10n::trf!(
+        "{gone}，替换后读不回输入框（{e}）{not_submitted}；截图确认",
+        "{gone}, and the field couldn't be read back after the replacement ({e}){not_submitted}; check with a screenshot"
+    ))
+}
+
+/// What a replacement that went through says: the iOS daemon's `replaced`, its words (no note: nothing is repaired)
+fn replaced(text: &str, submit: bool) -> String {
+    let n = text.chars().count();
+    match (n, submit) {
+        (0, true) => ictl_l10n::tr!("已清空输入框，并按了回车", "Emptied the field and pressed Return").into(),
+        (0, false) => ictl_l10n::tr!("已清空输入框", "Emptied the field").into(),
+        (_, true) => ictl_l10n::trf!(
+            "已替换为 {n} 个字符，并按了回车",
+            "Replaced the field with {n} characters and pressed Return"
+        ),
+        (_, false) => ictl_l10n::trf!("已替换为 {n} 个字符", "Replaced the field with {n} characters"),
+    }
+}
