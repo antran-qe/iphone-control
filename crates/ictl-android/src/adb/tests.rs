@@ -361,7 +361,17 @@ async fn track_devices_cut_off_mid_block_is_an_error() {
     let mut tracker = server.adb().track_devices().await.unwrap();
     let err = tracker.next().await.unwrap().unwrap_err();
     assert!(matches!(err, AdbError::Io(_)), "{err:?}");
+    assert_tracker_ended(&mut tracker).await;
     server.finish().await;
+}
+
+/// After an error the tracker is over: a loop on `next` ends instead of getting the same error
+/// again and again.
+async fn assert_tracker_ended(tracker: &mut DeviceTracker) {
+    for _ in 0..3 {
+        let next = tokio::time::timeout(Duration::from_millis(300), tracker.next()).await;
+        assert!(matches!(next, Ok(None)), "{next:?}");
+    }
 }
 
 /// Later layers box the stream or move it into tasks: it must stay a plain async byte stream.
@@ -393,6 +403,7 @@ async fn track_devices_bad_length_is_a_protocol_error() {
     let mut tracker = server.adb().track_devices().await.unwrap();
     let err = tracker.next().await.unwrap().unwrap_err();
     assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    assert_tracker_ended(&mut tracker).await;
     server.finish().await;
 }
 

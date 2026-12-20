@@ -82,7 +82,7 @@ impl Adb {
     /// it changes, starting with the current one.
     pub async fn track_devices(&self) -> Result<DeviceTracker, AdbError> {
         let stream = self.request("host:track-devices-l").await?;
-        Ok(DeviceTracker { stream, buf: Vec::new() })
+        Ok(DeviceTracker { stream, buf: Vec::new(), ended: false })
     }
 }
 
@@ -92,6 +92,8 @@ pub struct DeviceTracker {
     stream: TcpStream,
     /// Bytes read and not yet returned as a list: what a cancelled [`next`](Self::next) leaves behind.
     buf: Vec<u8>,
+    /// An error broke the stream: what is in `buf` would give the same error again.
+    ended: bool,
 }
 
 impl DeviceTracker {
@@ -99,22 +101,32 @@ impl DeviceTracker {
     /// closed the connection between two lists (adb restarted); a connection cut inside a list
     /// is an error.
     ///
+    /// A list that cannot be read is an error and the next one comes after it. An error in the
+    /// stream itself (a bad length, a connection cut inside a list, a failed read) ends the
+    /// tracker: that error once, then `None`, so a loop on `next` stops.
+    ///
     /// Cancel-safe: dropping the future (a `timeout`, a `select!` against shutdown) loses nothing,
     /// because what was read of a half-arrived list stays in the tracker for the next call.
     pub async fn next(&mut self) -> Option<Result<Vec<Endpoint>, AdbError>> {
-        loop {
+        if self.ended {
+            return None;
+        }
+        let err = loop {
             match take_block(&mut self.buf) {
                 Ok(Some(body)) => return Some(parse_devices_l(&String::from_utf8_lossy(&body))),
                 Ok(None) => {}
-                Err(e) => return Some(Err(e)),
+                Err(e) => break e,
             }
             // `read_buf` is cancel-safe: it either reads into `buf` or reads nothing.
             match self.stream.read_buf(&mut self.buf).await {
                 Ok(0) if self.buf.is_empty() => return None,
-                Ok(0) => return Some(Err(AdbError::Io(std::io::ErrorKind::UnexpectedEof.into()))),
+                Ok(0) => break AdbError::Io(std::io::ErrorKind::UnexpectedEof.into()),
                 Ok(_) => {}
-                Err(e) => return Some(Err(e.into())),
+                Err(e) => break e.into(),
             }
-        }
+        };
+        self.ended = true;
+        self.buf.clear();
+        Some(Err(err))
     }
 }
