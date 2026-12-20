@@ -62,13 +62,32 @@ impl Adb {
     /// `/data/local/tmp/ictl-<file name>`, run `pm install -r -g` on it (reinstall, grant the
     /// permissions it declares), and remove the temp file again whatever happened.
     ///
-    /// Fails with [`AdbError::Failed`] holding `pm`'s output as it was when that has no `Success`
-    /// in it: a phone that blocks installs over adb (Samsung's Auto Blocker) says so there.
+    /// Fails with [`AdbError::Failed`] when `pm`'s output has no `Success` in it. The text is
+    /// `pm`'s stdout, then its stderr, each with `\r` removed, joined by one newline when both
+    /// have something, and trimmed at both ends: a phone that blocks installs over adb (Samsung's
+    /// Auto Blocker) says so there, and `doctor` looks for it. When `pm` printed nothing, the text
+    /// says so and gives the exit code.
+    ///
+    /// The push is bounded by the same 120 s as `pm`, so a frozen adbd cannot hold this call (and
+    /// the cleanup after it) forever. A caller that drops the future itself skips the cleanup.
     pub async fn install(&self, serial: &str, apk: &Path) -> Result<(), AdbError> {
+        self.install_bounded(serial, apk, INSTALL_TIMEOUT).await
+    }
+
+    /// [`Adb::install`] with the limit on the push as a parameter, so a test need not wait 120 s.
+    pub(super) async fn install_bounded(
+        &self,
+        serial: &str,
+        apk: &Path,
+        push_timeout: Duration,
+    ) -> Result<(), AdbError> {
         let name = apk.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "app.apk".into());
         let remote = format!("/data/local/tmp/ictl-{name}");
 
-        let result = match self.push(serial, apk, &remote, 0o644).await {
+        let pushed = tokio::time::timeout(push_timeout, self.push(serial, apk, &remote, 0o644))
+            .await
+            .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()));
+        let result = match pushed {
             Ok(()) => self.pm_install(serial, &remote).await,
             Err(e) => Err(e),
         };
@@ -80,12 +99,21 @@ impl Adb {
     async fn pm_install(&self, serial: &str, remote: &str) -> Result<(), AdbError> {
         let cmd = format!("pm install -r -g {}", sh_quote(remote));
         let out = self.shell(serial, &cmd, INSTALL_TIMEOUT).await?;
-        let mut text = out.text();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if !stderr.is_empty() {
-            text.push_str(&stderr);
+        let stdout = out.text();
+        let stderr = String::from_utf8_lossy(&out.stderr).replace('\r', "");
+        let text =
+            [stdout.trim(), stderr.trim()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n");
+        if text.contains("Success") {
+            return Ok(());
         }
-        if text.contains("Success") { Ok(()) } else { Err(AdbError::Failed(text.trim_end().to_string())) }
+        if text.is_empty() {
+            return Err(AdbError::Failed(ictl_l10n::trf!(
+                "pm install 没有输出（退出码 {0}）",
+                "pm install printed nothing (exit code {0})",
+                out.code
+            )));
+        }
+        Err(AdbError::Failed(text))
     }
 }
 

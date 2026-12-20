@@ -508,7 +508,8 @@ async fn accept_service(conn: &mut FakeConn) -> String {
 /// Read until the client closes its side, what a handler does to wait for a dropped stream.
 async fn read_until_closed(conn: &mut FakeConn) -> Vec<u8> {
     let mut rest = Vec::new();
-    conn.stream.read_to_end(&mut rest).await.unwrap();
+    // A client that hangs up with bytes unread resets the connection (macOS): that is a hang-up too.
+    let _ = conn.stream.read_to_end(&mut rest).await;
     rest
 }
 
@@ -1027,11 +1028,87 @@ async fn install_reports_pm_output_verbatim() {
     let (server, services) =
         install_server(vec![("Failure [INSTALL_FAILED_USER_RESTRICTED]\n", 1), ("", 0)], None).await;
     let err = server.adb().install("S1", &apk.0).await.unwrap_err();
-    assert!(matches!(&err, AdbError::Failed(m) if m.contains("Failure [INSTALL_FAILED_USER_RESTRICTED]")), "{err:?}");
+    assert!(matches!(&err, AdbError::Failed(m) if m == "Failure [INSTALL_FAILED_USER_RESTRICTED]"), "{err:?}");
     {
         let services = services.lock().unwrap();
         assert_eq!(services.len(), 3, "{services:?}");
         assert!(services[2].starts_with("shell,v2,raw:rm -f "), "rm runs after pm: {services:?}");
+    }
+    server.finish().await;
+}
+
+/// A device whose `pm install` writes `stdout` and `stderr` (shell v2 packets), then exits with `code`.
+async fn pm_output_server(stdout: &'static str, stderr: &'static str, code: u8) -> FakeAdb {
+    FakeAdb::start(move |mut conn| async move {
+        let service = accept_service(&mut conn).await;
+        if service == "sync:" {
+            read_sync_upload(&mut conn).await;
+            conn.stream.write_all(&[b"OKAY".as_slice(), &[0; 4]].concat()).await.unwrap();
+        } else if service.contains("pm install") {
+            let wire = [packet(1, stdout.as_bytes()), packet(2, stderr.as_bytes()), packet(3, &[code])].concat();
+            conn.stream.write_all(&wire).await.unwrap();
+        } else {
+            conn.stream.write_all(&packet(3, &[0])).await.unwrap();
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn install_failure_text_is_stdout_then_stderr_without_carriage_returns() {
+    let apk = TempFile::new("both.apk", b"PK");
+    let server = pm_output_server("Performing Streamed Install\r\n", "Failure [X]\r\n", 1).await;
+    let err = server.adb().install("S1", &apk.0).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "Performing Streamed Install\nFailure [X]"), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn install_failure_with_only_stderr_is_that_text() {
+    let apk = TempFile::new("stderr.apk", b"PK");
+    let server = pm_output_server("", "Error: Can't find service: package\n", 255).await;
+    let err = server.adb().install("S1", &apk.0).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "Error: Can't find service: package"), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn install_failure_without_any_output_names_the_exit_code() {
+    let apk = TempFile::new("silent.apk", b"PK");
+    let server = pm_output_server("", "", 7).await;
+    let err = server.adb().install("S1", &apk.0).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m.contains('7') && m.contains("pm install")), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn install_times_out_a_push_that_never_gets_an_answer_and_still_cleans_up() {
+    let apk = TempFile::new("stall.apk", b"PK");
+    let services = Services::default();
+    let server = FakeAdb::start({
+        let services = services.clone();
+        move |mut conn| {
+            let services = services.clone();
+            async move {
+                let service = accept_service(&mut conn).await;
+                services.lock().unwrap().push(service.clone());
+                if service == "sync:" {
+                    // Takes the upload and never answers; ends when the client hangs up.
+                    read_sync_upload(&mut conn).await;
+                    read_until_closed(&mut conn).await;
+                } else {
+                    conn.stream.write_all(&packet(3, &[0])).await.unwrap();
+                }
+            }
+        }
+    })
+    .await;
+    let err = server.adb().install_bounded("S1", &apk.0, Duration::from_millis(300)).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err:?}");
+    {
+        let services = services.lock().unwrap();
+        assert_eq!(services.len(), 2, "{services:?}");
+        assert!(services[1].starts_with("shell,v2,raw:rm -f "), "{services:?}");
     }
     server.finish().await;
 }

@@ -25,12 +25,26 @@ async fn install_on_emulator() {
         apks.push((server_apk, "io.appium.uiautomator2.server"));
     }
     for (apk, package) in apks {
+        // Start from nothing: `-r` over an existing install would pass without installing anything.
+        adb.shell(&serial, &format!("pm uninstall {package}"), Duration::from_secs(30)).await.unwrap();
+        let before = installed_packages(&adb, &serial, package).await;
+        assert!(!before.iter().any(|l| l == &format!("package:{package}")), "{package} is still installed: {before:?}");
+
         adb.install(&serial, Path::new(&apk)).await.unwrap();
-        let listed = adb.shell(&serial, &format!("pm list packages {package}"), Duration::from_secs(10)).await.unwrap();
-        assert!(listed.text().contains(&format!("package:{package}")), "{package} is not installed");
+        // `pm list packages <name>` matches by prefix (`...server` also lists `...server.test`), so
+        // look for the whole line.
+        let after = installed_packages(&adb, &serial, package).await;
+        assert!(after.iter().any(|l| l == &format!("package:{package}")), "{package} is not installed: {after:?}");
+
         let name = Path::new(&apk).file_name().unwrap().to_str().unwrap();
         let left =
             adb.shell(&serial, &format!("ls /data/local/tmp/ictl-{name}"), Duration::from_secs(10)).await.unwrap();
         assert_ne!(left.code, 0, "the temp file was left behind");
     }
+}
+
+/// The lines of `pm list packages <package>`.
+async fn installed_packages(adb: &Adb, serial: &str, package: &str) -> Vec<String> {
+    let out = adb.shell(serial, &format!("pm list packages {package}"), Duration::from_secs(10)).await.unwrap();
+    out.text().lines().map(|l| l.trim().to_string()).collect()
 }
