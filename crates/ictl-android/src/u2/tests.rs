@@ -161,6 +161,37 @@ async fn agent_port_refused_by_adb_is_not_sent() {
 }
 
 #[tokio::test]
+async fn agent_stream_opened_after_the_budget_sends_nothing() {
+    let connections = Arc::new(Mutex::new(0));
+    let server = FakeAdb::start({
+        let connections = connections.clone();
+        move |mut conn| {
+            *connections.lock().unwrap() += 1;
+            async move {
+                assert_eq!(conn.read_request().await, format!("host:transport:{SERIAL}"));
+                conn.okay().await;
+                assert_eq!(conn.read_request().await, "tcp:6790");
+                // The stream opens only after the client's whole budget is spent.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = conn.stream.write_all(b"OKAY").await;
+                let mut http = Vec::new();
+                let _ = conn.stream.read_to_end(&mut http).await;
+                assert!(http.is_empty(), "{:?}", String::from_utf8_lossy(&http));
+            }
+        }
+    })
+    .await;
+    let mut client = U2Client::new(server.adb(), SERIAL.into());
+    *client.session.lock().unwrap() = Some(SESSION_ID.into());
+    client.timeouts.call = Duration::from_millis(300);
+    let err = client.tap(1, 2).await.unwrap_err();
+    assert!(matches!(err, U2Error::Transport(HttpError::Connect(_))), "{err:?}");
+    assert_eq!(err.delivery(), Delivery::NotSent);
+    server.finish().await;
+    assert_eq!(*connections.lock().unwrap(), 1);
+}
+
+#[tokio::test]
 async fn tap_writes_one_actions_request() {
     let fake = FakeU2::start(|_| ok_null()).await;
     fake.client_in_session().tap(262, 525).await.unwrap();

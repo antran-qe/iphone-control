@@ -14,7 +14,7 @@ use ictl_protocol::Delivery;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::timeout_at;
 
 /// The adb service that reaches the agent's port on the device.
 const AGENT_SERVICE: &str = "tcp:6790";
@@ -207,19 +207,22 @@ impl U2Client {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<(u16, Value), U2Error> {
-        let deadline = Instant::now() + timeout;
+        let deadline = http::deadline_after(timeout);
         let stream = match timeout_at(deadline, self.adb.open(&self.serial, AGENT_SERVICE)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => return Err(U2Error::Transport(HttpError::Connect(e.to_string()))),
             Err(_) => {
-                return Err(U2Error::Transport(HttpError::Connect(format!(
-                    "no {AGENT_SERVICE} stream to {} within {timeout:?}",
-                    self.serial
+                return Err(U2Error::Transport(HttpError::Connect(ictl_l10n::trf!(
+                    "{0:?} 内没能打开到 {1} 的 {2} 流",
+                    "no {2} stream to {1} within {0:?}",
+                    timeout,
+                    self.serial,
+                    AGENT_SERVICE
                 ))));
             }
         };
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let (status, raw) = http::request(stream, method, path, body, remaining).await.map_err(U2Error::Transport)?;
+        let (status, raw) =
+            http::request_until(stream, method, path, body, deadline, timeout).await.map_err(U2Error::Transport)?;
         let Ok(answer) = serde_json::from_slice::<Value>(&raw) else {
             return Err(U2Error::Agent { status, message: clip(&String::from_utf8_lossy(&raw)) });
         };

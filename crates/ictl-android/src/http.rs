@@ -14,6 +14,13 @@ use tokio::time::{Instant, timeout_at};
 const MAX_HEAD: usize = 64 * 1024;
 /// The biggest body taken: a screenshot of a large tablet in base64 is a few MB.
 const MAX_BODY: usize = 64 * 1024 * 1024;
+/// Longer timeouts are cut to this, so a deadline never overflows the clock.
+const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The moment `timeout` from now runs out, with `timeout` capped at a day.
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now() + timeout.min(MAX_TIMEOUT)
+}
 
 /// Why a request got no answer, sorted by whether it may have been delivered.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -45,16 +52,46 @@ pub async fn request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let deadline = Instant::now() + timeout;
+    request_until(stream, method, path, body, deadline_after(timeout), timeout).await
+}
+
+/// [`request`] against a `deadline` set by the caller, who may have spent part of `timeout`
+/// before (opening the stream). Messages name `timeout`, the budget of the whole call.
+pub(crate) async fn request_until<S>(
+    mut stream: S,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), HttpError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let request = encode(method, path, body);
-    let mut stream = stream;
+
+    // `timeout_at` polls its future before it looks at the clock, so a write started after the
+    // deadline could still go out whole. Out of time means not writing at all.
+    if Instant::now() >= deadline {
+        return Err(HttpError::NotSent(ictl_l10n::trf!(
+            "{0:?} 已用完，请求没有发出",
+            "the {0:?} timeout ran out before the request was written",
+            timeout
+        )));
+    }
 
     // Until `write_all` returns, the last byte has not left: the agent cannot have a whole
     // request, and a request it does not have in full is not acted on.
     match timeout_at(deadline, stream.write_all(&request)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(HttpError::NotSent(e.to_string())),
-        Err(_) => return Err(HttpError::NotSent(format!("timed out after {timeout:?} writing the request"))),
+        Err(_) => {
+            return Err(HttpError::NotSent(ictl_l10n::trf!(
+                "{0:?} 内没能写完请求",
+                "the request could not be written within {0:?}",
+                timeout
+            )));
+        }
     }
 
     // Everything from here on happens after the request went out.
@@ -65,7 +102,7 @@ where
     match timeout_at(deadline, answer).await {
         Ok(Ok(answer)) => Ok(answer),
         Ok(Err(e)) => Err(HttpError::Sent(e.to_string())),
-        Err(_) => Err(HttpError::Sent(format!("no answer within {timeout:?}"))),
+        Err(_) => Err(HttpError::Sent(ictl_l10n::trf!("{0:?} 内没有回复", "no answer within {0:?}", timeout))),
     }
 }
 
@@ -89,6 +126,13 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 /// Read the status line, the headers and the body.
 async fn read_response<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<(u16, Vec<u8>)> {
+    // An agent that took the request and hung up (a zombie, or one that died) shows up here.
+    if reader.fill_buf().await?.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            ictl_l10n::tr!("连接在任何回复之前就关闭了", "the connection closed before any answer"),
+        ));
+    }
     let mut head_len = 0;
     let status_line = read_line(reader, &mut head_len).await?;
     let status = parse_status(&status_line)?;
@@ -156,7 +200,8 @@ async fn read_chunked<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Vec
         if size == 0 {
             break;
         }
-        if body.len() + size > MAX_BODY {
+        // `size` may be anything up to `usize::MAX`: compare without adding.
+        if size > MAX_BODY - body.len() {
             return Err(invalid("body is too big"));
         }
         let start = body.len();
@@ -306,12 +351,65 @@ mod tests {
         assert!(matches!(err, HttpError::Sent(_)), "{err:?}");
         fake.await.unwrap();
 
+        // Took the whole request and hung up without a byte: what a dying agent does.
         let (client, mut server) = duplex(64 * 1024);
         let fake = tokio::spawn(async move {
             read_request(&mut server).await;
         });
         let err = request(client, "GET", "/x", None, Duration::from_secs(5)).await.unwrap_err();
-        assert!(matches!(err, HttpError::Sent(_)), "{err:?}");
+        let HttpError::Sent(message) = &err else { panic!("{err:?}") };
+        assert!(
+            message.contains("closed before any answer") || message.contains("连接在任何回复之前就关闭了"),
+            "{message}"
+        );
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bad_chunk_sizes_are_sent() {
+        let answers: [&[u8]; 4] = [
+            // Adding this size to the 1 byte already read overflows `usize`.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nA\r\nffffffffffffffff\r\nxyz",
+            // One byte over the body limit.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4000001\r\nxyz",
+            // Too many digits for `usize`.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1ffffffffffffffff\r\nxyz",
+            // Not hex.
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nxyz",
+        ];
+        for answer in answers {
+            let (client, mut server) = duplex(64 * 1024);
+            let fake = tokio::spawn(async move {
+                read_request(&mut server).await;
+                server.write_all(answer).await.unwrap();
+            });
+            let err = request(client, "GET", "/x", None, Duration::from_secs(5)).await.unwrap_err();
+            assert!(matches!(err, HttpError::Sent(_)), "{:?}: {err:?}", String::from_utf8_lossy(answer));
+            fake.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn no_budget_left_writes_nothing() {
+        let (client, mut server) = duplex(64 * 1024);
+        let body = serde_json::json!({"actions": []});
+        let err = request(client, "POST", "/session/s/actions", Some(&body), Duration::ZERO).await.unwrap_err();
+        assert!(matches!(err, HttpError::NotSent(_)), "{err:?}");
+        // The client is gone; not one byte of the request reached the other side.
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert!(seen.is_empty(), "{:?}", String::from_utf8_lossy(&seen));
+    }
+
+    #[tokio::test]
+    async fn huge_timeout_is_capped() {
+        let (client, mut server) = duplex(64 * 1024);
+        let fake = tokio::spawn(async move {
+            read_request(&mut server).await;
+            server.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+        });
+        let (status, _) = request(client, "GET", "/x", None, Duration::MAX).await.unwrap();
+        assert_eq!(status, 200);
         fake.await.unwrap();
     }
 
