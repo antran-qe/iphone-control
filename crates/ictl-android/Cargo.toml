@@ -10,8 +10,11 @@ homepage.workspace = true
 description = "Android device control: the adb server protocol, and the layers built on it"
 
 [dependencies]
+base64.workspace = true
 ictl-l10n.workspace = true
+ictl-protocol.workspace = true
 ictl-types.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

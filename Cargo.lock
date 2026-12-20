@@ -1616,8 +1616,11 @@ dependencies = [
 name = "ictl-android"
 version = "0.5.1"
 dependencies = [
+ "base64 0.23.1",
  "ictl-l10n",
+ "ictl-protocol",
  "ictl-types",
+ "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
