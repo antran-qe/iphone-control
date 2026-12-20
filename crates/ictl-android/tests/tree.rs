@@ -6,6 +6,9 @@
 //! with the keyboard window moved to the front of the dump; nothing else changed.
 //! `navbar-three-button.xml` has 3-button navigation (drawn by Launcher3's taskbar window on API
 //! 36), `keyboard-landscape.xml` a docked keyboard with the screen turned 90 degrees.
+//!
+//! The `pixel-*` fixtures come from a Pixel 8a (Android 16, gesture navigation, Gboard docked),
+//! scrubbed: the account name is "Test User" and the notification icons say "App notification".
 
 use ictl_android::display::Display;
 use ictl_android::tree::{self, MapCtx};
@@ -19,7 +22,7 @@ const IME: &str = "com.google.android.inputmethod.latin";
 const SYSTEM_UI: &str = "com.android.systemui";
 /// A row of the Settings search results that the floating keyboard hides completely.
 const UNDER_KEYBOARD: &str = "Only download data on Wi-Fi";
-const ALL: [&str; 11] = [
+const ALL: [&str; 13] = [
     "settings-home",
     "settings-list-scrolled",
     "keyboard-up",
@@ -31,6 +34,8 @@ const ALL: [&str; 11] = [
     "compose-dialog",
     "navbar-three-button",
     "keyboard-landscape",
+    "pixel-settings-home",
+    "pixel-keyboard-up",
 ];
 /// A row of App info scrolled behind the 3-button navigation bar.
 const BEHIND_NAV_BAR: &str = "Remove permissions, delete temporary files, stop notifications, and archive the app";
@@ -774,6 +779,75 @@ fn landscape_keyboard_covers_what_is_under_it() {
         }
     }
     assert!(matches!(tree.tap_point(only(&tree, "Device only")), TapPoint::Center(_)), "above the keyboard");
+}
+
+/// The lines of the window of `package` in a dump, as `keyboard_last` cuts them.
+fn window_block(xml: &str, package: &str) -> String {
+    let lines: Vec<&str> = xml.split("\r\n").collect();
+    let starts: Vec<usize> =
+        (0..lines.len()).filter(|&i| lines[i].starts_with("  <") && !lines[i].starts_with("  </")).collect();
+    let end = lines.iter().rposition(|l| l.starts_with("  </")).unwrap() + 1;
+    let k = starts.iter().position(|&s| lines[s].contains(&format!("package=\"{package}\""))).unwrap();
+    lines[starts[k]..starts.get(k + 1).copied().unwrap_or(end)].join("\r\n")
+}
+
+#[test]
+fn pixel_settings_home_maps() {
+    let f = fixture("pixel-settings-home");
+    let source = source_of(&f.xml, &f.display, f.ime.as_deref());
+    // Gesture navigation: the dump has no navigation bar window, only the status bar.
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar"]);
+    let bar = &source.roots[0].children[1];
+    assert_eq!((bar.frame.y, (bar.frame.h * 2.625).round()), (0.0, 121.0), "the status bar");
+    let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
+    assert_no_bar_text("pixel-settings-home", &bar_texts(&f.xml), &tree);
+    let network = only(&tree, "Network & internet");
+    assert!(network.in_scroll());
+    assert!(matches!(tree.tap_point(network), TapPoint::Center(_)));
+    // The account row at the top is read like any other row.
+    assert!(matches!(tree.tap_point(only(&tree, "Test User")), TapPoint::Center(_)));
+}
+
+#[test]
+fn pixel_keyboard_up_maps() {
+    let f = fixture("pixel-keyboard-up");
+    let raw = tree::parse_hierarchy(&f.xml).unwrap();
+    let packages: Vec<&str> = raw.iter().map(|w| w.package.as_str()).collect();
+    assert_eq!(packages, [SYSTEM_UI, IME, "com.google.android.settings.intelligence"], "the order of the dump");
+    let source = source_of(&f.xml, &f.display, f.ime.as_deref());
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Keyboard"]);
+    let field = node_named(&source, "open_search_view_edit_text");
+    assert_eq!(field.kind, "TextField");
+    let keyboard = source.roots[0].children[2].frame;
+    assert_eq!(((keyboard.y * 2.625).round(), (keyboard.h * 2.625).round()), (1442.0, 958.0));
+    let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
+    // Settings search lays its content out above the docked keyboard: what it shows stays tappable.
+    assert!(matches!(tree.tap_point(only(&tree, "No recent search results")), TapPoint::Center(_)));
+    // Two "Back": the search screen's, and the keyboard's own back button, which the IME draws
+    // in the gesture navigation strip at the bottom of its window.
+    let backs = ictl_ui::find(&tree.elements, "Back");
+    assert_eq!(backs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["", "input_method_nav_back"]);
+    assert!(backs.iter().all(|e| matches!(tree.tap_point(e), TapPoint::Center(_))));
+}
+
+/// The Pixel's docked keyboard over Pixel Settings home: nothing on the real search screen lies
+/// under the keyboard (the app pads its content), so its keyboard window is laid over the home
+/// list, where rows reach the bottom of the screen.
+#[test]
+fn pixel_keyboard_covers_the_rows_under_it() {
+    let home = fixture("pixel-settings-home");
+    let keyboard = window_block(&fixture("pixel-keyboard-up").xml, IME);
+    let xml = with_top_window(&home.xml, &keyboard);
+    let source = source_of(&xml, &home.display, Some(IME));
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Keyboard"]);
+    let tree = tree_of(&xml, &home.display, Some(IME));
+    for text in ["Display & touch", "Wallpaper & style"] {
+        match tree.tap_point(only(&tree, text)) {
+            TapPoint::Covered { by } => assert!(by.starts_with("com.google.android.i"), "{text}: {by}"),
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+    assert!(matches!(tree.tap_point(only(&tree, "Network & internet")), TapPoint::Center(_)), "above it");
 }
 
 #[test]

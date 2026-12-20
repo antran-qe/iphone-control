@@ -116,11 +116,18 @@ mod tests {
 
     const PIXEL_LOCKED: &str = include_str!("../tests/fixtures/system/pixel-locked-dumpsys-window.txt");
     const EMULATOR_UNLOCKED: &str = include_str!("../tests/fixtures/system/emulator-unlocked-dumpsys-window.txt");
+    const PIXEL_UNLOCKED: &str = include_str!("../tests/fixtures/system/pixel-unlocked-dumpsys-window.txt");
 
     #[test]
     fn lock_states_from_fixtures() {
         assert_eq!(lock_state(PIXEL_LOCKED), LockState::Locked);
         assert_eq!(lock_state(EMULATOR_UNLOCKED), LockState::Unlocked);
+    }
+
+    #[test]
+    fn pixel_unlocked_with_settings_in_front() {
+        assert_eq!(lock_state(PIXEL_UNLOCKED), LockState::Unlocked);
+        assert_eq!(focused_package(PIXEL_UNLOCKED).as_deref(), Some("com.android.settings"));
     }
 
     #[test]
