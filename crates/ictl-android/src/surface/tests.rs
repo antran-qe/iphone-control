@@ -251,6 +251,16 @@ async fn a_rotation_that_cannot_be_read_is_an_error() {
     let err = en(s.tree()).await.unwrap_err();
     assert!(err.message.contains("Cannot read the screen rotation"), "{}", err.message);
     assert_eq!(err.action, None);
+    // The display of the surface is still the one it had: nothing was taken as upright.
+    assert_eq!(s.display, Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap());
+    // A tap by text reads the tree first: it stops there, before any input.
+    let sel = ElementSelector::default();
+    let target =
+        TapTarget { text: "Network & internet", index: 0, max_age: Duration::ZERO, scroll: None, selector: &sel };
+    let err = en(run::tap_element(&mut s, &mut Caches::default(), target, &mut || true)).await.unwrap_err();
+    assert!(err.message.contains("Cannot read the screen rotation"), "{}", err.message);
+    assert_eq!(err.action.unwrap().delivery, Delivery::NotSent);
+    assert!(dev.inputs().is_empty(), "no input was sent");
     dev.finish().await;
 }
 
