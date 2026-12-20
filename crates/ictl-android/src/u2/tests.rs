@@ -22,10 +22,12 @@ pub(crate) struct Seen {
     pub(crate) body: Option<Value>,
 }
 
-/// What the fake agent does with a request: answer with a status and a body, or say nothing.
+/// What the fake agent does with a request: answer with a status and a body, say nothing, or
+/// hang up at once.
 pub(crate) enum Answer {
     Json(u16, String),
     Silent,
+    Close,
 }
 
 /// Read one HTTP request off the socket: the head, then a `Content-Length` body.
@@ -66,6 +68,8 @@ pub(crate) async fn respond(stream: &mut TcpStream, answer: Answer) {
             let mut rest = Vec::new();
             let _ = stream.read_to_end(&mut rest).await;
         }
+        // The request was read whole; dropping the stream closes it with nothing written.
+        Answer::Close => {}
     }
 }
 
@@ -363,6 +367,180 @@ async fn calls_without_a_session_send_nothing() {
     assert!(matches!(client.source(Duration::from_secs(1)).await, Err(U2Error::NoSession)));
     assert!(matches!(client.settings(&json!({})).await, Err(U2Error::NoSession)));
     assert!(fake.seen().is_empty());
+    fake.finish().await;
+}
+
+/// The agent's answer when a search finds nothing (v10.6.6, status 404).
+const NO_SUCH_ELEMENT: &str = r#"{"value":{"error":"no such element","message":"An element could not be located on the page using the given search parameters","stacktrace":"..."}}"#;
+/// An element id as v10.6.6 gives it.
+const ELEMENT_ID: &str = "00000000-0000-0b2e-ffff-ffff000002f0";
+
+#[tokio::test]
+async fn find_focused_uses_uiautomator_selector() {
+    let found =
+        format!(r#"{{"value":{{"ELEMENT":"{ELEMENT_ID}","element-6066-11e4-a52e-4f735466cecf":"{ELEMENT_ID}"}}}}"#);
+    let fake = FakeU2::start(move |_| Answer::Json(200, found.clone())).await;
+    assert_eq!(fake.client_in_session().find_focused().await.unwrap().as_deref(), Some(ELEMENT_ID));
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!((seen[0].method.as_str(), seen[0].path.clone()), ("POST", format!("/session/{SESSION_ID}/element")));
+    assert_eq!(
+        seen[0].body,
+        Some(json!({"strategy": "-android uiautomator", "selector": "new UiSelector().focused(true)"}))
+    );
+    fake.finish().await;
+
+    // Nothing has the focus: not an error.
+    let fake = FakeU2::start(|_| Answer::Json(404, NO_SUCH_ELEMENT.into())).await;
+    assert_eq!(fake.client_in_session().find_focused().await.unwrap(), None);
+    fake.finish().await;
+
+    // Any other error stays one.
+    let fake =
+        FakeU2::start(|_| Answer::Json(500, r#"{"value":{"error":"unknown error","message":"boom"}}"#.into())).await;
+    let err = fake.client_in_session().find_focused().await.unwrap_err();
+    assert!(matches!(&err, U2Error::Agent { status: 500, message } if message == "boom"), "{err:?}");
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn element_reads_use_the_element_paths() {
+    let fake = FakeU2::start(|seen| {
+        let value = if seen.path.ends_with("/attribute/className") {
+            json!("android.widget.EditText")
+        } else if seen.path.ends_with("/attribute/selection-start") {
+            Value::Null
+        } else {
+            json!("wifi")
+        };
+        Answer::Json(200, json!({"sessionId": SESSION_ID, "value": value}).to_string())
+    })
+    .await;
+    let client = fake.client_in_session();
+    assert_eq!(client.element_attr(ELEMENT_ID, "className").await.unwrap(), "android.widget.EditText");
+    assert_eq!(client.element_attr(ELEMENT_ID, "selection-start").await.unwrap(), "");
+    assert_eq!(client.element_text(ELEMENT_ID).await.unwrap(), "wifi");
+    let paths: Vec<_> = fake.seen().iter().map(|s| (s.method.clone(), s.path.clone())).collect();
+    let element = format!("/session/{SESSION_ID}/element/{ELEMENT_ID}");
+    assert_eq!(
+        paths,
+        [
+            ("GET".to_string(), format!("{element}/attribute/className")),
+            ("GET".to_string(), format!("{element}/attribute/selection-start")),
+            ("GET".to_string(), format!("{element}/text")),
+        ]
+    );
+    fake.finish().await;
+}
+
+/// An id that would change the path is not sent.
+#[tokio::test]
+async fn an_element_id_that_is_not_one_sends_nothing() {
+    let fake = FakeU2::start(|_| ok_null()).await;
+    let client = fake.client_in_session();
+    for id in ["", "../source", "a b", "a?b"] {
+        let err = client.set_value(id, "x", true).await.unwrap_err();
+        assert_eq!(err.delivery(), Delivery::NotSent, "{id:?}: {err:?}");
+    }
+    assert!(fake.seen().is_empty());
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn set_value_sends_replace_flag() {
+    let fake = FakeU2::start(|_| ok_null()).await;
+    let client = fake.client_in_session();
+    client.set_value(ELEMENT_ID, "Xin chào", true).await.unwrap();
+    client.set_value(ELEMENT_ID, "wifi", false).await.unwrap();
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for s in &seen {
+        assert_eq!(
+            (s.method.as_str(), s.path.clone()),
+            ("POST", format!("/session/{SESSION_ID}/element/{ELEMENT_ID}/value"))
+        );
+    }
+    assert_eq!(seen[0].body, Some(json!({"text": "Xin chào", "replace": true})));
+    assert_eq!(seen[1].body, Some(json!({"text": "wifi", "replace": false})));
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn press_keycode_body() {
+    let fake = FakeU2::start(|_| ok_null()).await;
+    fake.client_in_session().press_keycode(66).await.unwrap();
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].path.clone()),
+        ("POST", format!("/session/{SESSION_ID}/appium/device/press_keycode"))
+    );
+    assert_eq!(seen[0].body, Some(json!({"keycode": 66})));
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn long_press_holds_for_ms() {
+    let fake = FakeU2::start(|_| ok_null()).await;
+    fake.client_in_session().long_press(262, 525, 1500).await.unwrap();
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].path, format!("/session/{SESSION_ID}/actions"));
+    assert_eq!(
+        seen[0].body.as_ref().unwrap()["actions"][0]["actions"],
+        json!([
+            {"type": "pointerMove", "duration": 0, "x": 262, "y": 525},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": 1500},
+            {"type": "pointerUp", "button": 0},
+        ])
+    );
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn tap_count_is_one_gesture() {
+    let fake = FakeU2::start(|_| ok_null()).await;
+    fake.client_in_session().tap_count(262, 525, 3).await.unwrap();
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1, "one request: {seen:?}");
+    assert_eq!(seen[0].path, format!("/session/{SESSION_ID}/actions"));
+    let tap = |last: bool| {
+        let mut t = vec![
+            json!({"type": "pointerDown", "button": 0}),
+            json!({"type": "pause", "duration": 50}),
+            json!({"type": "pointerUp", "button": 0}),
+        ];
+        if !last {
+            t.push(json!({"type": "pause", "duration": MULTI_TAP_GAP_MS}));
+        }
+        t
+    };
+    let mut want = vec![json!({"type": "pointerMove", "duration": 0, "x": 262, "y": 525})];
+    want.extend(tap(false));
+    want.extend(tap(false));
+    want.extend(tap(true));
+    assert_eq!(seen[0].body.as_ref().unwrap()["actions"][0]["actions"], Value::Array(want));
+    assert_eq!(MULTI_TAP_GAP_MS, 80);
+    fake.finish().await;
+}
+
+/// The agent hangs up after reading the request: the key may have been pressed. One request,
+/// and the error says so, by the rules of every other call.
+#[tokio::test]
+async fn failed_keycode_is_sent_once() {
+    let fake = FakeU2::start(|_| Answer::Close).await;
+    let err = fake.client_in_session().press_keycode(4).await.unwrap_err();
+    assert!(matches!(err, U2Error::Transport(HttpError::Sent(_))), "{err:?}");
+    assert_eq!(err.delivery(), Delivery::Sent);
+    assert_eq!(fake.seen().len(), 1);
+    fake.finish().await;
+
+    // An error answer is `Unknown`, and is not retried either.
+    let fake = FakeU2::start(|_| Answer::Json(500, r#"{"value":{"message":"boom"}}"#.into())).await;
+    let err = fake.client_in_session().press_keycode(4).await.unwrap_err();
+    assert_eq!(err.delivery(), Delivery::Unknown);
+    assert_eq!(fake.seen().len(), 1);
     fake.finish().await;
 }
 

@@ -24,6 +24,14 @@ const AGENT_SERVICE: &str = "tcp:6790";
 const SESSION_SETTINGS: &str = r#"{"waitForIdleTimeout":0,"waitForSelectorTimeout":0,"enableMultiWindows":true}"#;
 /// How much of an answer an error message quotes.
 const MAX_MESSAGE: usize = 500;
+/// How long a tap holds the finger down.
+const TAP_HOLD_MS: u64 = 50;
+/// The pause between two taps of [`U2Client::tap_count`], finger up to finger down.
+pub const MULTI_TAP_GAP_MS: u64 = 80;
+/// The selector that finds the element with the input focus.
+const FOCUSED_SELECTOR: &str = "new UiSelector().focused(true)";
+/// The W3C key under which an element reference carries its id; v10.6.6 also gives `ELEMENT`.
+const ELEMENT_KEY: &str = "element-6066-11e4-a52e-4f735466cecf";
 
 /// Why a call to the agent did not work.
 #[derive(Debug, thiserror::Error)]
@@ -143,16 +151,95 @@ impl U2Client {
 
     /// Touch down at a point in pixels and lift 50 ms later: one request, never repeated.
     pub async fn tap(&self, x_px: i32, y_px: i32) -> Result<(), U2Error> {
+        self.tap_count(x_px, y_px, 1).await
+    }
+
+    /// `count` taps at one point as a single gesture (one request, never repeated): each holds
+    /// 50 ms, and [`MULTI_TAP_GAP_MS`] pass between one lift and the next touch, short enough for
+    /// a double tap. A count of 0 sends a gesture with no touch in it.
+    pub async fn tap_count(&self, x_px: i32, y_px: i32, count: u32) -> Result<(), U2Error> {
+        let mut actions = vec![json!({"type": "pointerMove", "duration": 0, "x": x_px, "y": y_px})];
+        for n in 0..count {
+            if n > 0 {
+                actions.push(json!({"type": "pause", "duration": MULTI_TAP_GAP_MS}));
+            }
+            actions.push(json!({"type": "pointerDown", "button": 0}));
+            actions.push(json!({"type": "pause", "duration": TAP_HOLD_MS}));
+            actions.push(json!({"type": "pointerUp", "button": 0}));
+        }
+        let length = Duration::from_millis((TAP_HOLD_MS + MULTI_TAP_GAP_MS).saturating_mul(u64::from(count)));
+        self.actions(Value::Array(actions), self.timeouts.call.saturating_add(length)).await
+    }
+
+    /// Touch down at a point in pixels, hold for `ms` milliseconds, lift: one request, never
+    /// repeated.
+    pub async fn long_press(&self, x_px: i32, y_px: i32, ms: u64) -> Result<(), U2Error> {
         self.actions(
             json!([
                 {"type": "pointerMove", "duration": 0, "x": x_px, "y": y_px},
                 {"type": "pointerDown", "button": 0},
-                {"type": "pause", "duration": 50},
+                {"type": "pause", "duration": ms},
                 {"type": "pointerUp", "button": 0},
             ]),
-            self.timeouts.call,
+            self.timeouts.call.saturating_add(Duration::from_millis(ms)),
         )
         .await
+    }
+
+    /// Press a key by its Android keycode (`KEYCODE_*`): one request, never repeated.
+    pub async fn press_keycode(&self, code: u32) -> Result<(), U2Error> {
+        let path = self.session_path("/appium/device/press_keycode")?;
+        self.call("POST", &path, Some(&json!({"keycode": code})), self.timeouts.call).await?;
+        Ok(())
+    }
+
+    /// The id of the element that has the input focus; `None` when no element has it.
+    pub async fn find_focused(&self) -> Result<Option<String>, U2Error> {
+        let path = self.session_path("/element")?;
+        let body = json!({"strategy": "-android uiautomator", "selector": FOCUSED_SELECTOR});
+        let (status, answer) = self.exchange("POST", &path, Some(&body), self.timeouts.call).await?;
+        if status == 404 && answer["value"]["error"] == "no such element" {
+            return Ok(None);
+        }
+        if !(200..300).contains(&status) {
+            return Err(agent_error(status, &answer));
+        }
+        let value = &answer["value"];
+        match value[ELEMENT_KEY].as_str().or_else(|| value["ELEMENT"].as_str()).filter(|id| !id.is_empty()) {
+            Some(id) => Ok(Some(id.to_string())),
+            None => Err(unexpected(status, "no element id in the found element", &answer)),
+        }
+    }
+
+    /// One attribute of an element (`className`, `password`, `hint`, ...), as the agent writes
+    /// it: `"true"`/`"false"` for a flag, empty when it has no value.
+    pub async fn element_attr(&self, id: &str, name: &str) -> Result<String, U2Error> {
+        let path = self.element_path(id, &format!("/attribute/{name}"))?;
+        let (_, answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        Ok(match &answer["value"] {
+            Value::String(text) => text.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        })
+    }
+
+    /// The text of an element. An empty field reads as its hint (v10.6.6).
+    pub async fn element_text(&self, id: &str) -> Result<String, U2Error> {
+        let path = self.element_path(id, "/text")?;
+        let (status, answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        match answer["value"].as_str() {
+            Some(text) => Ok(text.to_string()),
+            None => Err(unexpected(status, "no text in the element's text", &answer)),
+        }
+    }
+
+    /// Set the text of an element: one request, never repeated. v10.6.6 replaces the field's
+    /// text whatever `replace` says; adding to it is the caller's
+    /// ([`crate::surface::AndroidSurface`] reads the field first).
+    pub async fn set_value(&self, id: &str, text: &str, replace: bool) -> Result<(), U2Error> {
+        let path = self.element_path(id, "/value")?;
+        self.call("POST", &path, Some(&json!({"text": text, "replace": replace})), self.timeouts.call).await?;
+        Ok(())
     }
 
     /// Touch down at `from_px`, move to `to_px` over `ms` milliseconds, lift: one request, never
@@ -198,9 +285,38 @@ impl U2Client {
         }
     }
 
-    /// Open a stream to the agent, send one request and read the answer, all within `timeout`.
-    /// A success status gives the answer's JSON; any other is [`U2Error::Agent`]. Never retried.
+    /// `/session/<id>/element/<element><tail>`. An element id is the agent's (letters, digits and
+    /// `-`); anything else would change the path, so it is not sent.
+    fn element_path(&self, id: &str, tail: &str) -> Result<String, U2Error> {
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(U2Error::Transport(HttpError::NotSent(ictl_l10n::trf!(
+                "不是元素 id：{id:?}",
+                "not an element id: {id:?}"
+            ))));
+        }
+        self.session_path(&format!("/element/{id}{tail}"))
+    }
+
+    /// [`U2Client::exchange`], where only a success status is an answer: any other is
+    /// [`U2Error::Agent`].
     async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(u16, Value), U2Error> {
+        let (status, answer) = self.exchange(method, path, body, timeout).await?;
+        if !(200..300).contains(&status) {
+            return Err(agent_error(status, &answer));
+        }
+        Ok((status, answer))
+    }
+
+    /// Open a stream to the agent, send one request and read the answer, all within `timeout`:
+    /// its status and JSON, whatever the status. An answer that is not JSON is
+    /// [`U2Error::Agent`]. Never retried.
+    async fn exchange(
         &self,
         method: &str,
         path: &str,
@@ -223,20 +339,22 @@ impl U2Client {
         };
         let (status, raw) =
             http::request_until(stream, method, path, body, deadline, timeout).await.map_err(U2Error::Transport)?;
-        let Ok(answer) = serde_json::from_slice::<Value>(&raw) else {
-            return Err(U2Error::Agent { status, message: clip(&String::from_utf8_lossy(&raw)) });
-        };
-        if !(200..300).contains(&status) {
-            let value = &answer["value"];
-            let message = [&value["message"], &value["error"]]
-                .into_iter()
-                .find_map(|m| m.as_str().filter(|m| !m.is_empty()))
-                .map(clip)
-                .unwrap_or_else(|| clip(&answer.to_string()));
-            return Err(U2Error::Agent { status, message });
+        match serde_json::from_slice::<Value>(&raw) {
+            Ok(answer) => Ok((status, answer)),
+            Err(_) => Err(U2Error::Agent { status, message: clip(&String::from_utf8_lossy(&raw)) }),
         }
-        Ok((status, answer))
     }
+}
+
+/// An answer with an error status: the agent's message, else its error code, else the answer.
+fn agent_error(status: u16, answer: &Value) -> U2Error {
+    let value = &answer["value"];
+    let message = [&value["message"], &value["error"]]
+        .into_iter()
+        .find_map(|m| m.as_str().filter(|m| !m.is_empty()))
+        .map(clip)
+        .unwrap_or_else(|| clip(&answer.to_string()));
+    U2Error::Agent { status, message }
 }
 
 /// An answer with a success status that lacks what the call needs.

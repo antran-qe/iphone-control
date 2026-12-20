@@ -12,12 +12,112 @@
 
 use ictl_android::adb::Adb;
 use ictl_android::agent::{self, SERVER_PACKAGE, TEST_PACKAGE};
+use ictl_android::ops::{AndroidOps, BACK, FocusedField, HOME};
+use ictl_android::surface::AndroidSurface;
 use ictl_android::u2::U2Client;
+use ictl_behavior::Surface;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn var(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: see the module docs"))
+}
+
+/// Install the agent when needed, start it and wait until it answers.
+async fn start_agent(adb: &Adb, serial: &str) -> ictl_android::adb::ShellChild {
+    let (server_apk, test_apk) = (PathBuf::from(var("ICTL_U2_SERVER_APK")), PathBuf::from(var("ICTL_U2_TEST_APK")));
+    agent::ensure_installed(adb, serial, &server_apk, &test_apk).await.unwrap();
+    let mut child = agent::start(adb, serial).await.unwrap();
+    let client = U2Client::new(adb.clone(), serial.to_string());
+    let ready = tokio::select! {
+        ready = agent::wait_ready(&client, Duration::from_secs(60)) => ready,
+        exit = child.wait() => panic!("the agent exited with {exit:?}: {}", child.output_tail()),
+    };
+    ready.unwrap_or_else(|e| panic!("not ready: {e}; output: {}", child.output_tail()));
+    child
+}
+
+/// Stop the agent: dropping its shell does not ([`agent::start`]).
+async fn stop_agent(adb: &Adb, serial: &str, child: ictl_android::adb::ShellChild) {
+    child.kill();
+    for package in [TEST_PACKAGE, SERVER_PACKAGE] {
+        adb.shell(serial, &format!("am force-stop {package}"), Duration::from_secs(10)).await.unwrap();
+    }
+}
+
+/// Ask `read` every 300 ms until `done` holds of its answer, for at most `max`; the last answer.
+async fn poll<T: std::fmt::Debug>(max: Duration, mut read: impl AsyncFnMut() -> T, done: impl Fn(&T) -> bool) -> T {
+    let started = Instant::now();
+    loop {
+        let answer = read().await;
+        if done(&answer) || started.elapsed() > max {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Settings' search on the emulator: the field gets the focus, text goes in through the agent
+/// (replacing, then adding) and through `input text`, and Back takes the keyboard down. Only on
+/// an emulator: it types into Settings' search.
+///
+/// ```text
+/// ICTL_ANDROID_SERIAL=emulator-5554 ICTL_U2_SERVER_APK=<server apk> ICTL_U2_TEST_APK=<test apk> \
+///     cargo test -p ictl-android --test agent_on_device -- --ignored ops_on_emulator
+/// ```
+#[tokio::test]
+#[ignore = "needs an emulator: see the module docs"]
+async fn ops_on_emulator() {
+    let serial = var("ICTL_ANDROID_SERIAL");
+    assert!(serial.starts_with("emulator-"), "{serial} is not an emulator: this test types into its Settings");
+    let adb = Adb::default();
+    let child = start_agent(&adb, &serial).await;
+    let mut s = AndroidSurface::connect(adb.clone(), serial.clone()).await.unwrap();
+    assert!(s.device_props().contains_key("ro.boot.qemu.avd_name"));
+    assert_eq!(s.geometry().rotation, 0, "the emulator is upright");
+
+    // Settings from its home page, not the page it was left on.
+    let out = s
+        .shell("am force-stop com.android.settings; am start -W -a android.settings.SETTINGS", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(out.code, 0, "{}", out.text());
+    let tree = poll(
+        Duration::from_secs(20),
+        async || s.tree().await.unwrap(),
+        |t| t.elements.iter().any(|e| e.label == "Search Settings"),
+    )
+    .await;
+    let search = tree.elements.iter().find(|e| e.label == "Search Settings").expect("Settings' search bar");
+    assert!(!s.ime_shown().await.unwrap(), "no keyboard before the search is tapped");
+    s.tap((search.center.0 as f64, search.center.1 as f64)).await.unwrap();
+
+    let field = poll(Duration::from_secs(15), async || s.focused_field().await.unwrap(), Option::is_some).await;
+    let FocusedField { id, kind, text } = field.expect("a focused field after tapping the search bar");
+    println!("focused: {kind} holding {text:?}");
+    assert_eq!(kind, "TextField");
+    assert_eq!(text, "", "the empty field reads as empty, not as its hint");
+
+    let field_text = async |s: &mut AndroidSurface| s.focused_field().await.unwrap().map(|f| f.text);
+    s.set_text(&id, "wi", true).await.unwrap();
+    assert_eq!(field_text(&mut s).await.as_deref(), Some("wi"));
+    s.set_text(&id, "fi", false).await.unwrap();
+    assert_eq!(field_text(&mut s).await.as_deref(), Some("wifi"), "added, not replaced");
+    s.input_text_ascii(" x").await.unwrap();
+    let typed =
+        poll(Duration::from_secs(5), async || field_text(&mut s).await, |t| t.as_deref() == Some("wifi x")).await;
+    assert_eq!(typed.as_deref(), Some("wifi x"));
+    s.set_text(&id, "wifi", true).await.unwrap();
+    assert_eq!(field_text(&mut s).await.as_deref(), Some("wifi"));
+
+    s.key(BACK).await.unwrap();
+    let shown = poll(Duration::from_secs(5), async || s.ime_shown().await.unwrap(), |shown| !shown).await;
+    assert!(!shown, "Back took the keyboard down");
+
+    // Leave the emulator as found: on its home screen, the agent not running.
+    s.key(BACK).await.unwrap();
+    s.key(HOME).await.unwrap();
+    stop_agent(&adb, &serial, child).await;
 }
 
 #[tokio::test]

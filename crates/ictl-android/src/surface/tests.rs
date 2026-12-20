@@ -3,6 +3,7 @@
 use super::*;
 use crate::adb::tests::{FakeAdb, FakeConn, accept_service, packet};
 use crate::http::HttpError;
+use crate::ops::{AndroidOps, BACK, FocusedField, HOME};
 use crate::u2::tests::{Answer, SESSION_ID, SOURCE, STATUS, Seen, in_session, ok_null, read_http, respond};
 use ictl_behavior::Caches;
 use ictl_behavior::run::{self, TapTarget};
@@ -46,6 +47,14 @@ impl FakeDevice {
         shell: impl Fn(&str) -> String + Send + Sync + 'static,
         agent: impl Fn(&Seen) -> Answer + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_codes(move |cmd| (shell(cmd), 0), agent).await
+    }
+
+    /// [`FakeDevice::start`] where `shell` also gives each command's exit code.
+    async fn start_with_codes(
+        shell: impl Fn(&str) -> (String, u8) + Send + Sync + 'static,
+        agent: impl Fn(&Seen) -> Answer + Send + Sync + 'static,
+    ) -> Self {
         let (shells, requests) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (shell, agent) = (Arc::new(shell), Arc::new(agent));
         let server = FakeAdb::start({
@@ -56,8 +65,9 @@ impl FakeDevice {
                     let service = accept_service(&mut conn).await;
                     if let Some(cmd) = service.strip_prefix("shell,v2,raw:") {
                         shells.lock().unwrap().push(cmd.to_string());
-                        let mut wire = packet(1, shell(cmd).as_bytes());
-                        wire.extend(packet(3, &[0]));
+                        let (stdout, code) = shell(cmd);
+                        let mut wire = packet(1, stdout.as_bytes());
+                        wire.extend(packet(3, &[code]));
                         conn.stream.write_all(&wire).await.unwrap();
                     } else {
                         assert_eq!(service, "tcp:6790");
@@ -81,8 +91,10 @@ impl FakeDevice {
             adb,
             serial: SERIAL.into(),
             display: Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap(),
+            tree_rotation: None,
             ime: Some("com.google.android.inputmethod.latin".into()),
             profile: oem::profiles().iter().find(|p| p.name == "google").unwrap(),
+            props: BTreeMap::from([("ro.build.version.release".to_string(), "16".to_string())]),
         }
     }
 
@@ -422,6 +434,29 @@ fn surface_futures_are_send() {
     let _ = (check, check_loop);
 }
 
+/// What a generic tool over `D: AndroidOps` awaits is `Send` too (ruling R6).
+#[test]
+fn ops_futures_are_send() {
+    fn assert_send<T: Send>(_: T) {}
+    async fn every_op<D: AndroidOps>(d: &mut D) -> Result<(), Failure> {
+        d.long_press((1.0, 2.0), 1.0).await?;
+        d.tap_count((1.0, 2.0), 2).await?;
+        d.key(HOME).await?;
+        d.focused_field().await?;
+        d.set_text("id", "x", true).await?;
+        d.input_text_ascii("x").await?;
+        d.ime_shown().await?;
+        d.shell("true", Duration::from_secs(1)).await?;
+        d.install(std::path::Path::new("x.apk")).await?;
+        let _ = (d.geometry(), d.device_props().len());
+        Ok(())
+    }
+    fn check<D: AndroidOps>(d: &mut D) {
+        assert_send(every_op(d));
+    }
+    let _ = check::<AndroidSurface>;
+}
+
 #[tokio::test]
 async fn connect_reads_the_device_and_opens_a_session() {
     let dev = FakeDevice::start(
@@ -461,5 +496,275 @@ async fn connect_fails_without_a_rotation() {
     let err = en(AndroidSurface::connect(dev.server.adb(), SERIAL.into())).await.unwrap_err();
     assert!(err.starts_with("Cannot read the screen rotation"), "{err}");
     assert!(dev.requests.lock().unwrap().is_empty(), "no session without a display");
+    dev.finish().await;
+}
+
+/// `dumpsys display` on the emulator lying on its other side: the landscape fixture with its
+/// built-in display's rotation 1 (90°) turned into 3 (270°). The size stays the same.
+fn landscape_270() -> String {
+    let turned = EMU_LANDSCAPE.replacen(", rotation 1,", ", rotation 3,", 1);
+    assert_ne!(turned, EMU_LANDSCAPE, "the fixture names rotation 1");
+    turned
+}
+
+/// Carried from phase 2: a phone turned from 90° to 270° keeps its size, so the shared loops'
+/// size check passes. A tree read at 90°, then a screen read at 270°: nothing is sent.
+#[tokio::test]
+async fn a_tap_after_a_half_turn_is_refused() {
+    let flipped = Arc::new(AtomicBool::new(false));
+    let dev = FakeDevice::start(
+        {
+            let flipped = flipped.clone();
+            move |cmd| {
+                assert_eq!(cmd, GEOMETRY_CMD);
+                geometry(&if flipped.load(Ordering::SeqCst) { landscape_270() } else { EMU_LANDSCAPE.to_string() })
+            }
+        },
+        settings_agent,
+    )
+    .await;
+    let mut s = dev.surface();
+    let tree = s.tree().await.unwrap();
+    flipped.store(true, Ordering::SeqCst);
+    assert_eq!(s.screen().await.unwrap(), tree.screen.unwrap(), "same size after the half turn");
+
+    let turned = "The display turned (90° → 270°), nothing was tapped; read the screen again";
+    let refused = |r: Result<(), Failure>| {
+        let err = r.unwrap_err();
+        assert_eq!(err.message, turned);
+        assert_eq!(
+            err.action.unwrap(),
+            ictl_protocol::ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Preflight }
+        );
+    };
+    refused(en(s.tap((100.0, 100.0))).await);
+    refused(en(s.swipe((100.0, 100.0), (200.0, 100.0), 0.3)).await);
+    refused(en(s.long_press((100.0, 100.0), 1.0)).await);
+    refused(en(s.tap_count((100.0, 100.0), 2)).await);
+    let err = ictl_l10n::scope(ictl_l10n::Lang::Zh, s.tap((100.0, 100.0))).await.unwrap_err();
+    assert_eq!(err.message, "屏幕转了方向（90° → 270°），没有点按；请重新读取界面");
+    assert!(dev.inputs().is_empty(), "no input was sent");
+
+    // A tree read in the new rotation lets the tap through.
+    s.tree().await.unwrap();
+    s.tap((100.0, 100.0)).await.unwrap();
+    assert_eq!(dev.inputs().len(), 1);
+    dev.finish().await;
+}
+
+/// Carried from phase 2 (C14): `settings get` that fails is an error, not "no keyboard".
+#[tokio::test]
+async fn ime_read_with_exit_code_fails() {
+    let dev = FakeDevice::start_with_codes(
+        |cmd| match cmd {
+            "getprop" => (GETPROP.into(), 0),
+            GEOMETRY_CMD => (geometry(EMU_PORTRAIT), 0),
+            IME_CMD => (String::new(), 1),
+            other => panic!("unexpected shell command {other:?}"),
+        },
+        |_| ok_null(),
+    )
+    .await;
+    let err = en(AndroidSurface::connect(dev.server.adb(), SERIAL.into())).await.unwrap_err();
+    assert!(err.starts_with("Cannot read the current input method"), "{err}");
+    assert!(err.contains("exited with 1"), "{err}");
+    assert!(dev.requests.lock().unwrap().is_empty(), "no session without the keyboard");
+    dev.finish().await;
+}
+
+#[tokio::test]
+async fn connect_keeps_the_device_properties() {
+    let dev = FakeDevice::start(
+        |cmd| match cmd {
+            "getprop" => GETPROP.into(),
+            GEOMETRY_CMD => geometry(EMU_PORTRAIT),
+            IME_CMD => GBOARD.into(),
+            other => panic!("unexpected shell command {other:?}"),
+        },
+        |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("POST", "/session") => Answer::Json(200, SESSION.into()),
+            _ => ok_null(),
+        },
+    )
+    .await;
+    let s = AndroidSurface::connect(dev.server.adb(), SERIAL.into()).await.unwrap();
+    assert_eq!(s.device_props().get("ro.boot.qemu.avd_name").map(String::as_str), Some("Pixel_9a-automation"));
+    assert_eq!(s.geometry(), Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap().geometry());
+    dev.finish().await;
+}
+
+/// A long press and a multiple tap go out in px, as one gesture each.
+#[tokio::test]
+async fn gestures_convert_dp_to_px() {
+    let dev = FakeDevice::start(upright, |_| ok_null()).await;
+    let mut s = dev.surface();
+    s.long_press((100.0, 200.0), 1.5).await.unwrap();
+    s.tap_count((100.0, 200.0), 2).await.unwrap();
+    let inputs = dev.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0][0], json!({"type": "pointerMove", "duration": 0, "x": 263, "y": 525}));
+    assert_eq!(inputs[0][2], json!({"type": "pause", "duration": 1500}));
+    let downs = inputs[1].as_array().unwrap().iter().filter(|a| a["type"] == "pointerDown").count();
+    assert_eq!((inputs[1][0]["x"].clone(), downs), (json!(263), 2));
+
+    // Nothing that is no gesture is sent.
+    for err in [
+        s.tap_count((1.0, 1.0), 0).await.unwrap_err(),
+        s.long_press((1.0, 1.0), f64::NAN).await.unwrap_err(),
+        s.long_press((1.0, 1.0), -1.0).await.unwrap_err(),
+        s.long_press((f64::INFINITY, 1.0), 1.0).await.unwrap_err(),
+    ] {
+        assert_eq!(err.action.unwrap().stage, FailureStage::Preflight, "{}", err.message);
+    }
+    assert_eq!(dev.inputs().len(), 2);
+    dev.finish().await;
+}
+
+#[tokio::test]
+async fn key_presses_the_keycode_once() {
+    let dev = FakeDevice::start(upright, |_| Answer::Json(500, r#"{"value":{"message":"boom"}}"#.into())).await;
+    let mut s = dev.surface();
+    let err = s.key(BACK).await.unwrap_err();
+    assert_eq!(err.action.unwrap().delivery, Delivery::Unknown);
+    let requests = dev.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, format!("/session/{SESSION_ID}/appium/device/press_keycode"));
+    assert_eq!(requests[0].body, Some(json!({"keycode": 4})));
+    dev.finish().await;
+}
+
+const FIELD_ID: &str = "00000000-0000-0b2e-ffff-ffff000002f0";
+
+/// An agent with one focused field: `password` and the text it holds are given; its hint is
+/// "Search settings", and an empty field reads as its hint (as v10.6.6 reads one).
+fn field_agent(password: bool, text: &'static str) -> impl Fn(&Seen) -> Answer + Send + Sync + 'static {
+    move |seen| {
+        let element = format!("/session/{SESSION_ID}/element");
+        let field = format!("{element}/{FIELD_ID}");
+        let value = match seen.path.strip_prefix(&field) {
+            None if seen.path == element => {
+                json!({"ELEMENT": FIELD_ID, "element-6066-11e4-a52e-4f735466cecf": FIELD_ID})
+            }
+            Some("/attribute/className") => json!("android.widget.EditText"),
+            Some("/attribute/password") => json!(password.to_string()),
+            Some("/attribute/hint") => json!("Search settings"),
+            Some("/text") if text.is_empty() => json!("Search settings"),
+            Some("/text") => json!(text),
+            _ => serde_json::Value::Null,
+        };
+        Answer::Json(200, json!({"sessionId": SESSION_ID, "value": value}).to_string())
+    }
+}
+
+#[tokio::test]
+async fn focused_field_reads_kind_and_text() {
+    let dev = FakeDevice::start(upright, field_agent(false, "wi")).await;
+    let field = dev.surface().focused_field().await.unwrap().unwrap();
+    assert_eq!(field, FocusedField { id: FIELD_ID.into(), kind: "TextField".into(), text: "wi".into() });
+    dev.finish().await;
+
+    // A password field; an empty field holds no text, not its hint.
+    let dev = FakeDevice::start(upright, field_agent(true, "")).await;
+    let field = dev.surface().focused_field().await.unwrap().unwrap();
+    assert_eq!((field.kind.as_str(), field.text.as_str()), ("SecureTextField", ""));
+    dev.finish().await;
+
+    let dev = FakeDevice::start(upright, |_| {
+        Answer::Json(404, r#"{"value":{"error":"no such element","message":"An element could not be located"}}"#.into())
+    })
+    .await;
+    assert_eq!(dev.surface().focused_field().await.unwrap(), None);
+    dev.finish().await;
+}
+
+/// v10.6.6 replaces a field's text whatever `replace` says, so adding to it is done here: what
+/// the field holds (not its hint) and the new text, in one `setText`.
+#[tokio::test]
+async fn set_text_appends_to_what_the_field_holds() {
+    let value_path = format!("/session/{SESSION_ID}/element/{FIELD_ID}/value");
+    for (holds, want) in [("wi", "wifi"), ("", "fi")] {
+        let dev = FakeDevice::start(upright, field_agent(false, holds)).await;
+        dev.surface().set_text(FIELD_ID, "fi", false).await.unwrap();
+        let requests = dev.requests.lock().unwrap().clone();
+        let writes: Vec<_> = requests.iter().filter(|r| r.path == value_path).collect();
+        assert_eq!(writes.len(), 1, "{requests:?}");
+        assert_eq!(writes[0].body, Some(json!({"text": want, "replace": true})));
+        dev.finish().await;
+    }
+
+    // Replacing sends the text alone, with no read first.
+    let dev = FakeDevice::start(upright, field_agent(false, "old")).await;
+    dev.surface().set_text(FIELD_ID, "Xin chào", true).await.unwrap();
+    let requests = dev.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].body, Some(json!({"text": "Xin chào", "replace": true})));
+    dev.finish().await;
+}
+
+/// The read before an append fails: nothing was written, and the failure says so.
+#[tokio::test]
+async fn an_append_whose_read_fails_sends_nothing() {
+    let dev = FakeDevice::start(upright, |_| Answer::Json(500, r#"{"value":{"message":"stale"}}"#.into())).await;
+    let err = dev.surface().set_text(FIELD_ID, "fi", false).await.unwrap_err();
+    assert_eq!(err.action.unwrap().delivery, Delivery::NotSent);
+    let requests = dev.requests.lock().unwrap().clone();
+    assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
+    dev.finish().await;
+}
+
+#[tokio::test]
+async fn input_text_ascii_quotes_and_refuses_before_sending() {
+    let dev = FakeDevice::start(|_| String::new(), |_| ok_null()).await;
+    let mut s = dev.surface();
+    s.input_text_ascii("a b'c").await.unwrap();
+    assert_eq!(dev.shells(), [r"input text 'a%sb'\''c'"]);
+    for text in ["Xin chào", "tab\there", "line\n", "100%s"] {
+        let err = en(s.input_text_ascii(text)).await.unwrap_err();
+        assert_eq!(err.action.unwrap().stage, FailureStage::Preflight, "{text:?}: {}", err.message);
+        assert!(err.message.contains("nothing was typed"), "{}", err.message);
+    }
+    assert_eq!(dev.shells().len(), 1, "nothing more was sent");
+    dev.finish().await;
+
+    // `input` that fails may have typed part of the text.
+    let dev = FakeDevice::start_with_codes(|_| (String::new(), 1), |_| ok_null()).await;
+    let err = dev.surface().input_text_ascii("abc").await.unwrap_err();
+    assert_eq!(err.action.unwrap().delivery, Delivery::Unknown);
+    assert_eq!(dev.shells().len(), 1);
+    dev.finish().await;
+}
+
+#[tokio::test]
+async fn ime_shown_reads_dumpsys_input_method() {
+    let answer = Arc::new(Mutex::new(("    mVisibilityStateComputer:\n      mInputShown=true\n".to_string(), 0u8)));
+    let dev = FakeDevice::start_with_codes(
+        {
+            let answer = answer.clone();
+            move |cmd| {
+                assert_eq!(cmd, "dumpsys input_method");
+                answer.lock().unwrap().clone()
+            }
+        },
+        |_| ok_null(),
+    )
+    .await;
+    let mut s = dev.surface();
+    assert!(s.ime_shown().await.unwrap());
+    // Older releases print it among other fields on one line.
+    *answer.lock().unwrap() = ("  mShowRequested=false mShowForced=false mInputShown=false\n".into(), 0);
+    assert!(!s.ime_shown().await.unwrap());
+    *answer.lock().unwrap() = ("  mInputShown=true\n".into(), 1);
+    assert!(s.ime_shown().await.is_err(), "a failed dumpsys is not an answer");
+    *answer.lock().unwrap() = ("  nothing here\n".into(), 0);
+    assert!(s.ime_shown().await.is_err(), "a dump without the field is not an answer");
+    dev.finish().await;
+}
+
+#[tokio::test]
+async fn shell_returns_the_output_and_its_code() {
+    let dev = FakeDevice::start_with_codes(|_| ("out\n".into(), 3), |_| ok_null()).await;
+    let out = dev.surface().shell("pm list packages", Duration::from_secs(5)).await.unwrap();
+    assert_eq!((out.text().as_str(), out.code), ("out\n", 3));
+    assert_eq!(dev.shells(), ["pm list packages"]);
     dev.finish().await;
 }
