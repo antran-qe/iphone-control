@@ -1,0 +1,172 @@
+[
+  {
+    "name": "generic",
+    "verified": true,
+    "dialog_packages": [
+      "com.android.permissioncontroller",
+      "com.google.android.permissioncontroller",
+      "android"
+    ],
+    "install_confirm_packages": [
+      "com.google.android.packageinstaller",
+      "com.android.packageinstaller"
+    ],
+    "launcher_packages": [
+      "com.android.launcher3",
+      "com.google.android.apps.nexuslauncher"
+    ],
+    "keyguard_packages": [
+      "com.android.systemui"
+    ],
+    "doctor": [],
+    "battery_settings": [
+      "battery_optimization"
+    ]
+  },
+  {
+    "name": "google",
+    "verified": true,
+    "dialog_packages": [
+      "com.android.permissioncontroller",
+      "com.google.android.permissioncontroller",
+      "android"
+    ],
+    "install_confirm_packages": [
+      "com.google.android.packageinstaller",
+      "com.android.packageinstaller"
+    ],
+    "launcher_packages": [
+      "com.google.android.apps.nexuslauncher",
+      "com.android.launcher3"
+    ],
+    "keyguard_packages": [
+      "com.android.systemui"
+    ],
+    "doctor": [],
+    "battery_settings": [
+      "battery_optimization"
+    ]
+  },
+  {
+    "name": "samsung",
+    "verified": false,
+    "dialog_packages": [
+      "com.android.permissioncontroller",
+      "com.google.android.permissioncontroller",
+      "com.samsung.android.permissioncontroller",
+      "android"
+    ],
+    "install_confirm_packages": [
+      "com.google.android.packageinstaller",
+      "com.samsung.android.packageinstaller",
+      "com.android.packageinstaller"
+    ],
+    "launcher_packages": [
+      "com.sec.android.app.launcher"
+    ],
+    "keyguard_packages": [
+      "com.android.systemui"
+    ],
+    "doctor": [
+      {
+        "id": "auto_blocker",
+        "title_zh": "自动防护 (Auto Blocker) 已开启",
+        "title_en": "Auto Blocker is on",
+        "hint_zh": "自动防护会阻止通过 USB 发送命令,也会阻止安装代理 APK。请在 设置 > 安全和隐私 > 自动防护 中关闭它。",
+        "hint_en": "Auto Blocker blocks commands over USB and blocks installing the agent APK. Turn it off in Settings > Security and privacy > Auto Blocker."
+      },
+      {
+        "id": "never_sleeping_apps",
+        "title_zh": "代理不在“永不休眠的应用”列表中",
+        "title_en": "The agent is not in Never sleeping apps",
+        "hint_zh": "代理在“休眠应用”或“深度休眠应用”中,或没有被排除出电池优化。请在 设置 > 电池 > 后台使用限制 中,把代理加入“永不休眠的应用”。",
+        "hint_en": "The agent is in Sleeping apps or Deep sleeping apps, or is not exempt from battery optimization. In Settings > Battery > Background usage limits, add the agent to Never sleeping apps."
+      }
+    ],
+    "battery_settings": [
+      "put_unused_apps_to_sleep",
+      "sleeping_apps",
+      "deep_sleeping_apps",
+      "never_sleeping_apps"
+    ]
+  },
+  {
+    "name": "xiaomi",
+    "verified": false,
+    "dialog_packages": [
+      "com.android.permissioncontroller",
+      "com.google.android.permissioncontroller",
+      "com.lbe.security.miui",
+      "android"
+    ],
+    "install_confirm_packages": [
+      "com.miui.packageinstaller",
+      "com.google.android.packageinstaller",
+      "com.android.packageinstaller"
+    ],
+    "launcher_packages": [
+      "com.miui.home"
+    ],
+    "keyguard_packages": [
+      "com.android.systemui"
+    ],
+    "doctor": [
+      {
+        "id": "usb_debugging_security",
+        "title_zh": "“USB 调试(安全设置)”未开启",
+        "title_en": "USB debugging (Security settings) is off",
+        "hint_zh": "MIUI 和 HyperOS 要求在 开发者选项 中单独开启“USB 调试(安全设置)”,否则无法模拟点击。此项尚未在真机上验证。",
+        "hint_en": "MIUI and HyperOS need USB debugging (Security settings) turned on separately in Developer options, or taps cannot be injected. Not yet verified on a real device."
+      }
+    ],
+    "battery_settings": [
+      "autostart",
+      "battery_saver_no_restrictions"
+    ]
+  },
+  {
+    "name": "oppo",
+    "verified": false,
+    "dialog_packages": [
+      "com.android.permissioncontroller",
+      "com.google.android.permissioncontroller",
+      "com.coloros.securitypermission",
+      "android"
+    ],
+    "install_confirm_packages": [
+      "com.google.android.packageinstaller",
+      "com.android.packageinstaller"
+    ],
+    "launcher_packages": [
+      "com.android.launcher",
+      "com.oppo.launcher"
+    ],
+    "keyguard_packages": [
+      "com.android.systemui"
+    ],
+    "doctor": [],
+    "battery_settings": [
+      "battery_optimization"
+    ]
+  },
+  {
+    "name": "vivo",
+    "verified": false,
+    "dialog_packages": [
+      "com.android.permissioncontroller",
+      "com.google.android.permissioncontroller",
+      "com.vivo.permissionmanager",
+      "com.iqoo.secure",
+      "android"
+    ],
+    "install_confirm_packages": [],
+    "launcher_packages": [
+      "com.bbk.launcher2"
+    ],
+    "keyguard_packages": [
+      "com.android.systemui"
+    ],
+    "doctor": [],
+    "battery_settings": []
+  }
+]

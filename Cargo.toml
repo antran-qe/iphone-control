@@ -15,6 +15,7 @@ members = [
     "crates/ictl-sign",
     "crates/ictl-unlock",
     "crates/ictl-behavior",
+    "crates/ictl-android",
     "crates/ictl-daemon",
     "crates/ictl-mcp",
     "crates/ictl-video",
@@ -150,6 +151,7 @@ ictl-webinspector = { path = "crates/ictl-webinspector" }
 ictl-sign = { path = "crates/ictl-sign" }
 ictl-unlock = { path = "crates/ictl-unlock" }
 ictl-behavior = { path = "crates/ictl-behavior" }
+ictl-android = { path = "crates/ictl-android" }
 ictl-daemon = { path = "crates/ictl-daemon" }
 ictl-mcp = { path = "crates/ictl-mcp" }
 ictl-video = { path = "crates/ictl-video" }

@@ -107,6 +107,20 @@ Notes:
    ```
 3. **Scrub it:** names, phone numbers, email addresses, locations, notification contents, the device name. Check with `grep -o 'label="[^"]*"' fixture.xml | sort -u`.
 
+### Android devices (`ictl-android`)
+
+The Android tests that need a device or emulator are `#[ignore]` and read their device from environment variables; the UiAutomator2 agent's two APKs (v10.6.6) are not in the repository. With an unlocked device listed by `adb devices`:
+
+```bash
+export ICTL_U2_SERVER_APK=<path>/appium-uiautomator2-server-v10.6.6.apk
+export ICTL_U2_TEST_APK=<path>/appium-uiautomator2-server-debug-androidTest.apk
+ICTL_ANDROID_SERIAL=<serial> cargo test -p ictl-android -- --ignored --nocapture
+# the shared loops end to end: open Settings first; prints each step and its time
+cargo run -p ictl-android --example probe -- --serial <serial> --tap "Network & internet"
+```
+
+`install_on_emulator` uninstalls and reinstalls the agent, so it runs only on an emulator: with a phone's serial it prints a note and passes without touching the phone. The agent test and `probe` install the agent when the device lacks it and stop it again at the end. Give `--tap` the text the device shows (it follows the device's language).
+
 ## Rules of thumb
 
 - **Pin exact versions** (`=x.y.z`) and keep `Cargo.lock` committed; upgrade dependencies in separate commits ([D9](docs/decisions.md)).
