@@ -254,7 +254,7 @@ fn a_systemui_dialog_is_kept_and_its_nodes_elsewhere_are_not() {
         ),
     ]);
     let source = source_of(&xml, &display, Some(IME));
-    assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Alert"]);
+    assert_eq!(window_kinds(&source), ["Window", "Alert", "Toolbar"]);
     assert!(node_labelled(&source, "Injected").is_empty());
     assert!(node_labelled(&source, "3:03").is_empty());
     assert!(source.nodes().any(|n| n.frame.y == 500.0 / 2.625), "a SystemUI node keeps its frame");
@@ -409,7 +409,7 @@ fn keyboard_listed_first_still_covers() {
 }
 
 #[test]
-fn windows_stack_app_bars_popover_alert_keyboard() {
+fn windows_stack_app_popover_alert_bars_keyboard() {
     // Listed top first, as the device does within a kind.
     let xml = hierarchy(&[
         window(IME, "[0,1541][1080,2424]", ""),
@@ -424,14 +424,18 @@ fn windows_stack_app_bars_popover_alert_keyboard() {
     let source = source_of(&xml, &emulator(), Some(IME));
     assert_eq!(
         window_kinds(&source),
-        ["Window", "Window", "Toolbar", "Popover", "Popover", "Popover", "Alert", "Keyboard"]
+        ["Window", "Popover", "Popover", "Popover", "Popover", "Alert", "Toolbar", "Keyboard"]
     );
     let px = |f: f64| (f * 2.625).round();
     let tops: Vec<f64> = source.roots[0].children.iter().map(|w| px(w.frame.y)).collect();
-    assert_eq!(tops, [0.0, 0.0, 0.0, 0.0, 100.0, 900.0, 757.0, 1541.0], "within a kind, the reverse of the dump");
+    assert_eq!(tops, [0.0, 0.0, 0.0, 100.0, 900.0, 757.0, 0.0, 1541.0], "within a kind, the reverse of the dump");
     let sizes: Vec<(f64, f64)> = source.roots[0].children.iter().map(|w| (px(w.frame.w), px(w.frame.h))).collect();
-    assert_eq!(sizes[..2], [(1080.0, 2290.0), (1080.0, 2424.0)], "a window that stops at a bar is the app");
-    assert_eq!(sizes[3], (900.0, 2424.0), "a window narrower than 85% of the screen is not the app");
+    assert_eq!(
+        sizes[..2],
+        [(1080.0, 2290.0), (1080.0, 2424.0)],
+        "a window that stops at a bar is the app, one that covers the screen above it stacks with it"
+    );
+    assert_eq!(sizes[2], (900.0, 2424.0), "a window narrower than 85% of the screen is not the app");
 }
 
 #[test]
@@ -593,7 +597,7 @@ fn a_pane_title_on_part_of_the_app_is_no_dialog() {
     let xml = below(with_pane_title(&f.xml, "[0,0][1080,289]", "Navigation menu"));
     assert_eq!(
         window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())),
-        ["Window", "Window", "Toolbar", "Toolbar"]
+        ["Window", "Popover", "Toolbar", "Toolbar"]
     );
     let tree = tree_of(&xml, &f.display, f.ime.as_deref());
     assert!(tree.alert().is_none(), "{:?}", tree.alert());
@@ -638,6 +642,99 @@ fn a_full_screen_dialog_over_the_app_is_an_alert_under_the_bars() {
     assert!(matches!(tree.tap_point(only(&tree, "Unused app settings")), TapPoint::Covered { .. }), "under the dialog");
     assert!(matches!(tree.tap_point(only(&tree, "Allow Camera?")), TapPoint::Center(_)));
     assert!(!matches!(tree.tap_point(only(&tree, "Deny")), TapPoint::Center(_)), "under the navigation bar");
+}
+
+/// No element of `navbar-three-button`'s Settings window whose centre lies in `over` (window
+/// bounds in px, `[l, t, r, b]`) is tapped at its centre in `tree`. Returns how many it checked.
+fn assert_app_hidden(tree: &Tree, over: [f64; 4]) -> usize {
+    let f = fixture("navbar-three-button");
+    let app = tree_of(&f.xml, &f.display, f.ime.as_deref());
+    let [l, t, r, b] = over.map(|v| v / 2.625);
+    let under = |e: &&Element| {
+        let (x, y) = (e.center.0 as f64, e.center.1 as f64);
+        (l..=r).contains(&x) && (t..=b).contains(&y)
+    };
+    let mut checked = 0;
+    for a in app.elements.iter().filter(under) {
+        let e = tree
+            .elements
+            .iter()
+            .find(|e| {
+                (&e.kind, &e.label, &e.name, &e.value, e.center) == (&a.kind, &a.label, &a.name, &a.value, a.center)
+            })
+            .unwrap_or_else(|| panic!("{} is gone", a.describe()));
+        let tap = tree.tap_point(e);
+        assert!(!matches!(tap, TapPoint::Center(_)), "{} is under the window: {tap:?}", e.describe());
+        checked += 1;
+    }
+    checked
+}
+
+#[test]
+fn a_window_over_the_app_without_signals_covers_it() {
+    // A full-screen window of another app, listed over Settings: an overlay, or a dialog whose
+    // window list was read before the app's window left it.
+    let f = fixture("navbar-three-button");
+    let overlay = window(
+        "com.example.overlay",
+        "[0,0][1080,2424]",
+        r#"<android.widget.TextView package="com.example.overlay" class="android.widget.TextView" text="Overlay text" bounds="[120,260][960,360]" />"#,
+    );
+    let xml = with_top_window(&f.xml, &overlay);
+    assert_eq!(
+        window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())),
+        ["Window", "Popover", "Toolbar", "Toolbar"]
+    );
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert!(tree.alert().is_none(), "{:?}", tree.alert());
+    assert!(assert_app_hidden(&tree, [0.0, 0.0, 1080.0, 2424.0]) > 15);
+    assert!(matches!(tree.tap_point(only(&tree, "Overlay text")), TapPoint::Center(_)));
+}
+
+#[test]
+fn a_compose_dialog_over_the_app_covers_it() {
+    // A tall Compose dialog listed over Settings: its "Dialog" pane title is on its content, which
+    // is narrower than the window, so nothing says it is a dialog.
+    let f = fixture("navbar-three-button");
+    let dialog = window(
+        "com.android.settings",
+        "[0,142][1080,2298]",
+        r#"<android.view.View package="com.android.settings" class="android.view.View" text="" pane-title="Dialog" bounds="[81,200][998,2250]"><android.widget.TextView package="com.android.settings" class="android.widget.TextView" text="Pick a mode" bounds="[120,260][960,360]" /><android.widget.Button package="com.android.settings" class="android.widget.Button" text="Keep this mode" bounds="[700,2100][960,2220]" /></android.view.View>"#,
+    );
+    let xml = with_top_window(&f.xml, &dialog);
+    assert_eq!(
+        window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())),
+        ["Window", "Popover", "Toolbar", "Toolbar"]
+    );
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert!(tree.alert().is_none(), "{:?}", tree.alert());
+    assert!(assert_app_hidden(&tree, [0.0, 142.0, 1080.0, 2298.0]) > 15);
+    for own in ["Pick a mode", "Keep this mode"] {
+        assert!(matches!(tree.tap_point(only(&tree, own)), TapPoint::Center(_)), "{own} is free");
+    }
+}
+
+#[test]
+fn an_alert_that_reaches_under_the_navigation_bar_stays_under_it() {
+    // A dialog that does not cover the screen, from the middle down to the bottom edge: the
+    // navigation bar is drawn over its last button.
+    let f = fixture("navbar-three-button");
+    let dialog = window(
+        "com.android.settings",
+        "[28,1300][1052,2424]",
+        r#"<android.widget.TextView package="com.android.settings" class="android.widget.TextView" text="Choose a mode" resource-id="android:id/alertTitle" bounds="[100,1350][980,1450]" />
+           <android.widget.Button package="com.android.settings" class="android.widget.Button" text="Upper choice" bounds="[100,1500][980,1600]" />
+           <android.widget.Button package="com.android.settings" class="android.widget.Button" text="Lowest choice" bounds="[100,2320][980,2410]" />"#,
+    );
+    let xml = with_top_window(&f.xml, &dialog);
+    assert_eq!(window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())), ["Window", "Alert", "Toolbar", "Toolbar"]);
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Choose a mode"));
+    assert_not_under_nav_bar(&tree, "Lowest choice");
+    let title = tree.elements.iter().find(|e| e.name == "alertTitle").expect("the title");
+    for clear in [title, only(&tree, "Upper choice")] {
+        assert!(matches!(tree.tap_point(clear), TapPoint::Center(_)), "{} is clear of the bar", clear.describe());
+    }
 }
 
 #[test]
@@ -694,7 +791,7 @@ fn permission_dialog_is_an_alert() {
 #[test]
 fn app_alert_is_an_alert() {
     let source = fixture_source("app-alert");
-    assert_eq!(window_kinds(&source), ["Toolbar", "Alert"], "Settings is no dialog package: the alert ids tell");
+    assert_eq!(window_kinds(&source), ["Alert", "Toolbar"], "Settings is no dialog package: the alert ids tell");
     let tree = fixture_tree("app-alert");
     assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Select Private DNS Mode"));
     assert!(matches!(tree.tap_point(only(&tree, "Save")), TapPoint::Center(_)));
@@ -705,7 +802,7 @@ fn compose_dialog_is_an_alert_by_its_pane_title() {
     // A Compose AlertDialog has neither `alertTitle` nor `button1`, and Settings is no dialog
     // package; its `pane-title` tells.
     let source = fixture_source("compose-dialog");
-    assert_eq!(window_kinds(&source), ["Toolbar", "Alert"]);
+    assert_eq!(window_kinds(&source), ["Alert", "Toolbar"]);
     let tree = fixture_tree("compose-dialog");
     let alert = tree.alert().expect("an alert");
     assert!(alert.label.starts_with("If you disable this app"), "{}", alert.label);

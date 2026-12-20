@@ -12,25 +12,28 @@
 //! keyboard, then the app it covers) and promises no order across kinds, so the windows are put in
 //! stacking order here, bottom first, by geometry and role alone:
 //!
-//! 1. windows that cover the screen (the apps);
-//! 2. the system bars (SystemUI's status bar, navigation bar and heads-up notifications, and the
+//! 1. windows that cover the screen (the app, and whatever covers it);
+//! 2. other windows that leave part of the screen free, popovers then dialogs;
+//! 3. the system bars (SystemUI's status bar, navigation bar and heads-up notifications, and the
 //!    navigation bar Launcher3 draws in its taskbar window on API 36);
-//! 3. other windows that leave part of the screen free, popovers then dialogs;
 //! 4. the keyboard.
 //!
-//! Within a group the order is the reverse of the dump. A window that covers the screen never goes
-//! above the bars, whatever it says it is: the bars are drawn over it.
+//! Within a group the order is the reverse of the dump. No window but the keyboard goes above the
+//! bars, whatever it says it is: a dialog is laid out inside the bars' insets, and a heads-up
+//! notification is drawn over it.
 //!
 //! The kind is the window's role for `Tree::of`:
 //!
 //! - the lowest window that covers the screen: `Window`, the app, whatever it says it is;
-//! - the bars: `Toolbar`, with every text cleared, so they cover the app but list nothing
-//!   (spec 5.6); `Tree::of` makes them floating blockers;
+//! - the bars: `Toolbar`, with every text cleared, so they cover what is under them but list
+//!   nothing (spec 5.6); `Tree::of` makes them floating blockers;
 //! - a dialog: `Alert`, a modal overlay. A dialog is a window with an AlertDialog's ids, of a
 //!   dialog package, or with a pane title; in a window that covers the screen only a pane title
-//!   on a node the size of the window counts (a navigation drawer's is on part of it). A window
-//!   that covers the screen above the app is a dialog only by these signals, else `Window`;
-//! - any other window that leaves part of the screen free: `Popover`, a modal overlay;
+//!   on a node the size of the window counts (a navigation drawer's is on part of it);
+//! - any other window: `Popover`, a modal overlay. A window that covers the screen above the app
+//!   is never a `Window`, which `Tree::of` never lets cover anything: listed over the app, it
+//!   hides it, even when nothing says what it is (a dialog read before the app's window left the
+//!   list, another app's overlay);
 //! - the keyboard: `Keyboard`, a modal overlay.
 //!
 //! A window that takes up much of the screen is no blocker in `Tree::of` (it skips anything over
@@ -90,9 +93,15 @@ pub fn to_source(xml: &str, ctx: &MapCtx) -> Result<Source, String> {
                 Role::Bar => (Stack::Bars, Kind::Bar),
                 Role::Keyboard => (Stack::Keyboard, Kind::Keyboard),
                 Role::Covering { dialog } => {
-                    // The lowest is the app whatever it says it is; one above it is a dialog by
-                    // its signals.
-                    let kind = if app_seen && dialog { Kind::Alert } else { Kind::App };
+                    // The lowest is the app whatever it says it is. One above it hides the app
+                    // whatever it says it is: a dialog by its signals, else a popover.
+                    let kind = if !app_seen {
+                        Kind::App
+                    } else if dialog {
+                        Kind::Alert
+                    } else {
+                        Kind::Popover
+                    };
                     app_seen = true;
                     (Stack::Covering, kind)
                 }
@@ -122,13 +131,14 @@ pub fn to_tree(xml: &str, ctx: &MapCtx) -> Result<Tree, String> {
 }
 
 /// Where a window stacks; declared bottom to top. Geometry and role decide it, never a dialog
-/// signal, so a window that covers the screen stays under the bars.
+/// signal, so a window that covers the screen stays under the popovers and dialogs that leave
+/// part of it free, and every window but the keyboard stays under the bars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Stack {
     Covering,
-    Bars,
     Popover,
     Alert,
+    Bars,
     Keyboard,
 }
 
@@ -162,7 +172,7 @@ impl Kind {
         match self {
             Kind::App => "Window",
             // `Tree::of` makes a `Toolbar` and what is in it floating blockers: they cover the
-            // app's plain and scrolling elements, not a keyboard or a dialog.
+            // plain and scrolling elements of the windows under them, not the keyboard's keys.
             Kind::Bar => "Toolbar",
             Kind::Popover => "Popover",
             Kind::Alert => "Alert",
