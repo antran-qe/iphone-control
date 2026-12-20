@@ -441,6 +441,8 @@ fn ops_futures_are_send() {
     async fn every_op<D: AndroidOps>(d: &mut D) -> Result<(), Failure> {
         d.long_press((1.0, 2.0), 1.0).await?;
         d.tap_count((1.0, 2.0), 2).await?;
+        d.tap_sequence(&[(1.0, 2.0)]).await?;
+        d.held_swipe((1.0, 2.0), (3.0, 4.0), 0.5, 0.3).await?;
         d.key(HOME).await?;
         d.focused_field().await?;
         d.set_text("id", "x", true).await?;
@@ -541,6 +543,8 @@ async fn a_tap_after_a_half_turn_is_refused() {
     refused(en(s.swipe((100.0, 100.0), (200.0, 100.0), 0.3)).await);
     refused(en(s.long_press((100.0, 100.0), 1.0)).await);
     refused(en(s.tap_count((100.0, 100.0), 2)).await);
+    refused(en(s.tap_sequence(&[(100.0, 100.0)])).await);
+    refused(en(s.held_swipe((100.0, 100.0), (200.0, 100.0), 0.5, 0.3)).await);
     let err = ictl_l10n::scope(ictl_l10n::Lang::Zh, s.tap((100.0, 100.0))).await.unwrap_err();
     assert_eq!(err.message, "屏幕转了方向（90° → 270°），没有点按；请重新读取界面");
     assert!(dev.inputs().is_empty(), "no input was sent");
@@ -651,6 +655,49 @@ async fn gestures_convert_dp_to_px() {
         s.long_press((1.0, 1.0), f64::NAN).await.unwrap_err(),
         s.long_press((1.0, 1.0), -1.0).await.unwrap_err(),
         s.long_press((f64::INFINITY, 1.0), 1.0).await.unwrap_err(),
+    ] {
+        assert_eq!(err.action.unwrap().stage, FailureStage::Preflight, "{}", err.message);
+    }
+    assert_eq!(dev.inputs().len(), 2);
+    dev.finish().await;
+}
+
+/// A drag and a sequence of taps go out in px, as one gesture each; a hold, a duration or a list
+/// of points that is no gesture sends nothing.
+#[tokio::test]
+async fn drags_and_tap_sequences_convert_dp_to_px() {
+    let dev = FakeDevice::start(upright, |_| ok_null()).await;
+    let mut s = dev.surface();
+    s.held_swipe((100.0, 200.0), (100.0, 100.0), 0.5, 0.3).await.unwrap();
+    s.tap_sequence(&[(100.0, 200.0), (10.0, 20.0)]).await.unwrap();
+    let inputs = dev.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(
+        inputs[0],
+        json!([
+            {"type": "pointerMove", "duration": 0, "x": 263, "y": 525},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": 500},
+            {"type": "pointerMove", "duration": 300, "x": 263, "y": 263},
+            {"type": "pointerUp", "button": 0},
+        ])
+    );
+    let moves: Vec<_> = inputs[1]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["type"] == "pointerMove")
+        .map(|a| (a["x"].clone(), a["y"].clone()))
+        .collect();
+    assert_eq!(moves, [(json!(263), json!(525)), (json!(26), json!(53))]);
+
+    for err in [
+        s.held_swipe((1.0, 1.0), (2.0, 2.0), f64::NAN, 0.3).await.unwrap_err(),
+        s.held_swipe((1.0, 1.0), (2.0, 2.0), -1.0, 0.3).await.unwrap_err(),
+        s.held_swipe((1.0, 1.0), (2.0, 2.0), 0.5, f64::INFINITY).await.unwrap_err(),
+        s.held_swipe((f64::NAN, 1.0), (2.0, 2.0), 0.5, 0.3).await.unwrap_err(),
+        s.tap_sequence(&[]).await.unwrap_err(),
+        s.tap_sequence(&[(1.0, 1.0), (f64::NAN, 1.0)]).await.unwrap_err(),
     ] {
         assert_eq!(err.action.unwrap().stage, FailureStage::Preflight, "{}", err.message);
     }

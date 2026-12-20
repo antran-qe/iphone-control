@@ -305,6 +305,34 @@ impl AndroidOps for AndroidSurface {
         self.client.tap_count(x, y, count).await.map_err(input_failure)
     }
 
+    async fn tap_sequence(&mut self, points: &[(f64, f64)]) -> Result<(), Failure> {
+        self.check_turn()?;
+        if points.is_empty() {
+            return Err(Failure::preflight(ictl_l10n::tr!("没有要点的点", "There are no points to tap")));
+        }
+        let px = points.iter().map(|&p| self.to_px(p)).collect::<Result<Vec<_>, _>>()?;
+        self.client.tap_sequence(&px).await.map_err(input_failure)
+    }
+
+    async fn held_swipe(&mut self, from: (f64, f64), to: (f64, f64), hold: f64, secs: f64) -> Result<(), Failure> {
+        self.check_turn()?;
+        if !(hold.is_finite() && hold >= 0.0) {
+            return Err(Failure::preflight(ictl_l10n::trf!(
+                "按住时长不是有效的秒数：{hold}",
+                "The hold duration isn't a valid number of seconds: {hold}"
+            )));
+        }
+        if !(secs.is_finite() && secs >= 0.0) {
+            return Err(Failure::preflight(ictl_l10n::trf!(
+                "滑动时长不是有效的秒数：{secs}",
+                "The swipe duration isn't a valid number of seconds: {secs}"
+            )));
+        }
+        let (from, to) = (self.to_px(from)?, self.to_px(to)?);
+        let (hold_ms, ms) = ((hold * 1000.0).round() as u64, (secs * 1000.0).round() as u64);
+        self.client.held_swipe(from, to, hold_ms, ms).await.map_err(input_failure)
+    }
+
     async fn key(&mut self, keycode: u32) -> Result<(), Failure> {
         self.client.press_keycode(keycode).await.map_err(input_failure)
     }

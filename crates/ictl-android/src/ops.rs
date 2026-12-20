@@ -15,7 +15,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use crate::adb::ShellOutput;
-pub use crate::u2::MULTI_TAP_GAP_MS;
+pub use crate::u2::{MULTI_TAP_GAP_MS, SEQUENCE_GAP_MS};
 
 /// `KEYCODE_HOME`.
 pub const HOME: u32 = 3;
@@ -57,6 +57,20 @@ pub trait AndroidOps: Surface + Send {
 
     /// `count` taps at `at` as one gesture, [`MULTI_TAP_GAP_MS`] apart.
     fn tap_count(&mut self, at: (f64, f64), count: u32) -> impl Future<Output = Result<(), Failure>> + Send;
+
+    /// The `points` tapped one after the other as one gesture, [`SEQUENCE_GAP_MS`] apart (keys of
+    /// one keyboard). No points, or a point that is no number, sends nothing.
+    fn tap_sequence(&mut self, points: &[(f64, f64)]) -> impl Future<Output = Result<(), Failure>> + Send;
+
+    /// Touch at `from`, rest there `hold` seconds, move to `to` over `secs` seconds, lift: one
+    /// gesture (a drag). [`Surface::swipe`] is the same without the rest.
+    fn held_swipe(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        hold: f64,
+        secs: f64,
+    ) -> impl Future<Output = Result<(), Failure>> + Send;
 
     /// Press a key by its Android keycode ([`HOME`], [`BACK`], ...).
     fn key(&mut self, keycode: u32) -> impl Future<Output = Result<(), Failure>> + Send;

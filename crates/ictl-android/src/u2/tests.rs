@@ -264,6 +264,52 @@ async fn swipe_writes_one_actions_request() {
     fake.finish().await;
 }
 
+/// A drag: the finger rests at the start for the hold, then moves, in one request.
+#[tokio::test]
+async fn held_swipe_rests_before_it_moves() {
+    let fake = FakeU2::start(|_| ok_null()).await;
+    fake.client_in_session().held_swipe((100, 1500), (300, 500), 600, 400).await.unwrap();
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].path, format!("/session/{SESSION_ID}/actions"));
+    assert_eq!(
+        seen[0].body.as_ref().unwrap()["actions"][0]["actions"],
+        json!([
+            {"type": "pointerMove", "duration": 0, "x": 100, "y": 1500},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": 600},
+            {"type": "pointerMove", "duration": 400, "x": 300, "y": 500},
+            {"type": "pointerUp", "button": 0},
+        ])
+    );
+    fake.finish().await;
+}
+
+/// Several points tapped one after the other, one finger, one request.
+#[tokio::test]
+async fn tap_sequence_is_one_gesture() {
+    let fake = FakeU2::start(|_| ok_null()).await;
+    fake.client_in_session().tap_sequence(&[(10, 20), (30, 40)]).await.unwrap();
+    let seen = fake.seen();
+    assert_eq!(seen.len(), 1, "one request: {seen:?}");
+    assert_eq!(
+        seen[0].body.as_ref().unwrap()["actions"][0]["actions"],
+        json!([
+            {"type": "pointerMove", "duration": 0, "x": 10, "y": 20},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": 50},
+            {"type": "pointerUp", "button": 0},
+            {"type": "pause", "duration": SEQUENCE_GAP_MS},
+            {"type": "pointerMove", "duration": 0, "x": 30, "y": 40},
+            {"type": "pointerDown", "button": 0},
+            {"type": "pause", "duration": 50},
+            {"type": "pointerUp", "button": 0},
+        ])
+    );
+    assert_eq!(SEQUENCE_GAP_MS, 40, "the iOS daemon's gap");
+    fake.finish().await;
+}
+
 #[tokio::test]
 async fn session_settings_sent_once() {
     let fake = FakeU2::start(|seen| match (seen.method.as_str(), seen.path.as_str()) {

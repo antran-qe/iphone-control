@@ -89,6 +89,14 @@ impl AndroidOps for Dev {
         each!(self, d => d.tap_count(at, count).await)
     }
 
+    async fn tap_sequence(&mut self, points: &[(f64, f64)]) -> Result<(), Failure> {
+        each!(self, d => d.tap_sequence(points).await)
+    }
+
+    async fn held_swipe(&mut self, from: (f64, f64), to: (f64, f64), hold: f64, secs: f64) -> Result<(), Failure> {
+        each!(self, d => d.held_swipe(from, to, hold, secs).await)
+    }
+
     async fn key(&mut self, keycode: u32) -> Result<(), Failure> {
         each!(self, d => d.key(keycode).await)
     }

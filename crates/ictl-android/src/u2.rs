@@ -28,6 +28,9 @@ const MAX_MESSAGE: usize = 500;
 const TAP_HOLD_MS: u64 = 50;
 /// The pause between two taps of [`U2Client::tap_count`], finger up to finger down.
 pub const MULTI_TAP_GAP_MS: u64 = 80;
+/// The pause between two points of [`U2Client::tap_sequence`], finger up to finger down (the iOS
+/// daemon's `SEQUENCE_GAP_MS`, `ictl-wda/src/client.rs`).
+pub const SEQUENCE_GAP_MS: u64 = 40;
 /// The selector that finds the element with the input focus.
 const FOCUSED_SELECTOR: &str = "new UiSelector().focused(true)";
 /// The W3C key under which an element reference carries its id; v10.6.6 also gives `ELEMENT`.
@@ -255,6 +258,47 @@ impl U2Client {
             self.timeouts.call.saturating_add(Duration::from_millis(ms)),
         )
         .await
+    }
+
+    /// Touch down at `from_px`, rest there `hold_ms` milliseconds, move to `to_px` over `ms`
+    /// milliseconds, lift: a drag (an icon, a row to reorder), one request, never repeated.
+    pub async fn held_swipe(
+        &self,
+        from_px: (i32, i32),
+        to_px: (i32, i32),
+        hold_ms: u64,
+        ms: u64,
+    ) -> Result<(), U2Error> {
+        self.actions(
+            json!([
+                {"type": "pointerMove", "duration": 0, "x": from_px.0, "y": from_px.1},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pause", "duration": hold_ms},
+                {"type": "pointerMove", "duration": ms, "x": to_px.0, "y": to_px.1},
+                {"type": "pointerUp", "button": 0},
+            ]),
+            self.timeouts.call.saturating_add(Duration::from_millis(hold_ms.saturating_add(ms))),
+        )
+        .await
+    }
+
+    /// The points in px tapped one after the other as a single gesture (one request, never
+    /// repeated): one finger, each tap held 50 ms, [`SEQUENCE_GAP_MS`] between one lift and the
+    /// next touch. No points sends a gesture with no touch in it.
+    pub async fn tap_sequence(&self, points_px: &[(i32, i32)]) -> Result<(), U2Error> {
+        let mut actions = Vec::with_capacity(points_px.len() * 5);
+        for (n, &(x, y)) in points_px.iter().enumerate() {
+            if n > 0 {
+                actions.push(json!({"type": "pause", "duration": SEQUENCE_GAP_MS}));
+            }
+            actions.push(json!({"type": "pointerMove", "duration": 0, "x": x, "y": y}));
+            actions.push(json!({"type": "pointerDown", "button": 0}));
+            actions.push(json!({"type": "pause", "duration": TAP_HOLD_MS}));
+            actions.push(json!({"type": "pointerUp", "button": 0}));
+        }
+        let count = u64::try_from(points_px.len()).unwrap_or(u64::MAX);
+        let length = Duration::from_millis((TAP_HOLD_MS + SEQUENCE_GAP_MS).saturating_mul(count));
+        self.actions(Value::Array(actions), self.timeouts.call.saturating_add(length)).await
     }
 
     /// What the agent knows of the device (`apiVersion`, `displayDensity`, `realDisplaySize`, ...).

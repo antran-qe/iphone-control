@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use ictl_android::ops::{self, AndroidOps};
+use ictl_android::ops;
 use ictl_behavior::Failure;
-use ictl_imaging::fmt_g;
+use ictl_behavior::run::TapTarget;
 use ictl_protocol::{
     Data, Delivery, DeviceState, FailureStage, MAX_SCROLL_ROWS, MAX_SEARCH_SCROLLS, MAX_SEQUENCE_POINTS, MAX_TAP_COUNT,
     Outcome, Request, Response, ResponseDevice,
@@ -18,8 +18,8 @@ use ictl_protocol::{
 use tokio::sync::{Mutex, MutexGuard, oneshot};
 
 use crate::core::{CallCtx, Daemon, Inner, MAX_GESTURE_SECONDS, MAX_WAIT_MS, STALE, describe_state};
-use crate::dev::Dev;
 use crate::scope::Gated;
+use crate::tools::gesture::{self, Stroke};
 use crate::tools::{self, alert, observe};
 use crate::unlock::with_unlock_note;
 
@@ -141,6 +141,8 @@ impl Daemon {
         // the layout stays (max_age_ms > 0) keeps them
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         let invalidates = req.is_device_action() && !keeps_cache;
+        // the display a coordinate was measured on, and whether someone watches the screen
+        let (view, watched) = (ctx.expect_view.clone(), ctx.watched);
         // a loop that waits or scrolls stops once the caller goes away, or the task may no longer act
         let mut caller_cancelled = false;
         let mut may_continue = |req: &Request| {
@@ -162,7 +164,7 @@ impl Daemon {
             if self.waiting.load(Ordering::SeqCst) > 0 {
                 gave_way()
             } else {
-                let check = Box::pin(self.dispatch(g, req, &mut may_continue));
+                let check = Box::pin(self.dispatch(g, req, view.as_deref(), watched, &mut may_continue));
                 tokio::select! {
                     r = check => r.with_device(response_device(g)),
                     () = action => gave_way(),
@@ -178,7 +180,9 @@ impl Daemon {
                 g.cache.swiped_tree = None;
                 g.cache.screenshot = None;
             }
-            let r = Box::pin(self.dispatch(g, req, &mut may_continue)).await.with_device(response_device(g));
+            let r = Box::pin(self.dispatch(g, req, view.as_deref(), watched, &mut may_continue))
+                .await
+                .with_device(response_device(g));
             if acted {
                 g.cache.seen = Default::default();
                 g.cache.screenshot = None;
@@ -201,13 +205,19 @@ impl Daemon {
         response
     }
 
-    /// The tool for `req`, with the device lock held. `may_continue`: whether a loop that waits or scrolls may go on
+    /// The tool for `req`, with the device lock held. `view`: the display a coordinate was measured on
+    /// ([`CallCtx::expect_view`]); `watched`: someone watches the screen; `may_continue`: whether a loop that waits or
+    /// scrolls may go on
     async fn dispatch(
         &self,
         g: &mut Inner,
         req: Request,
+        view: Option<&str>,
+        watched: bool,
         may_continue: &mut (dyn FnMut(&Request) -> bool + Send),
     ) -> Response {
+        // what the text reports, for clients that act on it (`Response::Text.outcome`)
+        let mut outcome = Outcome::default();
         // the same facts as the text, for programs (`Response::Text.data`)
         let mut data = None;
         g.unlock.took = None;
@@ -250,19 +260,30 @@ impl Daemon {
                 let timeout = Duration::from_millis(timeout_ms);
                 observe::wait_for(g, text, selector, timeout, true, &mut || may_continue(&req)).await
             }
-            Request::Tap { x, y, count } => {
-                let why = agent_unavailable(&g.state);
-                match g.surface() {
-                    Some(dev) => tap(dev, x, y, count).await,
-                    None => Err(Failure::preflight(why)),
-                }
+            Request::Tap { x, y, count } => gesture::tap(g, x, y, count, view).await,
+            Request::TapSequence { ref points } => gesture::tap_sequence(g, points).await,
+            Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
+                let target = TapTarget { text, index, max_age: Duration::from_millis(max_age_ms), scroll, selector };
+                gesture::tap_element(g, target, &mut || may_continue(&req)).await.map(|(t, missed)| {
+                    outcome.tapped_nothing = missed;
+                    // nothing was tapped: there is no "before the action" to compare the screen with, or the next
+                    // settle would say the tap may not have taken effect
+                    if missed {
+                        g.cache.before_action = None;
+                    }
+                    t
+                })
+            }
+            Request::LongPress { x, y, seconds } => gesture::long_press(g, x, y, seconds, view).await,
+            Request::Swipe { from, to, seconds, hold } => {
+                gesture::swipe(g, Stroke { from, to, seconds, hold }, view, watched).await
             }
             _ => Err(Failure::preflight(ictl_l10n::tr!(
                 "安卓守护进程还不支持这个请求",
                 "The Android daemon doesn't serve this request yet"
             ))),
         };
-        let r = r.map_or_else(failure_response, |t| Response::text_data(t, Outcome::default(), data));
+        let r = r.map_or_else(failure_response, |t| Response::text_data(t, outcome, data));
         with_unlock_note(r, g.unlock.took.take())
     }
 
@@ -661,16 +682,6 @@ pub(crate) fn check_request(req: &Request) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// A tap of `count` at `(x, y)`, the iOS daemon's words (`ictl-daemon/src/tools/input/gesture.rs` `tap`). The pipeline's
-/// first action (preflight ruling P4): no check of the display it was measured on, no unlock; the gestures' task
-/// replaces it
-async fn tap(dev: &mut Dev, x: f64, y: f64, count: u32) -> Result<String, Failure> {
-    dev.tap_count((x, y), count).await?;
-    let pos = format!("({},{})", fmt_g(x), fmt_g(y));
-    let times = if count > 1 { ictl_l10n::trf!(",连点 {count} 下", ", {count} times") } else { String::new() };
-    Ok(ictl_l10n::trf!("已点击 {pos}{times}", "Tapped {pos}{times}"))
 }
 
 #[cfg(test)]

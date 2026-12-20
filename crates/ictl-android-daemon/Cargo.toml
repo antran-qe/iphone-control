@@ -35,3 +35,5 @@ ictl-android = { workspace = true, features = ["fake"] }
 # solid pictures for the screenshot's tests
 ictl-imaging = { workspace = true, features = ["test-hooks"] }
 tempfile.workspace = true
+# a paused clock for the gestures' waits against the scripted device (no sockets)
+tokio = { workspace = true, features = ["test-util"] }

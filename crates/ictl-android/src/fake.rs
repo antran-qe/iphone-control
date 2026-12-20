@@ -12,8 +12,8 @@
 //!   exits 0.
 //! * [`FakeDevice::fail_op`] makes the next call of an operation fail; several for one operation
 //!   fail the calls that follow, in order.
-//! * Every action (`tap`, `swipe`, `long_press`, `tap_count`, `key`, `set_text`,
-//!   `input_text_ascii`, `shell`, `install`) is recorded in [`FakeDevice::ops`], in call order,
+//! * Every action (`tap`, `swipe`, `long_press`, `tap_count`, `tap_sequence`, `held_swipe`,
+//!   `key`, `set_text`, `input_text_ascii`, `shell`, `install`) is recorded in [`FakeDevice::ops`], in call order,
 //!   failed ones included: the call was made. Reads are not recorded.
 
 use crate::ops::{AndroidOps, FocusedField, ShellOutput, check_input_text};
@@ -26,11 +26,13 @@ use std::path::Path;
 use std::time::Duration;
 
 /// The operations [`FakeDevice::fail_op`] knows.
-const OPS: [&str; 11] = [
+const OPS: [&str; 13] = [
     "tap",
     "swipe",
     "long_press",
     "tap_count",
+    "tap_sequence",
+    "held_swipe",
     "key",
     "focused_field",
     "set_text",
@@ -130,7 +132,8 @@ impl FakeDevice {
     }
 
     /// Every action so far, in call order, failed ones included: `tap(x,y)`,
-    /// `swipe(x,y -> x,y, secs)`, `long_press(x,y, secs)`, `tap_count(x,y, count)`, `key(code)`,
+    /// `swipe(x,y -> x,y, secs)`, `long_press(x,y, secs)`, `tap_count(x,y, count)`,
+    /// `tap_sequence(x,y x,y ...)`, `held_swipe(x,y -> x,y, hold secs, secs)`, `key(code)`,
     /// `set_text(id, "text", replace)`, `input_text_ascii("text")`, `shell(cmd)`, `install(path)`.
     pub fn ops(&self) -> Vec<String> {
         self.ops.clone()
@@ -210,6 +213,15 @@ impl AndroidOps for FakeDevice {
 
     async fn tap_count(&mut self, at: (f64, f64), count: u32) -> Result<(), Failure> {
         self.act("tap_count", format!("tap_count({},{}, {count})", at.0, at.1))
+    }
+
+    async fn tap_sequence(&mut self, points: &[(f64, f64)]) -> Result<(), Failure> {
+        let list: Vec<String> = points.iter().map(|(x, y)| format!("{x},{y}")).collect();
+        self.act("tap_sequence", format!("tap_sequence({})", list.join(" ")))
+    }
+
+    async fn held_swipe(&mut self, from: (f64, f64), to: (f64, f64), hold: f64, secs: f64) -> Result<(), Failure> {
+        self.act("held_swipe", format!("held_swipe({},{} -> {},{}, hold {hold}, {secs})", from.0, from.1, to.0, to.1))
     }
 
     async fn key(&mut self, keycode: u32) -> Result<(), Failure> {
@@ -343,6 +355,24 @@ mod tests {
         assert_eq!(d.ops(), ["tap(1,1)", "tap(2,2)"]);
         assert_eq!(d.surface().taps(), [(2.0, 2.0)]);
         assert!(d.lock_state().await.unwrap().locked);
+    }
+
+    #[tokio::test]
+    async fn fake_records_drags_and_tap_sequences() {
+        let mut d = FakeDevice::new(SCREEN)
+            .fail_op("held_swipe", Failure::action(Delivery::Unknown, FailureStage::Reply, "lost"));
+        assert_eq!(d.held_swipe((1.0, 2.0), (3.0, 4.5), 0.5, 0.3).await.unwrap_err().message, "lost");
+        d.held_swipe((1.0, 2.0), (3.0, 4.5), 0.5, 0.3).await.unwrap();
+        d.tap_sequence(&[(1.0, 2.0), (3.5, 4.0)]).await.unwrap();
+        assert_eq!(
+            d.ops(),
+            [
+                "held_swipe(1,2 -> 3,4.5, hold 0.5, 0.3)",
+                "held_swipe(1,2 -> 3,4.5, hold 0.5, 0.3)",
+                "tap_sequence(1,2 3.5,4)",
+            ]
+        );
+        assert!(d.surface().inputs().is_empty(), "not the surface's taps or swipes");
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! The tools a request runs on the device, with the device lock held ([`crate::dispatch`] picks one): the status and
-//! the screenshot here, the element tree's tools in [`observe`], the system alert in [`alert`]. The iOS daemon's
-//! `ictl-daemon/src/tools/`, their words; the loops they share with it are `ictl_behavior::run`'s.
+//! the screenshot here, the element tree's tools in [`observe`], the system alert in [`alert`], taps and swipes in
+//! [`gesture`]. The iOS daemon's `ictl-daemon/src/tools/`, their words; the loops they share with it are `ictl_behavior::run`'s.
 
 pub(crate) mod alert;
+pub(crate) mod gesture;
 pub(crate) mod observe;
 
 use std::collections::BTreeMap;
@@ -49,7 +50,7 @@ pub(crate) async fn status(g: &mut Inner) -> (String, StatusData) {
         return (daemon_line, StatusData::default());
     }
     let platform = g.current.as_ref().map(|c| platform_line(&c.props)).unwrap_or_default();
-    let passcode = g.unlock.passcode;
+    let passcode = g.unlock.passcode_at.is_some();
     let dev = match device(g) {
         Ok(dev) => dev,
         Err(f) => return (format!("{daemon_line}\n{f}"), StatusData::default()),
@@ -86,7 +87,7 @@ pub(crate) async fn status(g: &mut Inner) -> (String, StatusData) {
 }
 
 /// The status's lock line, in the shape of the iOS daemon's `lock_text` (`ictl-daemon/src/tools/mod.rs`). `passcode`:
-/// the last unlock found one ([`crate::unlock::Unlock::passcode`])
+/// the last unlock found one ([`crate::unlock::Unlock::passcode_at`])
 pub(crate) fn lock_text(locked: bool, uncertain: bool, passcode: bool) -> String {
     if uncertain {
         ictl_l10n::tr!(
@@ -209,5 +210,6 @@ fn encode(jpeg: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod gesture;
     mod observe;
 }
