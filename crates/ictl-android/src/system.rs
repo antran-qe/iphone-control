@@ -11,7 +11,7 @@ const DREAMING_LOCKSCREEN_KEY: &str = "mDreamingLockscreen=";
 pub enum LockState {
     Locked,
     Unlocked,
-    /// The dump says both or neither, or says nothing.
+    /// The dump has no `isKeyguardShowing`, or contradicts itself.
     Uncertain,
 }
 
@@ -31,23 +31,26 @@ fn first_flag(text: &str, key: &str) -> Option<Result<bool, ()>> {
 
 /// The lock state from the output of `dumpsys window`.
 ///
-/// Reads `isKeyguardShowing=` and `mDreamingLockscreen=`. When both are present they must
-/// agree; one alone decides; two that disagree, none, or a value that is not a boolean is
-/// [`LockState::Uncertain`].
+/// `isKeyguardShowing=` decides, and only it can say `Unlocked`:
+/// - `true` is `Locked`, whatever `mDreamingLockscreen=` says (an occluded keyguard, over the
+///   camera or a call, is still locked, and a locked phone with the screen on probably reports
+///   `mDreamingLockscreen=false`);
+/// - `false` with `mDreamingLockscreen=true` is `Uncertain`, a real contradiction;
+/// - `false` with `mDreamingLockscreen` false or absent is `Unlocked`;
+/// - missing, or not a boolean, is `Uncertain`, whatever else the dump says.
+///
+/// The screen-on locked capture in the Pixel device batch will confirm the `true` case.
+/// This does not yet use `OemProfile::keyguard_packages`; a later task may add that.
 pub fn lock_state(dumpsys_window: &str) -> LockState {
-    let flags = [KEYGUARD_KEY, DREAMING_LOCKSCREEN_KEY].map(|key| first_flag(dumpsys_window, key));
-    let mut seen = Vec::new();
-    for flag in flags.into_iter().flatten() {
-        match flag {
-            Ok(value) => seen.push(value),
-            Err(()) => return LockState::Uncertain,
-        }
+    let Some(Ok(keyguard)) = first_flag(dumpsys_window, KEYGUARD_KEY) else {
+        return LockState::Uncertain;
+    };
+    if keyguard {
+        return LockState::Locked;
     }
-    match seen.as_slice() {
-        [] => LockState::Uncertain,
-        all if all.iter().all(|v| *v) => LockState::Locked,
-        all if all.iter().all(|v| !*v) => LockState::Unlocked,
-        _ => LockState::Uncertain,
+    match first_flag(dumpsys_window, DREAMING_LOCKSCREEN_KEY) {
+        None | Some(Ok(false)) => LockState::Unlocked,
+        Some(Ok(true)) | Some(Err(())) => LockState::Uncertain,
     }
 }
 
@@ -63,29 +66,37 @@ fn package_of(token: &str) -> Option<&str> {
     (pkg.contains('.') && segments_ok).then_some(pkg)
 }
 
-/// The package of the first line that starts with `key` and holds `... u0 <component>` before a
-/// closing `}` or a task id.
-fn package_after(text: &str, key: &str) -> Option<String> {
-    let line = text.lines().map(str::trim_start).find_map(|l| l.strip_prefix(key))?;
-    let inner = line.split_once('{')?.1;
-    let inner = inner.rsplit_once('}').map_or(inner, |(head, _)| head);
-    // `Window{hash u0 <title>}` or `ActivityRecord{hash u0 <component> tNN}`: the title is
-    // everything after `u0 `; for an activity record the trailing `tNN` is dropped.
-    let title = inner.split_once(" u0 ")?.1;
-    let title = match title.rsplit_once(" t") {
-        Some((head, tail)) if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) => head,
-        _ => title,
-    };
-    package_of(title.trim()).map(str::to_string)
+/// The title of the window or activity on the first line that starts with `key`.
+///
+/// `None` when there is no such line, or it says `null`. `Some(None)` when there is a window
+/// whose title cannot be read. The line looks like `Window{hash u<user> <title>}` or
+/// `ActivityRecord{hash u<user> <component> t<task>}`; `<user>` is any user id, not only 0.
+fn title_after<'a>(text: &'a str, key: &str) -> Option<Option<&'a str>> {
+    let value = text.lines().map(str::trim_start).find_map(|l| l.strip_prefix(key))?.trim();
+    if value == "null" {
+        return None;
+    }
+    let inner = value.split_once('{').map(|(_, rest)| rest.rsplit_once('}').map_or(rest, |(head, _)| head));
+    Some(inner.and_then(|inner| {
+        let mut parts = inner.splitn(3, ' ');
+        let (_hash, user, title) = (parts.next()?, parts.next()?, parts.next()?);
+        let digits = user.strip_prefix('u')?;
+        (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then_some(title.trim())
+    }))
 }
 
 /// The package that has the input focus, from the output of `dumpsys window`.
 ///
-/// Reads `mCurrentFocus=`; when that is empty or a system window such as `NotificationShade`
-/// (the lock screen, the shade), falls back to the app in `mFocusedApp=`. So on a locked phone
-/// this is the app behind the lock screen: check [`lock_state`] first.
+/// Reads `mCurrentFocus=`. If it names a window that is not an app (`NotificationShade` over
+/// the lock screen, a status bar, an ANR dialog), the answer is `None`: there is no app to name,
+/// and the app behind it is not the one that gets input. Only when `mCurrentFocus` is `null` or
+/// missing does it fall back to the app in `mFocusedApp=`.
 pub fn focused_package(dumpsys_window: &str) -> Option<String> {
-    package_after(dumpsys_window, "mCurrentFocus=").or_else(|| package_after(dumpsys_window, "mFocusedApp="))
+    let title = match title_after(dumpsys_window, "mCurrentFocus=") {
+        Some(title) => title,
+        None => title_after(dumpsys_window, "mFocusedApp=")?,
+    };
+    package_of(title?).map(str::to_string)
 }
 
 /// The package of the current keyboard, from the output of
@@ -115,10 +126,6 @@ mod tests {
     #[test]
     fn contradiction_is_uncertain() {
         assert_eq!(
-            lock_state("isKeyguardShowing=true\nmShowingDream=false mDreamingLockscreen=false\n"),
-            LockState::Uncertain
-        );
-        assert_eq!(
             lock_state("isKeyguardShowing=false\nmShowingDream=false mDreamingLockscreen=true\n"),
             LockState::Uncertain
         );
@@ -127,9 +134,21 @@ mod tests {
     }
 
     #[test]
-    fn one_key_alone_decides() {
+    fn only_a_hidden_keyguard_means_unlocked() {
+        // A locked phone with the screen on: the keyguard shows, nothing dreams.
+        assert_eq!(
+            lock_state("isKeyguardShowing=true\nmShowingDream=false mDreamingLockscreen=false\n"),
+            LockState::Locked
+        );
         assert_eq!(lock_state("    isKeyguardShowing=true\n"), LockState::Locked);
-        assert_eq!(lock_state("    mShowingDream=false mDreamingLockscreen=false\n"), LockState::Unlocked);
+        assert_eq!(lock_state("    isKeyguardShowing=false\n"), LockState::Unlocked);
+        assert_eq!(
+            lock_state("isKeyguardShowing=false\nmShowingDream=false mDreamingLockscreen=false\n"),
+            LockState::Unlocked
+        );
+        // A dreaming-lockscreen flag alone never unlocks, and never locks.
+        assert_eq!(lock_state("mShowingDream=false mDreamingLockscreen=false\n"), LockState::Uncertain);
+        assert_eq!(lock_state("mShowingDream=false mDreamingLockscreen=true\n"), LockState::Uncertain);
         assert_eq!(lock_state("isKeyguardShowing=maybe\n"), LockState::Uncertain);
     }
 
@@ -146,21 +165,37 @@ mod tests {
     }
 
     #[test]
-    fn focus_on_a_system_window_falls_back_to_the_focused_app() {
-        // Locked: NotificationShade has the focus, the app behind it is the focused app.
-        assert_eq!(focused_package(PIXEL_LOCKED).as_deref(), Some("com.android.chrome"));
+    fn focus_on_a_system_window_is_not_an_app() {
+        // Locked: NotificationShade has the focus. The app behind it (Chrome, the focused app)
+        // is not the one that gets input, so there is no package.
+        assert_eq!(focused_package(PIXEL_LOCKED), None);
+        let anr = "  mCurrentFocus=Window{9 u0 Application Not Responding: com.example.app}\n  mFocusedApp=ActivityRecord{1 u0 com.example.app/.Main t5}\n";
+        assert_eq!(focused_package(anr), None);
+        let keyguard =
+            "  mCurrentFocus=Window{9 u0 Keyguard}\n  mFocusedApp=ActivityRecord{1 u0 com.example.app/.Main t5}\n";
+        assert_eq!(focused_package(keyguard), None);
+    }
+
+    #[test]
+    fn a_missing_or_null_focus_falls_back_to_the_focused_app() {
         let dump = "  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{1 u0 com.example.app/.Main t5}\n";
+        assert_eq!(focused_package(dump).as_deref(), Some("com.example.app"));
+        let dump = "  mFocusedApp=ActivityRecord{1 u0 com.example.app/.Main t5}\n";
         assert_eq!(focused_package(dump).as_deref(), Some("com.example.app"));
     }
 
     #[test]
-    fn focused_package_reads_dialog_and_odd_windows() {
+    fn focused_package_reads_dialog_and_other_users() {
         let dialog = "  mCurrentFocus=Window{9 u0 com.google.android.permissioncontroller/com.android.permissioncontroller.permission.ui.GrantPermissionsActivity}\n";
         assert_eq!(focused_package(dialog).as_deref(), Some("com.google.android.permissioncontroller"));
-        let anr = "  mCurrentFocus=Window{9 u0 Application Not Responding: com.example.app}\n  mFocusedApp=null\n";
-        assert_eq!(focused_package(anr), None);
+        // A work profile or secondary user: u10, not u0.
+        let work = "  mCurrentFocus=Window{9 u10 com.example.work/com.example.work.Main}\n";
+        assert_eq!(focused_package(work).as_deref(), Some("com.example.work"));
+        let work_app = "  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{1 u10 com.example.work/.Main t5}\n";
+        assert_eq!(focused_package(work_app).as_deref(), Some("com.example.work"));
         assert_eq!(focused_package(""), None);
         assert_eq!(focused_package("  mCurrentFocus=null\n  mFocusedApp=null\n"), None);
+        assert_eq!(focused_package("  mCurrentFocus=Window{9 uX com.example.app/.Main}\n"), None);
     }
 
     #[test]

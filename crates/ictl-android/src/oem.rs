@@ -184,6 +184,29 @@ mod tests {
                 assert!(!d.hint_zh.is_ascii(), "{}/{}: hint_zh is Chinese", p.name, d.id);
             }
             assert!(!p.dialog_packages.is_empty() && !p.keyguard_packages.is_empty(), "{}", p.name);
+            let lists = [
+                ("dialog_packages", &p.dialog_packages),
+                ("install_confirm_packages", &p.install_confirm_packages),
+                ("launcher_packages", &p.launcher_packages),
+                ("keyguard_packages", &p.keyguard_packages),
+            ];
+            for (field, list) in lists {
+                let unique: BTreeSet<&str> = list.iter().map(String::as_str).collect();
+                assert_eq!(unique.len(), list.len(), "{}: {field} has no duplicates", p.name);
+                for pkg in list {
+                    // "android" is the framework's own package; every other id is dotted.
+                    let shape_ok = !pkg.is_empty()
+                        && pkg.chars().all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.'))
+                        && !pkg.starts_with('.')
+                        && !pkg.ends_with('.')
+                        && !pkg.contains("..");
+                    assert!(
+                        shape_ok && (pkg.contains('.') || pkg == "android"),
+                        "{}: {field}: bad package id {pkg:?}",
+                        p.name
+                    );
+                }
+            }
         }
     }
 

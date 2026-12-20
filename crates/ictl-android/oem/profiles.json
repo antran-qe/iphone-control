@@ -36,7 +36,8 @@
       "com.android.packageinstaller"
     ],
     "launcher_packages": [
-      "com.google.android.apps.nexuslauncher"
+      "com.google.android.apps.nexuslauncher",
+      "com.android.launcher3"
     ],
     "keyguard_packages": [
       "com.android.systemui"
