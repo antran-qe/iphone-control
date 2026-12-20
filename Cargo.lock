@@ -1617,6 +1617,7 @@ name = "ictl-android"
 version = "0.5.1"
 dependencies = [
  "ictl-l10n",
+ "ictl-types",
  "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
