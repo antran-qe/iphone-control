@@ -131,6 +131,9 @@ mod tests {
     const PIXEL_PORTRAIT_SIZE: &str = include_str!("../tests/fixtures/display/pixel-portrait-wm-size.txt");
     const PIXEL_PORTRAIT_DENSITY: &str = include_str!("../tests/fixtures/display/pixel-portrait-wm-density.txt");
     const PIXEL_PORTRAIT_DUMPSYS: &str = include_str!("../tests/fixtures/display/pixel-portrait-dumpsys-display.txt");
+    const PIXEL_LANDSCAPE_SIZE: &str = include_str!("../tests/fixtures/display/pixel-landscape-wm-size.txt");
+    const PIXEL_LANDSCAPE_DENSITY: &str = include_str!("../tests/fixtures/display/pixel-landscape-wm-density.txt");
+    const PIXEL_LANDSCAPE_DUMPSYS: &str = include_str!("../tests/fixtures/display/pixel-landscape-dumpsys-display.txt");
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 0.01
@@ -226,11 +229,35 @@ mod tests {
         assert_eq!(parse_rotation(EMU_PORTRAIT_DUMPSYS), Some(0));
         assert_eq!(parse_rotation(EMU_LANDSCAPE_DUMPSYS), Some(90));
         assert_eq!(parse_rotation(PIXEL_PORTRAIT_DUMPSYS), Some(0));
+        assert_eq!(parse_rotation(PIXEL_LANDSCAPE_DUMPSYS), Some(90));
         assert_eq!(parse_rotation("nothing here"), None);
         assert_eq!(
             parse_rotation("    mOverrideDisplayInfo=DisplayInfo{\"x\", displayId 0, rotation 7, state ON}\n"),
             None
         );
+    }
+
+    #[test]
+    fn pixel_landscape() {
+        // The real Pixel also prints the upright size while it lies on its side.
+        assert_eq!(PIXEL_LANDSCAPE_SIZE, PIXEL_PORTRAIT_SIZE);
+        let rotation = parse_rotation(PIXEL_LANDSCAPE_DUMPSYS).unwrap();
+        assert_eq!(rotation, 90);
+        let d = Display::parse(PIXEL_LANDSCAPE_SIZE, PIXEL_LANDSCAPE_DENSITY, rotation).unwrap();
+        assert_eq!(d.px, (2400, 1080));
+        let screen = d.screen();
+        assert!(close(screen.width, 914.29) && close(screen.height, 411.43), "{screen:?}");
+        assert_eq!(d.geometry().id, "2400x1080@420r90");
+    }
+
+    #[test]
+    fn override_size_and_rotation_together() {
+        let d = Display::parse(EMU_OVERRIDE_SIZE, EMU_OVERRIDE_DENSITY, 90).unwrap();
+        assert_eq!(d.px, (2000, 1080));
+        assert_eq!(d.screen(), ScreenSize { width: 2000.0 / 3.0, height: 360.0 });
+        assert_eq!(d.geometry().id, "2000x1080@480r90");
+        let d = Display::parse(EMU_OVERRIDE_SIZE, EMU_OVERRIDE_DENSITY, 270).unwrap();
+        assert_eq!(d.px, (2000, 1080));
     }
 
     /// The rotation of the built-in display (display 0) as the UI sees it, not the first
