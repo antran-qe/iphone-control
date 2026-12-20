@@ -55,6 +55,7 @@ iphone-control service restart
 
 | 变量 | 默认 | 含义 |
 |---|---|---|
+| `ICTL_PLATFORM` | `ios` | `daemon` 运行哪个守护进程：`ios` 控制 iPhone/iPad，`android` 控制安卓设备（模拟器或真机，经 adb）。别的值会让守护进程报错退出，不会悄悄当成 `ios` |
 | `IPHONE_UDID` | 自动选 | 固定控制哪台设备。不设时自动选：正在控制的那台一直用到它断开；运行中可以用 `select` 命令或 `iphone_select_device` 工具切换。设了就不能切换 |
 | `RESIGN_MIN_DAYS` | `2` | 描述文件剩余不到几天时重签（仅 WDA 设备） |
 | `RESIGN_CHECK_HOURS` | `6` | 每隔几小时检查一次；手机重新连上或切换设备后 1 分钟内也查一次（仅 WDA 设备） |
@@ -78,6 +79,7 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 | `ICTL_DDI_URL` | 开发者镜像的下载地址，默认社区维护的镜像仓库。iOS 17–18 的经典个性化镜像从同级的 `Xcode_iOS_DDI_Personalized` 下载 |
 | `ICTL_DDI_DIR` | 自己从 Xcode 提取的开发者镜像目录。设了就不下载，也不会删里面的文件；缺文件时报错说明缺哪个。iOS 17–18 要经典个性化镜像（`BuildManifest.plist`、`Image.dmg`、`Image.dmg.trustcache`）。不设时用数据目录下的 `ddi/` 缓存（iOS 17–18 是 `ddi/personalized/`），连续 3 次挂载失败后清掉重新下载 |
 | `ICTL_IOS_BACKEND` | iOS 27 及以上的手机怎么控制。`auto`（默认）和 `native`：原生，不用 WDA，经 HID 点按、无障碍服务读界面、剪贴板输入；`wda`：仍用 WDA。iOS 26 及以下总是用 WDA |
+| `ICTL_U2_SERVER_APK`、`ICTL_U2_TEST_APK` | 安卓守护进程装到设备上的 agent（appium-uiautomator2-server）的两个 APK：服务端和运行它的测试包。默认是数据根下的 `android-agent/v10.6.6/server.apk` 和 `test.apk` |
 | `ICTL_WDA_UNSIGNED` | 未签名 WDA 的路径。默认是数据目录的 `wda/WDA-unsigned.ipa`，第一次签名前下载。自己指定的路径不会下载 |
 | `SCREEN_W` / `SCREEN_H` | HID 后备路线换算坐标用的屏幕尺寸（点）：WDA 不可用、又没有这台设备的尺寸记录时才用，比如 WDA 从没连上过，或切到记录里没有尺寸的设备。不分设备，接多台时要小心 |
 | `ICTL_LOG` | 日志级别，例如 `info,ictl_wda::http=debug` 记录每个 WDA 请求的耗时 |

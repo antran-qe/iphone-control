@@ -55,6 +55,7 @@ iphone-control service restart
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `ICTL_PLATFORM` | `ios` | Which daemon `daemon` runs: `ios` controls an iPhone or iPad, `android` an Android device (an emulator or a phone, through adb). Any other value stops the daemon with an error instead of quietly taking it for `ios` |
 | `IPHONE_UDID` | automatic | Pin the device to control. Unset: the controlled device is kept until it disconnects, and you can switch with the `select` command or the `iphone_select_device` tool. When set, switching is refused |
 | `RESIGN_MIN_DAYS` | `2` | Re-sign when fewer days than this remain (WDA devices only) |
 | `RESIGN_CHECK_HOURS` | `6` | How often to check; it is also checked within a minute after the phone reconnects or you switch devices (WDA devices only) |
@@ -78,6 +79,7 @@ Notification variables: see [Notifications](./notifications).
 | `ICTL_DDI_URL` | Developer Disk Image download URL; the default is a community-maintained mirror. The classic personalized image for iOS 17–18 is downloaded from the sibling `Xcode_iOS_DDI_Personalized` directory |
 | `ICTL_DDI_DIR` | A Developer Disk Image directory you extracted from Xcode. The daemon doesn't download anything or delete its files, and the error names any missing file. iOS 17–18 take the classic personalized image (`BuildManifest.plist`, `Image.dmg`, `Image.dmg.trustcache`). When unset, the `ddi/` cache in the data directory is used (`ddi/personalized/` for iOS 17–18), and it is deleted and downloaded again after 3 failed mounts in a row |
 | `ICTL_IOS_BACKEND` | How phones on iOS 27 and later are driven. `auto` (the default) and `native`: natively, without WDA: HID for touches, the accessibility service to read the screen, the pasteboard to type. `wda`: still through WDA. iOS 26 and earlier always use WDA |
+| `ICTL_U2_SERVER_APK`, `ICTL_U2_TEST_APK` | The two APKs of the agent the Android daemon installs on the device (appium-uiautomator2-server): the server and the test package that runs it. Default: `android-agent/v10.6.6/server.apk` and `test.apk` in the data root |
 | `ICTL_WDA_UNSIGNED` | Path of the unsigned WDA. Default: `wda/WDA-unsigned.ipa` in the data directory, downloaded before the first signing. A path you set yourself is not downloaded |
 | `SCREEN_W` / `SCREEN_H` | Screen size in points for the HID fallback, used only while WDA is down and there is no record of this device's size: WDA has never connected, or you switched to a device without one. It applies to every device, so take care with several |
 | `ICTL_LOG` | Log filter, e.g. `info,ictl_wda::http=debug` logs every WDA request with its duration |

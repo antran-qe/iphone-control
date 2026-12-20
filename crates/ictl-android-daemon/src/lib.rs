@@ -1,0 +1,13 @@
+//! The Android daemon: the one process that holds the Android device, serving the same control socket as the iOS
+//! daemon (`ictl-daemon`), so the CLI, the MCP server and the control page talk to either the same way.
+//!
+//! `iphone-control daemon` runs this one when `ICTL_PLATFORM` is `android` (see `ictl_protocol::env::PLATFORM`).
+//! See section 5 of the Android spec.
+
+pub mod config;
+pub mod core;
+mod server;
+
+pub use config::Config;
+pub use core::Daemon;
+pub use server::run;

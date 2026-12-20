@@ -484,6 +484,28 @@ fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
     Ok(t.to_owned())
 }
 
+/// Which daemon `daemon` runs ([`ictl_daemon::protocol::env::PLATFORM`])
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Platform {
+    Ios,
+    Android,
+}
+
+/// The platform from its setting (unset or empty: iOS). Any other value is an error, never taken for iOS: a daemon
+/// started for the wrong platform would leave the device alone and say nothing
+fn platform(v: Option<&str>) -> Result<Platform, String> {
+    match v {
+        None | Some("ios") => Ok(Platform::Ios),
+        Some("android") => Ok(Platform::Android),
+        Some(v) => Err(ictl_l10n::trf!(
+            "{} 的值 {:?} 不对：只能是 ios 或 android",
+            "{} is {:?}: it can only be ios or android",
+            ictl_daemon::protocol::env::PLATFORM,
+            v
+        )),
+    }
+}
+
 /// `named`: the named instance this command is for ([`envfile::load_into_process`])
 async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
@@ -526,11 +548,19 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         ),
         Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
-        Command::Daemon => {
-            let mut cfg = ictl_daemon::Config::from_env(&cli.data_dir);
-            cfg.socket = cli.socket;
-            ictl_daemon::run(cfg).await
-        }
+        Command::Daemon => match platform(env_nonempty(ictl_daemon::protocol::env::PLATFORM).as_deref()) {
+            Ok(Platform::Android) => {
+                let mut cfg = ictl_android_daemon::Config::from_env(&cli.data_dir);
+                cfg.socket = cli.socket;
+                ictl_android_daemon::run(cfg).await
+            }
+            Ok(Platform::Ios) => {
+                let mut cfg = ictl_daemon::Config::from_env(&cli.data_dir);
+                cfg.socket = cli.socket;
+                ictl_daemon::run(cfg).await
+            }
+            Err(e) => anyhow::bail!("{e}"),
+        },
         Command::Mcp { url: Some(url), ca, .. } => mcp_bridge::run(&url, ca.as_deref()).await,
         Command::Mcp { url: None, task_token_file, .. } => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
@@ -710,6 +740,18 @@ mod tests {
             stdout.contains("running 1 test") && stdout.contains("1 passed; 0 failed"),
             "{test_name} did not run exactly 1 passing test with envs={envs:?}:\nstdout: {stdout}\nstderr: {stderr}"
         );
+    }
+
+    /// `daemon` runs the iOS daemon unless asked for the Android one; a value it doesn't know stops it instead of
+    /// running the iOS daemon by mistake
+    #[test]
+    fn daemon_platform_value_is_checked() {
+        use super::{Platform, platform};
+        assert_eq!(platform(None), Ok(Platform::Ios));
+        assert_eq!(platform(Some("ios")), Ok(Platform::Ios));
+        assert_eq!(platform(Some("android")), Ok(Platform::Android));
+        let e = ictl_l10n::with_lang(ictl_l10n::Lang::En, || platform(Some("x"))).unwrap_err();
+        assert!(e.contains(ictl_daemon::protocol::env::PLATFORM) && e.contains("\"x\""), "{e}");
     }
 
     #[test]
