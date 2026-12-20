@@ -282,9 +282,10 @@ impl Daemon {
                 text::type_text(g, text, submit, &mut outcome.field_verified).await
             }
             Request::ReplaceText { ref text, submit } => {
-                text::replace_text(g, text, submit).await.map(|(t, delivery)| {
+                text::replace_text(g, text, submit).await.map(|(t, delivery, verified)| {
                     outcome.delivery = Some(delivery);
-                    outcome.field_verified = Some(true);
+                    // a password field is written without being read back (ruling R22)
+                    outcome.field_verified = Some(verified);
                     t
                 })
             }

@@ -2,7 +2,7 @@
 //! ([`ictl_android::fake::FakeDevice`]): the agent's `setText` first, `input text` only when the agent took nothing, a
 //! field read back before Return
 
-use ictl_android::ops::FocusedField;
+use ictl_android::ops::{AndroidOps as _, FocusedField};
 use ictl_behavior::{Failure, LockCheck};
 use ictl_protocol::{ActionFailure, Delivery, FailureStage, Outcome, Request, Response};
 
@@ -16,8 +16,6 @@ const NOT_ASCII: &str =
 /// The iOS daemon's words (`finish_wda_type`)
 const UNVERIFIED: &str = " (field contents could not be verified; inspect the screen)";
 const PASSWORD_HOLDS_TEXT: &str = "The password field already has text and can't be added to; use replace to retype it";
-/// The iOS daemon's words (`wda_replace`)
-const REPLACE_PASSWORD: &str = "The focused field is a password field: it can't be read back, so nothing was replaced";
 const ENTER: &str = "key(66)";
 const SENT: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sent, stage: FailureStage::Send });
 const READBACK: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sent, stage: FailureStage::Readback });
@@ -219,10 +217,6 @@ async fn replace_with_the_same_text_sends_nothing() {
 
 #[tokio::test]
 async fn replace_refuses_what_is_not_a_text_field() {
-    let r = rig(device().with_focused([field("SecureTextField", "")])).await;
-    let (message, failure) = error(call(&r, replace("s3cret", false)).await);
-    assert_eq!((message.as_str(), failure), (REPLACE_PASSWORD, PREFLIGHT));
-
     let r = rig(device().with_focused([field("Button", "OK")])).await;
     let (message, failure) = error(call(&r, replace("x", false)).await);
     assert_eq!(
@@ -237,6 +231,50 @@ async fn replace_refuses_what_is_not_a_text_field() {
         ("No keyboard on screen; tap the field you want to replace first", PREFLIGHT)
     );
     assert!(r.ops().await.is_empty());
+}
+
+/// Whether the device's focused field was read only once: the next read gives the marker queued after the first
+async fn read_once(r: &Rig) -> bool {
+    let mut g = r.d.inner.lock().await;
+    let next = g.surface().expect("a device").fake().focused_field().await.unwrap();
+    next.is_some_and(|f| f.id == "marker")
+}
+
+fn marker() -> Option<FocusedField> {
+    Some(FocusedField { id: "marker".into(), kind: "TextField".into(), text: String::new() })
+}
+
+/// Ruling R22: a password field (which reads as its mask) is replaced whole, and never read back
+#[tokio::test]
+async fn secure_replace_writes_without_readback() {
+    let r = rig(device().with_focused([field("SecureTextField", "•••"), marker()])).await;
+    let (text, outcome) = done(call(&r, replace("s3cret", false)).await);
+    assert_eq!(text, format!("Replaced the field with 6 characters{UNVERIFIED}"));
+    assert_eq!((outcome.field_verified, outcome.delivery), (Some(false), Some(Delivery::Sent)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#]);
+    assert!(read_once(&r).await, "no element read after the write");
+}
+
+#[tokio::test]
+async fn secure_replace_submit_presses_return() {
+    let r = rig(device().with_focused([field("SecureTextField", ""), marker()])).await;
+    let (text, outcome) = done(call(&r, replace("s3cret", true)).await);
+    assert_eq!(text, format!("Replaced the field with 6 characters{UNVERIFIED} and pressed Return"));
+    assert_eq!((outcome.field_verified, outcome.delivery), (Some(false), Some(Delivery::Sent)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#, ENTER]);
+    assert!(read_once(&r).await, "no element read after the write");
+
+    // Return that fails after the write: sent, and the password isn't in the answer
+    let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "agent went away");
+    let r = rig(device().with_focused([field("SecureTextField", "")]).fail_op("key", lost)).await;
+    let (message, failure) = error(call(&r, replace("s3cret", true)).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        (
+            "Replaced the field with 6 characters (field contents could not be verified; inspect the screen), pressing Return failed: agent went away",
+            SENT
+        )
+    );
 }
 
 /// A replacement that may have landed is never sent again, and the answer says to look

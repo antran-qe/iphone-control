@@ -222,19 +222,15 @@ fn mismatch_message(before: Option<&str>, now: &str, text: &str, submit: bool) -
 
 /// Replaces the text of the focused field (empty `text` empties it) with the agent's `setText`, reads it back up to
 /// [`READBACK_TRIES`] times, and presses Return only once it holds exactly `text`. A field that already holds it is
-/// sent nothing (`Delivery::NotSent` unless Return is pressed). A password field can't be read back and is refused.
-/// The iOS daemon's `wda_replace`, its words, without the repair of dropped keys: `setText` writes the whole text
-pub(crate) async fn replace_text(g: &mut Inner, text: &str, submit: bool) -> Result<(String, Delivery), Failure> {
+/// sent nothing (`Delivery::NotSent` unless Return is pressed). A password field is written without being read back
+/// ([`replace_secure`]). Returns the text, the delivery, and whether the field was seen to hold `text`. The iOS
+/// daemon's `wda_replace`, its words, without the repair of dropped keys: `setText` writes the whole text
+pub(crate) async fn replace_text(g: &mut Inner, text: &str, submit: bool) -> Result<(String, Delivery, bool), Failure> {
     ensure_unlocked(g).await?;
     let dev = device(g)?;
     let field = match dev.focused_field().await.map_err(|f| Failure::preflight(f.message))? {
         Some(f) if REPLACEABLE.contains(&f.kind.as_str()) => f,
-        Some(f) if f.kind == SECURE => {
-            return Err(Failure::preflight(ictl_l10n::tr!(
-                "获得焦点的是密码框，读不出内容、核对不了，没有替换",
-                "The focused field is a password field: it can't be read back, so nothing was replaced"
-            )));
-        }
+        Some(f) if f.kind == SECURE => return replace_secure(dev, &f, text, submit).await,
         Some(f) => {
             return Err(Failure::preflight(ictl_l10n::trf!(
                 "获得焦点的是 {}，不是普通输入框，没有替换",
@@ -311,7 +307,48 @@ pub(crate) async fn replace_text(g: &mut Inner, text: &str, submit: bool) -> Res
         })?;
     }
     let delivery = if old != text || submit { Delivery::Sent } else { Delivery::NotSent };
-    Ok((replaced(text, submit), delivery))
+    Ok((replaced(text, submit, ""), delivery, true))
+}
+
+/// Ruling R22: a password field replaced. The agent's `setText` writes the whole text, so the old one (which reads as
+/// its mask) isn't needed; the field can't be read back, so nothing is checked and the answer says so. Return right
+/// after the write. The password is never echoed in the answer
+async fn replace_secure(
+    dev: &mut Dev,
+    field: &FocusedField,
+    text: &str,
+    submit: bool,
+) -> Result<(String, Delivery, bool), Failure> {
+    let not_submitted = if submit { ictl_l10n::tr!("，没有按回车", ", Return not pressed") } else { "" };
+    dev.set_text(&field.id, text, true).await.map_err(|e| {
+        if e.action.is_some_and(|a| a.delivery == Delivery::NotSent) {
+            return e;
+        }
+        may_have_landed(e, |e| {
+            ictl_l10n::trf!(
+                "替换文字失败（{e}）{not_submitted}；输入框可能已经改了，截图确认",
+                "Replacing the text failed ({e}){not_submitted}; the field may have changed, check with a screenshot"
+            )
+        })
+    })?;
+    let note = ictl_l10n::tr!(
+        "(无法读回输入框，请查看屏幕确认)",
+        " (field contents could not be verified; inspect the screen)"
+    );
+    if submit {
+        let n = text.chars().count();
+        dev.key(ENTER).await.map_err(|e| {
+            Failure::action(
+                Delivery::Sent,
+                FailureStage::Send,
+                ictl_l10n::trf!(
+                    "已替换为 {n} 个字符{note}，按回车失败：{e}",
+                    "Replaced the field with {n} characters{note}, pressing Return failed: {e}"
+                ),
+            )
+        })?;
+    }
+    Ok((replaced(text, submit, note), Delivery::Sent, false))
 }
 
 /// The field couldn't be read back after a replacement (iOS words)
@@ -322,16 +359,16 @@ fn unread(gone: &str, e: &str, not_submitted: &str) -> Failure {
     ))
 }
 
-/// What a replacement that went through says: the iOS daemon's `replaced`, its words (no note: nothing is repaired)
-fn replaced(text: &str, submit: bool) -> String {
+/// What a replacement that went through says. Copy of the iOS daemon's `replaced`, its words
+fn replaced(text: &str, submit: bool, note: &str) -> String {
     let n = text.chars().count();
     match (n, submit) {
-        (0, true) => ictl_l10n::tr!("已清空输入框，并按了回车", "Emptied the field and pressed Return").into(),
-        (0, false) => ictl_l10n::tr!("已清空输入框", "Emptied the field").into(),
+        (0, true) => ictl_l10n::trf!("已清空输入框{note}，并按了回车", "Emptied the field{note} and pressed Return"),
+        (0, false) => ictl_l10n::trf!("已清空输入框{note}", "Emptied the field{note}"),
         (_, true) => ictl_l10n::trf!(
-            "已替换为 {n} 个字符，并按了回车",
-            "Replaced the field with {n} characters and pressed Return"
+            "已替换为 {n} 个字符{note}，并按了回车",
+            "Replaced the field with {n} characters{note} and pressed Return"
         ),
-        (_, false) => ictl_l10n::trf!("已替换为 {n} 个字符", "Replaced the field with {n} characters"),
+        (_, false) => ictl_l10n::trf!("已替换为 {n} 个字符{note}", "Replaced the field with {n} characters{note}"),
     }
 }
