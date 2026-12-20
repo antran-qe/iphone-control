@@ -1,0 +1,30 @@
+name: iOS boundary
+
+# Android 的改动不能动 iOS 的代码路径（spec 5.0）。单独成一个工作流，
+# 这样加/去 ios-change 标签只重跑这一个检查，不用重跑整个 CI。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  ios-paths-unchanged:
+    # 有意改 iOS 路径的 PR（从上游拉更新，或属于 spec 5.0 的唯一例外）打 ios-change 标签后跳过
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'ios-change') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: iOS paths are unchanged against the base branch
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          paths="crates/ictl-daemon crates/ictl-device crates/ictl-wda crates/ictl-ax crates/ictl-sign crates/ictl-unlock crates/ictl-webinspector crates/ictl-video"
+          if ! git diff --quiet "$BASE"...HEAD -- $paths; then
+            git diff --stat "$BASE"...HEAD -- $paths
+            echo "::error::This pull request changes iOS paths (see the list above). If that is intended, add the ios-change label."
+            exit 1
+          fi

@@ -1613,6 +1613,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-android"
+version = "0.5.1"
+dependencies = [
+ "base64 0.23.1",
+ "ictl-behavior",
+ "ictl-l10n",
+ "ictl-protocol",
+ "ictl-types",
+ "ictl-ui",
+ "quick-xml",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "ictl-ax"
 version = "0.5.1"
 dependencies = [
@@ -1622,6 +1641,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ictl-behavior"
+version = "0.5.1"
+dependencies = [
+ "ictl-imaging",
+ "ictl-l10n",
+ "ictl-protocol",
+ "ictl-ui",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

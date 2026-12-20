@@ -1,0 +1,256 @@
+//! The client of the UiAutomator2 agent (appium-uiautomator2-server v10.6.6) on the device.
+//!
+//! The agent listens on the device's port 6790. Each request opens its own adb stream to that
+//! port ([`Adb::open`] with `tcp:6790`) and closes it with the answer, so no host port is
+//! forwarded and no connection state outlives a call.
+//!
+//! No call is ever retried, here or by reconnecting: a tap that timed out may have landed, and
+//! a second one would be a double tap. [`U2Error::delivery`] tells the caller what it may assume.
+
+use crate::adb::Adb;
+use crate::http::{self, HttpError};
+use base64::Engine;
+use ictl_protocol::Delivery;
+use serde_json::{Value, json};
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::time::timeout_at;
+
+/// The adb service that reaches the agent's port on the device.
+const AGENT_SERVICE: &str = "tcp:6790";
+/// What [`U2Client::new_session`] sets right after the session opens: reads must not wait for
+/// the UI to go idle (an animated screen never does), and other windows (keyboard, dialogs,
+/// system bars) are part of the tree.
+const SESSION_SETTINGS: &str = r#"{"waitForIdleTimeout":0,"waitForSelectorTimeout":0,"enableMultiWindows":true}"#;
+/// How much of an answer an error message quotes.
+const MAX_MESSAGE: usize = 500;
+
+/// Why a call to the agent did not work.
+#[derive(Debug, thiserror::Error)]
+pub enum U2Error {
+    /// The agent answered with an error status, or with something that is not its JSON.
+    #[error("{}", ictl_l10n::trf!("UiAutomator2 返回 {0}：{1}", "UiAutomator2 answered {0}: {1}", .status, .message))]
+    Agent { status: u16, message: String },
+    #[error("UiAutomator2: {0}")]
+    Transport(HttpError),
+    /// A call that needs a session came before [`U2Client::new_session`]; nothing was sent.
+    #[error("{}", ictl_l10n::tr!("UiAutomator2 还没有会话", "There is no UiAutomator2 session yet"))]
+    NoSession,
+}
+
+impl U2Error {
+    /// Whether the request may have reached the agent. An answer from the agent, even an error,
+    /// says nothing certain about an input it carried, so it is [`Delivery::Unknown`].
+    pub fn delivery(&self) -> Delivery {
+        match self {
+            U2Error::Transport(HttpError::Connect(_) | HttpError::NotSent(_)) | U2Error::NoSession => Delivery::NotSent,
+            U2Error::Transport(HttpError::Sent(_)) => Delivery::Sent,
+            U2Error::Agent { .. } => Delivery::Unknown,
+        }
+    }
+}
+
+/// The agent on one device, reached through the adb server.
+///
+/// Each call opens its own stream to the agent and is bounded by a timeout, from opening the
+/// stream to the end of the answer, so no call waits forever.
+#[derive(Debug)]
+pub struct U2Client {
+    adb: Adb,
+    serial: String,
+    /// The id from [`U2Client::new_session`], used by every call under `/session/<id>`.
+    session: Mutex<Option<String>>,
+    timeouts: Timeouts,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    /// `/status`: the agent answers it without touching the UI.
+    status: Duration,
+    /// Opening a session: the first one after the agent starts connects to UiAutomation.
+    session: Duration,
+    /// Everything else, except `source`, whose timeout is the caller's. A swipe adds its length.
+    call: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self { status: Duration::from_secs(5), session: Duration::from_secs(30), call: Duration::from_secs(10) }
+    }
+}
+
+impl U2Client {
+    pub fn new(adb: Adb, serial: String) -> Self {
+        Self { adb, serial, session: Mutex::new(None), timeouts: Timeouts::default() }
+    }
+
+    /// Whether the agent says it is ready. A ready agent may still fail to read the UI: this is
+    /// not a liveness check on its own.
+    pub async fn status(&self) -> Result<bool, U2Error> {
+        let (status, answer) = self.call("GET", "/status", None, self.timeouts.status).await?;
+        match &answer["value"]["ready"] {
+            Value::Bool(ready) => Ok(*ready),
+            Value::String(ready) => Ok(ready == "true"),
+            _ => Err(unexpected(status, "no `ready` in /status", &answer)),
+        }
+    }
+
+    /// Open a session, keep its id for the calls that follow, and apply the session settings
+    /// (no idle waits, every window in the tree). A session opened earlier is replaced. When the
+    /// settings fail, the new session is kept and the error returned; neither step is retried.
+    pub async fn new_session(&self) -> Result<(), U2Error> {
+        let body = json!({"capabilities": {"alwaysMatch": {}, "firstMatch": [{}]}});
+        let (status, answer) = self.call("POST", "/session", Some(&body), self.timeouts.session).await?;
+        let id = answer["sessionId"]
+            .as_str()
+            .or_else(|| answer["value"]["sessionId"].as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| unexpected(status, "no sessionId in the new session", &answer))?;
+        *self.session.lock().expect("session lock") = Some(id.to_string());
+        let settings: Value = serde_json::from_str(SESSION_SETTINGS).expect("valid JSON");
+        self.settings(&settings).await
+    }
+
+    /// Change the agent's settings (`waitForIdleTimeout`, `enableMultiWindows`, ...).
+    pub async fn settings(&self, settings: &Value) -> Result<(), U2Error> {
+        let path = self.session_path("/appium/settings")?;
+        self.call("POST", &path, Some(&json!({"settings": settings})), self.timeouts.call).await?;
+        Ok(())
+    }
+
+    /// The UI tree as uiautomator XML, every window included.
+    pub async fn source(&self, timeout: Duration) -> Result<String, U2Error> {
+        let path = self.session_path("/source")?;
+        let (status, answer) = self.call("GET", &path, None, timeout).await?;
+        match answer["value"].as_str() {
+            Some(xml) => Ok(xml.to_string()),
+            None => Err(unexpected(status, "no XML in /source", &answer)),
+        }
+    }
+
+    /// The screen as PNG.
+    pub async fn screenshot(&self) -> Result<Vec<u8>, U2Error> {
+        let path = self.session_path("/screenshot")?;
+        let (status, answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        let Some(encoded) = answer["value"].as_str() else {
+            return Err(unexpected(status, "no image in /screenshot", &answer));
+        };
+        let encoded: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| U2Error::Agent { status, message: format!("screenshot is not base64: {e}") })
+    }
+
+    /// Touch down at a point in pixels and lift 50 ms later: one request, never repeated.
+    pub async fn tap(&self, x_px: i32, y_px: i32) -> Result<(), U2Error> {
+        self.actions(
+            json!([
+                {"type": "pointerMove", "duration": 0, "x": x_px, "y": y_px},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pause", "duration": 50},
+                {"type": "pointerUp", "button": 0},
+            ]),
+            self.timeouts.call,
+        )
+        .await
+    }
+
+    /// Touch down at `from_px`, move to `to_px` over `ms` milliseconds, lift: one request, never
+    /// repeated.
+    pub async fn swipe(&self, from_px: (i32, i32), to_px: (i32, i32), ms: u64) -> Result<(), U2Error> {
+        self.actions(
+            json!([
+                {"type": "pointerMove", "duration": 0, "x": from_px.0, "y": from_px.1},
+                {"type": "pointerDown", "button": 0},
+                {"type": "pointerMove", "duration": ms, "x": to_px.0, "y": to_px.1},
+                {"type": "pointerUp", "button": 0},
+            ]),
+            self.timeouts.call.saturating_add(Duration::from_millis(ms)),
+        )
+        .await
+    }
+
+    /// What the agent knows of the device (`apiVersion`, `displayDensity`, `realDisplaySize`, ...).
+    pub async fn device_info(&self) -> Result<Value, U2Error> {
+        let path = self.session_path("/appium/device/info")?;
+        let (_, mut answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        Ok(answer["value"].take())
+    }
+
+    /// One W3C pointer action sequence for a single touch pointer.
+    async fn actions(&self, actions: Value, timeout: Duration) -> Result<(), U2Error> {
+        let path = self.session_path("/actions")?;
+        let body = json!({"actions": [{
+            "type": "pointer",
+            "id": "finger1",
+            "parameters": {"pointerType": "touch"},
+            "actions": actions,
+        }]});
+        self.call("POST", &path, Some(&body), timeout).await?;
+        Ok(())
+    }
+
+    /// `/session/<id><tail>`, or [`U2Error::NoSession`] before a session is open.
+    fn session_path(&self, tail: &str) -> Result<String, U2Error> {
+        match self.session.lock().expect("session lock").as_deref() {
+            Some(id) => Ok(format!("/session/{id}{tail}")),
+            None => Err(U2Error::NoSession),
+        }
+    }
+
+    /// Open a stream to the agent, send one request and read the answer, all within `timeout`.
+    /// A success status gives the answer's JSON; any other is [`U2Error::Agent`]. Never retried.
+    async fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(u16, Value), U2Error> {
+        let deadline = http::deadline_after(timeout);
+        let stream = match timeout_at(deadline, self.adb.open(&self.serial, AGENT_SERVICE)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => return Err(U2Error::Transport(HttpError::Connect(e.to_string()))),
+            Err(_) => {
+                return Err(U2Error::Transport(HttpError::Connect(ictl_l10n::trf!(
+                    "{0:?} 内没能打开到 {1} 的 {2} 流",
+                    "no {2} stream to {1} within {0:?}",
+                    timeout,
+                    self.serial,
+                    AGENT_SERVICE
+                ))));
+            }
+        };
+        let (status, raw) =
+            http::request_until(stream, method, path, body, deadline, timeout).await.map_err(U2Error::Transport)?;
+        let Ok(answer) = serde_json::from_slice::<Value>(&raw) else {
+            return Err(U2Error::Agent { status, message: clip(&String::from_utf8_lossy(&raw)) });
+        };
+        if !(200..300).contains(&status) {
+            let value = &answer["value"];
+            let message = [&value["message"], &value["error"]]
+                .into_iter()
+                .find_map(|m| m.as_str().filter(|m| !m.is_empty()))
+                .map(clip)
+                .unwrap_or_else(|| clip(&answer.to_string()));
+            return Err(U2Error::Agent { status, message });
+        }
+        Ok((status, answer))
+    }
+}
+
+/// An answer with a success status that lacks what the call needs.
+fn unexpected(status: u16, what: &str, answer: &Value) -> U2Error {
+    U2Error::Agent { status, message: format!("{what}: {}", clip(&answer.to_string())) }
+}
+
+/// At most [`MAX_MESSAGE`] characters of `text`.
+fn clip(text: &str) -> String {
+    match text.char_indices().nth(MAX_MESSAGE) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

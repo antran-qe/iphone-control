@@ -107,6 +107,20 @@ Notes:
    ```
 3. **Scrub it:** names, phone numbers, email addresses, locations, notification contents, the device name. Check with `grep -o 'label="[^"]*"' fixture.xml | sort -u`.
 
+### Android devices (`ictl-android`)
+
+The Android tests that need a device or emulator are `#[ignore]` and read their device from environment variables; the UiAutomator2 agent's two APKs (v10.6.6) are not in the repository. With an unlocked device listed by `adb devices`:
+
+```bash
+export ICTL_U2_SERVER_APK=<path>/appium-uiautomator2-server-v10.6.6.apk
+export ICTL_U2_TEST_APK=<path>/appium-uiautomator2-server-debug-androidTest.apk
+ICTL_ANDROID_SERIAL=<serial> cargo test -p ictl-android -- --ignored --nocapture
+# the shared loops end to end: open Settings first; prints each step and its time
+cargo run -p ictl-android --example probe -- --serial <serial> --tap "Network & internet"
+```
+
+`install_on_emulator` uninstalls and reinstalls the agent, so it runs only on an emulator: with a phone's serial it prints a note and passes without touching the phone. The agent test and `probe` install the agent when the device lacks it and stop it again at the end. Give `--tap` the text the device shows (it follows the device's language).
+
 ## Rules of thumb
 
 - **Pin exact versions** (`=x.y.z`) and keep `Cargo.lock` committed; upgrade dependencies in separate commits ([D9](docs/decisions.md)).
@@ -116,6 +130,13 @@ Notes:
 - Comments explain *why*, especially device quirks; put measured numbers next to timeouts and thresholds.
 - **Errors:** the daemon returns `crate::error::Result` (`ictl_daemon::error::Error`): WDA's, the device's and unlocking's errors pass through `?` as they are, the daemon's own messages are `Error::Msg`; small pure helpers may keep `Result<_, String>`. The caller gets the text in its language, so word messages for it. The CLI uses `anyhow` (with context for people reading it), the control page's JSON carries a `message` string. New facts a client acts on go into a structured field (`Outcome`, `Data`, `retry_as_gesture`), never into wording it has to match.
 - **Environment variables** are listed in one place, `crates/ictl-protocol/src/env.rs`: add a new one there (an `IPHONE_CONTROL_…` name, with its kind) and read it through the constant. Its tests fail when code uses a name that isn't there, or when a setting is missing from the configuration page (both languages) or `packaging/env.example`. Don't rename existing ones: they are in people's settings files.
+
+## ictl-behavior and the iOS originals
+
+`crates/ictl-behavior` is a copy, made for the Android daemon, of the iOS daemon's pure decision functions (selector, settle, notes, wait, scroll, target). The iOS daemon does not use it. [`crates/ictl-behavior/ios-sources.json`](crates/ictl-behavior/ios-sources.json) records a hash of each original.
+
+- **When CI or `python3 tests/check_behavior_sync.py` reports `CHANGED` or `MISSING`:** read the diff of the original under `crates/ictl-daemon`. If a behaviour rule changed, port it to `ictl-behavior`. Then run `python3 tests/check_behavior_sync.py --update` and commit the manifest. In CI this check only warns; `--strict` makes it exit 1.
+- **Android changes must not touch the iOS paths:** `crates/ictl-daemon`, `ictl-device`, `ictl-wda`, `ictl-ax`, `ictl-sign`, `ictl-unlock`, `ictl-webinspector` and `ictl-video`. The `iOS boundary` workflow fails a pull request that changes them. A pull request that has to (pulling an update from upstream, or the one exception in section 5.0 of the [Android design](docs/superpowers/specs/2026-12-19-android-support-design.md)) gets the `ios-change` label, which skips that check. State the reason in the pull request.
 
 ## Required tests
 
