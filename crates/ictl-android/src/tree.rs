@@ -80,11 +80,14 @@ pub struct MapCtx<'a> {
 }
 
 /// The dump as an `ictl_ui` source: one `Application` root the size of the screen, and under it
-/// one node per window in stacking order (see the module docs).
+/// one node per window in stacking order (see the module docs). Its `app_bundle` is the package
+/// of the app window (the lowest that covers the screen), `None` when there is none: a tap from a
+/// cached tree compares it with the app that has the focus now.
 pub fn to_source(xml: &str, ctx: &MapCtx) -> Result<Source, String> {
     let screen = ctx.display.screen();
     // The dump is top first: reversed, each group is bottom first, and the sort is stable.
     let mut app_seen = false;
+    let mut app_bundle = None;
     let mut windows: Vec<(Stack, Node)> = parse_hierarchy(xml)?
         .iter()
         .rev()
@@ -96,6 +99,7 @@ pub fn to_source(xml: &str, ctx: &MapCtx) -> Result<Source, String> {
                     // The lowest is the app whatever it says it is. One above it hides the app
                     // whatever it says it is: a dialog by its signals, else a popover.
                     let kind = if !app_seen {
+                        app_bundle = Some(w.package.trim().to_owned()).filter(|p| !p.is_empty());
                         Kind::App
                     } else if dialog {
                         Kind::Alert
@@ -120,7 +124,7 @@ pub fn to_source(xml: &str, ctx: &MapCtx) -> Result<Source, String> {
         children: windows.into_iter().map(|(_, n)| n).collect(),
         ..Node::default()
     };
-    Ok(Source { roots: vec![app], ..Source::default() })
+    Ok(Source { roots: vec![app], app_bundle, ..Source::default() })
 }
 
 /// [`to_source`], then [`Tree::of`]. uiautomator gives coordinates in the current orientation,

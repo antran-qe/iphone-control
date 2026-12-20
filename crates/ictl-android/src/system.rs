@@ -5,6 +5,18 @@
 
 const KEYGUARD_KEY: &str = "isKeyguardShowing=";
 const DREAMING_LOCKSCREEN_KEY: &str = "mDreamingLockscreen=";
+const SYSTEM_UI: &str = "com.android.systemui";
+/// Titles of SystemUI's own windows, as the start of the title (`NavigationBar0` is display 0's,
+/// `ScreenDecorOverlayBottom` the bottom one).
+const SYSTEM_UI_WINDOWS: [&str; 7] = [
+    "NotificationShade",
+    "StatusBar",
+    "Keyguard",
+    "NavigationBar",
+    "ScreenDecorOverlay",
+    "VolumeDialog",
+    "ShadeWindow",
+];
 
 /// Whether the lock screen is in the way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +109,29 @@ pub fn focused_package(dumpsys_window: &str) -> Option<String> {
         None => title_after(dumpsys_window, "mFocusedApp=")?,
     };
     package_of(title?).map(str::to_string)
+}
+
+/// Who has the input focus, from the output of `dumpsys window`: an app's package, or the owner
+/// of a window that is not an app's; never `None` while a window has the focus.
+///
+/// Unlike [`focused_package`], a focused window that is not an app names its owner: SystemUI's
+/// windows (`NotificationShade`, `StatusBar`, `Keyguard`, ...) are `com.android.systemui`, any
+/// other title (an ANR dialog, a popup) is the title itself, and a focused window whose title
+/// cannot be read is the whole value of the line. Only when `mCurrentFocus` is `null` or missing
+/// does it fall back to the app in `mFocusedApp=`; `None` when that is unknown too.
+pub fn focus_owner(dumpsys_window: &str) -> Option<String> {
+    let Some(title) = title_after(dumpsys_window, "mCurrentFocus=") else {
+        return title_after(dumpsys_window, "mFocusedApp=")?.and_then(package_of).map(str::to_string);
+    };
+    let Some(title) = title else {
+        let line = dumpsys_window.lines().map(str::trim_start).find_map(|l| l.strip_prefix("mCurrentFocus="))?;
+        return Some(line.trim().to_string());
+    };
+    if let Some(pkg) = package_of(title) {
+        return Some(pkg.to_string());
+    }
+    let system_ui = SYSTEM_UI_WINDOWS.iter().any(|prefix| title.starts_with(prefix));
+    Some(if system_ui { SYSTEM_UI } else { title }.to_string())
 }
 
 /// The package of the current keyboard, from the output of
@@ -203,6 +238,44 @@ mod tests {
         assert_eq!(focused_package(""), None);
         assert_eq!(focused_package("  mCurrentFocus=null\n  mFocusedApp=null\n"), None);
         assert_eq!(focused_package("  mCurrentFocus=Window{9 uX com.example.app/.Main}\n"), None);
+    }
+
+    #[test]
+    fn focus_owner_from_fixtures() {
+        // Locked: the shade has the focus, and SystemUI owns it; the app behind it does not count.
+        assert_eq!(focus_owner(PIXEL_LOCKED).as_deref(), Some("com.android.systemui"));
+        assert_eq!(focus_owner(PIXEL_UNLOCKED).as_deref(), Some("com.android.settings"));
+        assert_eq!(focus_owner(EMULATOR_UNLOCKED).as_deref(), Some("com.android.settings"));
+    }
+
+    #[test]
+    fn focus_on_a_system_window_has_an_owner() {
+        let app = "  mFocusedApp=ActivityRecord{1 u0 com.example.app/.Main t5}\n";
+        let focus = |title: &str| focus_owner(&format!("  mCurrentFocus=Window{{9 u0 {title}}}\n{app}"));
+        for systemui in ["NotificationShade", "StatusBar", "Keyguard", "NavigationBar0", "ScreenDecorOverlay"] {
+            assert_eq!(focus(systemui).as_deref(), Some("com.android.systemui"), "{systemui}");
+        }
+        // Any other title that is not a package is named as it is, never the app behind it.
+        assert_eq!(
+            focus("Application Not Responding: com.example.app").as_deref(),
+            Some("Application Not Responding: com.example.app")
+        );
+        assert_eq!(focus("PopupWindow:6b7a2f").as_deref(), Some("PopupWindow:6b7a2f"));
+        assert_eq!(focus("com.example.other/.Dialog").as_deref(), Some("com.example.other"));
+        // A focused window whose title cannot be read is still not unknown.
+        let odd = format!("  mCurrentFocus=Window{{9 uX com.example.app/.Main}}\n{app}");
+        assert_eq!(focus_owner(&odd).as_deref(), Some("Window{9 uX com.example.app/.Main}"));
+    }
+
+    #[test]
+    fn focus_owner_falls_back_to_the_focused_app_only_without_a_focused_window() {
+        let dump = "  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{1 u10 com.example.work/.Main t5}\n";
+        assert_eq!(focus_owner(dump).as_deref(), Some("com.example.work"));
+        let dump = "  mFocusedApp=ActivityRecord{1 u0 com.example.app/.Main t5}\n";
+        assert_eq!(focus_owner(dump).as_deref(), Some("com.example.app"));
+        assert_eq!(focus_owner("  mCurrentFocus=null\n  mFocusedApp=null\n"), None);
+        assert_eq!(focus_owner("  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{1 uX x/.Main t5}\n"), None);
+        assert_eq!(focus_owner(""), None);
     }
 
     #[test]

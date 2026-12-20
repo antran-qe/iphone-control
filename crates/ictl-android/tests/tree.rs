@@ -986,3 +986,19 @@ fn hierarchy_keeps_the_android_fields() {
     assert_eq!(field.bounds_px, [126, 142, 933, 331]);
     assert!(field.focused && field.clickable && !field.password && !field.scrollable);
 }
+
+/// The app is the lowest window that covers the screen: its package is the tree's app, which a
+/// tap from a cached tree checks against the app that has the focus now.
+#[test]
+fn the_app_window_names_the_app() {
+    assert_eq!(fixture_source("settings-home").app_bundle.as_deref(), Some("com.android.settings"));
+    assert_eq!(fixture_tree("settings-home").app_bundle.as_deref(), Some("com.android.settings"));
+    assert_eq!(fixture_tree("pixel-settings-home").app_bundle.as_deref(), Some("com.android.settings"));
+    // Not the keyboard, nor the status bar listed before it.
+    assert_eq!(
+        fixture_tree("pixel-keyboard-up").app_bundle.as_deref(),
+        Some("com.google.android.settings.intelligence")
+    );
+    // A dialog that leaves part of the screen free is no app window, and there is none under it.
+    assert_eq!(fixture_tree("permission-dialog").app_bundle, None);
+}
