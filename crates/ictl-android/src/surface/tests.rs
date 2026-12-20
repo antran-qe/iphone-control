@@ -91,7 +91,7 @@ impl FakeDevice {
             adb,
             serial: SERIAL.into(),
             display: Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap(),
-            tree_rotation: None,
+            view_rotation: None,
             ime: Some("com.google.android.inputmethod.latin".into()),
             profile: oem::profiles().iter().find(|p| p.name == "google").unwrap(),
             props: BTreeMap::from([("ro.build.version.release".to_string(), "16".to_string())]),
@@ -552,6 +552,44 @@ async fn a_tap_after_a_half_turn_is_refused() {
     dev.finish().await;
 }
 
+/// Ruling R4: a screenshot is a view of the screen too. After the half turn, the screen read
+/// with a fresh screenshot lets a tap measured on that picture through, without a tree.
+#[tokio::test]
+async fn a_screenshot_after_a_half_turn_lets_the_tap_through() {
+    let flipped = Arc::new(AtomicBool::new(false));
+    let dev = FakeDevice::start(
+        {
+            let flipped = flipped.clone();
+            move |cmd| {
+                assert_eq!(cmd, GEOMETRY_CMD);
+                geometry(&if flipped.load(Ordering::SeqCst) { landscape_270() } else { EMU_LANDSCAPE.to_string() })
+            }
+        },
+        |seen| {
+            if seen.path.ends_with("/screenshot") {
+                Answer::Json(200, r#"{"value":"iVBORw0KGgoAAAANSUhEUg=="}"#.into())
+            } else {
+                settings_agent(seen)
+            }
+        },
+    )
+    .await;
+    let mut s = dev.surface();
+    s.tree().await.unwrap();
+    flipped.store(true, Ordering::SeqCst);
+    s.screen().await.unwrap();
+    let err = en(s.tap((100.0, 100.0))).await.unwrap_err();
+    assert!(err.message.starts_with("The display turned (90° → 270°)"), "{}", err.message);
+
+    s.screenshot_png().await.unwrap();
+    s.tap((100.0, 100.0)).await.unwrap();
+    assert_eq!(dev.inputs().len(), 1);
+    // The tree was not read again: one `source`, the rest inputs and the screenshot.
+    let sources = dev.requests.lock().unwrap().iter().filter(|r| r.path.ends_with("/source")).count();
+    assert_eq!(sources, 1);
+    dev.finish().await;
+}
+
 /// Carried from phase 2 (C14): `settings get` that fails is an error, not "no keyboard".
 #[tokio::test]
 async fn ime_read_with_exit_code_fails() {
@@ -698,6 +736,31 @@ async fn set_text_appends_to_what_the_field_holds() {
     let requests = dev.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0].body, Some(json!({"text": "Xin chào", "replace": true})));
+    dev.finish().await;
+}
+
+/// An append into a password field would write the mask (`•••`) the field reads as back into the
+/// password: refused, and nothing is written.
+#[tokio::test]
+async fn an_append_to_a_password_field_is_refused() {
+    let dev = FakeDevice::start(upright, field_agent(true, "•••")).await;
+    let err = en(dev.surface().set_text(FIELD_ID, "x", false)).await.unwrap_err();
+    assert_eq!(err.message, "Can't add to a password field through the agent; nothing was typed");
+    assert_eq!(
+        err.action.unwrap(),
+        ictl_protocol::ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Preflight }
+    );
+    let requests = dev.requests.lock().unwrap().clone();
+    assert!(!requests.iter().any(|r| r.path.ends_with("/value")), "{requests:?}");
+    assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
+    dev.finish().await;
+
+    // Replacing a password field is not an append: it goes through, unread.
+    let dev = FakeDevice::start(upright, field_agent(true, "•••")).await;
+    dev.surface().set_text(FIELD_ID, "secret", true).await.unwrap();
+    let requests = dev.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].path.ends_with("/value"));
     dev.finish().await;
 }
 

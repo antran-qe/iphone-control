@@ -10,9 +10,9 @@
 //! ([`U2Error::delivery`]) and is never sent again.
 //!
 //! A turn of the phone from 90° to 270° (or back) keeps the screen's size, so the shared loops'
-//! size check does not see it. The surface remembers the rotation of its latest tree, and a
-//! gesture after a read of the screen in another rotation is refused, nothing sent, until the
-//! screen is read again.
+//! size check does not see it. The surface remembers the rotation of its latest view of the
+//! screen (a tree or a screenshot), and a gesture after a read of the screen in another rotation
+//! is refused, nothing sent, until the screen is looked at again.
 
 use crate::adb::{Adb, AdbError, ShellOutput, sh_quote};
 use crate::display::{self, Display};
@@ -53,9 +53,10 @@ pub struct AndroidSurface {
     client: U2Client,
     /// The display of the latest read: what a tap or swipe is converted to px with.
     display: Display,
-    /// The rotation of the latest tree; `None` before the first. A gesture after a read of the
-    /// screen in another rotation is refused.
-    tree_rotation: Option<u16>,
+    /// The rotation of the latest view of the screen, a tree or a screenshot, which is what a
+    /// point is measured on; `None` before the first. A gesture after a read of the screen in
+    /// another rotation is refused.
+    view_rotation: Option<u16>,
     /// The package of the input method: its window is the keyboard.
     ime: Option<String>,
     profile: &'static OemProfile,
@@ -79,15 +80,15 @@ impl AndroidSurface {
             .new_session()
             .await
             .map_err(|e| ictl_l10n::trf!("打不开 UiAutomator2 会话：{e}", "Cannot open a UiAutomator2 session: {e}"))?;
-        Ok(AndroidSurface { adb, serial, client, display, tree_rotation: None, ime, profile, props })
+        Ok(AndroidSurface { adb, serial, client, display, view_rotation: None, ime, profile, props })
     }
 
-    /// Refuse a gesture when the screen was read in another rotation than the latest tree: a
-    /// point measured on that tree would land elsewhere. A turn by half (90° to 270°) keeps the
+    /// Refuse a gesture when the screen was read in another rotation than the latest tree or
+    /// screenshot: a point measured on it would land elsewhere. A turn by half (90° to 270°) keeps the
     /// size, so nothing else catches it.
     fn check_turn(&self) -> Result<(), Failure> {
         let now = self.display.geometry().rotation;
-        match self.tree_rotation {
+        match self.view_rotation {
             Some(then) if then != now => Err(Failure::preflight(ictl_l10n::trf!(
                 "屏幕转了方向（{then}° → {now}°），没有点按；请重新读取界面",
                 "The display turned ({then}° → {now}°), nothing was tapped; read the screen again"
@@ -231,12 +232,16 @@ impl Surface for AndroidSurface {
                 "Cannot read UiAutomator2's UI tree: {e}"
             ))
         })?;
-        self.tree_rotation = Some(self.display.geometry().rotation);
+        self.view_rotation = Some(self.display.geometry().rotation);
         Ok(tree)
     }
 
+    /// The picture is taken in the rotation of the latest read of the screen (a caller reads
+    /// [`Surface::screen`] with it), so a point measured on it is in that rotation.
     async fn screenshot_png(&mut self) -> Result<Vec<u8>, Failure> {
-        self.client.screenshot().await.map_err(Failure::msg)
+        let png = self.client.screenshot().await.map_err(Failure::msg)?;
+        self.view_rotation = Some(self.display.geometry().rotation);
+        Ok(png)
     }
 
     async fn tap(&mut self, at: (f64, f64)) -> Result<(), Failure> {
@@ -318,7 +323,8 @@ impl AndroidOps for AndroidSurface {
 
     /// v10.6.6 replaces the text whatever `replace` says, so to add to a field its text is read
     /// first (its hint taken as empty) and the whole sent in one `setText`. A read that fails
-    /// sends nothing.
+    /// sends nothing. A password field is refused before anything is written: its text reads as
+    /// the mask (`•••`), which would be written back into the password.
     async fn set_text(&mut self, field_id: &str, text: &str, replace: bool) -> Result<(), Failure> {
         let whole = if replace {
             text.to_string()
@@ -329,6 +335,12 @@ impl AndroidOps for AndroidSurface {
                     "Cannot read what the field holds, nothing was typed: {e}"
                 ))
             };
+            if self.client.element_attr(field_id, "password").await.map_err(fail)? == "true" {
+                return Err(Failure::preflight(ictl_l10n::tr!(
+                    "密码框无法通过 agent 追加文字，没有输入任何内容",
+                    "Can't add to a password field through the agent; nothing was typed"
+                )));
+            }
             let held = self.client.element_text(field_id).await.map_err(fail)?;
             let hint = self.client.element_attr(field_id, "hint").await.map_err(fail)?;
             if held == hint { text.to_string() } else { format!("{held}{text}") }

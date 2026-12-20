@@ -76,9 +76,14 @@ async fn ops_on_emulator() {
     assert!(s.device_props().contains_key("ro.boot.qemu.avd_name"));
     assert_eq!(s.geometry().rotation, 0, "the emulator is upright");
 
-    // Settings from its home page, not the page it was left on.
+    // Settings from its home page, not the page it was left on. Its search is another package's
+    // activity, which a run that failed half-way leaves open.
     let out = s
-        .shell("am force-stop com.android.settings; am start -W -a android.settings.SETTINGS", Duration::from_secs(60))
+        .shell(
+            "am force-stop com.google.android.settings.intelligence; am force-stop com.android.settings; \
+             am start -W -a android.settings.SETTINGS",
+            Duration::from_secs(60),
+        )
         .await
         .unwrap();
     assert_eq!(out.code, 0, "{}", out.text());
@@ -92,7 +97,18 @@ async fn ops_on_emulator() {
     assert!(!s.ime_shown().await.unwrap(), "no keyboard before the search is tapped");
     s.tap((search.center.0 as f64, search.center.1 as f64)).await.unwrap();
 
-    let field = poll(Duration::from_secs(15), async || s.focused_field().await.unwrap(), Option::is_some).await;
+    // The search opens with an animation, and a field that has the focus during it may still
+    // refuse `setText`: wait until the same field has kept the focus for half a second.
+    let (field, _) = poll(
+        Duration::from_secs(15),
+        async || {
+            let first = s.focused_field().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            (first, s.focused_field().await.unwrap())
+        },
+        |(first, then)| first.is_some() && first == then,
+    )
+    .await;
     let FocusedField { id, kind, text } = field.expect("a focused field after tapping the search bar");
     println!("focused: {kind} holding {text:?}");
     assert_eq!(kind, "TextField");

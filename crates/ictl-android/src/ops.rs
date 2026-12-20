@@ -42,7 +42,8 @@ pub struct FocusedField {
     /// The kind in the iOS vocabulary (`TextField`, `SecureTextField`, ...), from the element's
     /// class and its `password` flag, as the tree names it.
     pub kind: String,
-    /// What the field holds; empty when it shows its hint.
+    /// What the field holds; empty when it shows its hint. For a password field
+    /// (`SecureTextField`) it is the mask the field shows (`•••`), not the password.
     pub text: String,
 }
 
@@ -65,6 +66,7 @@ pub trait AndroidOps: Surface + Send {
 
     /// Put `text` into the field `field_id` through the agent: in place of what it holds when
     /// `replace`, else after it. Any text, not only ASCII.
+    /// Adding to a password field is refused before anything is written ([`Failure::preflight`]).
     fn set_text(
         &mut self,
         field_id: &str,
