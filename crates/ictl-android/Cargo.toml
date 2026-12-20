@@ -11,6 +11,7 @@ description = "Android device control: the adb server protocol, and the layers b
 
 [dependencies]
 base64.workspace = true
+ictl-behavior.workspace = true
 ictl-l10n.workspace = true
 ictl-protocol.workspace = true
 ictl-types.workspace = true
@@ -23,6 +24,5 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-ictl-behavior.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

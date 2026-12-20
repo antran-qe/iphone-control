@@ -29,7 +29,7 @@ pub(crate) enum Answer {
 }
 
 /// Read one HTTP request off the socket: the head, then a `Content-Length` body.
-async fn read_http(stream: &mut TcpStream) -> Seen {
+pub(crate) async fn read_http(stream: &mut TcpStream) -> Seen {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         let mut byte = [0u8; 1];
@@ -48,6 +48,33 @@ async fn read_http(stream: &mut TcpStream) -> Seen {
     stream.read_exact(&mut body).await.expect("request body");
     let body = (len > 0).then(|| serde_json::from_slice(&body).expect("request body is JSON"));
     Seen { method, path, body }
+}
+
+/// Write `answer` to the client, or for [`Answer::Silent`] hold the stream until it hangs up.
+pub(crate) async fn respond(stream: &mut TcpStream, answer: Answer) {
+    match answer {
+        Answer::Json(status, body) => {
+            let head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(body.as_bytes()).await.unwrap();
+        }
+        Answer::Silent => {
+            // Hold the stream until the client gives up and hangs up.
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
+        }
+    }
+}
+
+/// A client of the agent on `serial` through `adb` that already holds the session of
+/// `session.json`.
+pub(crate) fn in_session(adb: Adb, serial: &str) -> U2Client {
+    let client = U2Client::new(adb, serial.into());
+    *client.session.lock().unwrap() = Some(SESSION_ID.into());
+    client
 }
 
 /// A fake adb server whose every connection asks for `tcp:6790` on [`SERIAL`] and then carries
@@ -72,21 +99,7 @@ impl FakeU2 {
                     conn.okay().await;
                     let request = read_http(&mut conn.stream).await;
                     seen.lock().unwrap().push(request.clone());
-                    match answer(&request) {
-                        Answer::Json(status, body) => {
-                            let head = format!(
-                                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-                                body.len()
-                            );
-                            conn.stream.write_all(head.as_bytes()).await.unwrap();
-                            conn.stream.write_all(body.as_bytes()).await.unwrap();
-                        }
-                        Answer::Silent => {
-                            // Hold the stream until the client gives up and hangs up.
-                            let mut rest = Vec::new();
-                            let _ = conn.stream.read_to_end(&mut rest).await;
-                        }
-                    }
+                    respond(&mut conn.stream, answer(&request)).await;
                 }
             }
         })
@@ -100,9 +113,7 @@ impl FakeU2 {
 
     /// A client that already holds the session of `session.json`.
     pub(crate) fn client_in_session(&self) -> U2Client {
-        let client = self.client();
-        *client.session.lock().unwrap() = Some(SESSION_ID.into());
-        client
+        in_session(self.server.adb(), SERIAL)
     }
 
     pub(crate) fn seen(&self) -> Vec<Seen> {

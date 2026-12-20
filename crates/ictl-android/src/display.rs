@@ -67,6 +67,11 @@ impl Display {
         (dp.0 * scale, dp.1 * scale)
     }
 
+    /// Width and height in px, in the current orientation.
+    pub fn size_px(&self) -> (u32, u32) {
+        self.px
+    }
+
     /// The screen size in dp.
     pub fn screen(&self) -> ScreenSize {
         let (width, height) = self.to_dp((f64::from(self.px.0), f64::from(self.px.1)));
