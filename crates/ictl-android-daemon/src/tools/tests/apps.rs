@@ -5,11 +5,12 @@
 use std::time::{Duration, Instant};
 
 use ictl_android::fake::{FakeDevice, stdout};
+use ictl_android::ops::ShellOutput;
 use ictl_behavior::fake::tree_of;
-use ictl_protocol::{AppData, Data, Request, Response};
+use ictl_protocol::{ActionFailure, AppData, Data, Delivery, DeviceState, FailureStage, Request, Response};
 
 use crate::core::CallCtx;
-use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, device, error, rig, text};
+use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, device, error, rig, rig_with, text};
 
 const LAUNCHER: &str = "com.google.android.apps.nexuslauncher";
 const APP: &str = "com.example.app";
@@ -214,12 +215,27 @@ async fn open_url_refused_by_am_says_why() {
         "Starting: Intent { act=android.intent.action.VIEW dat=myapp://x }\nError: Activity not started, unable to resolve Intent\n",
     );
     let r = rig(device().with_shell("am start", refused)).await;
-    let (message, _) = error(handle(&r, Request::OpenUrl { url: "myapp://x".into() }).await);
+    let (message, failure) = error(handle(&r, Request::OpenUrl { url: "myapp://x".into() }).await);
     assert_eq!(
         message,
         "Couldn't open myapp://x: Starting: Intent { act=android.intent.action.VIEW dat=myapp://x }\nError: Activity \
          not started, unable to resolve Intent"
     );
+    // am's own refusal: nothing was opened
+    assert_eq!(failure, Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Reply }));
+}
+
+/// A launch whose `am start` exits non-zero without saying why: what it did is unknown
+#[tokio::test]
+async fn launch_failing_without_a_word_is_unknown() {
+    let failed = ShellOutput { stdout: Vec::new(), stderr: b"Killed".to_vec(), code: 137 };
+    let r = rig(device()
+        .with_shell("cmd package resolve-activity", stdout("com.example.app/.MainActivity\n"))
+        .with_shell("am start", failed))
+    .await;
+    let (message, failure) = error(handle(&r, Request::LaunchApp { app: APP.into() }).await);
+    assert_eq!(message, "Couldn't launch com.example.app: Killed");
+    assert_eq!(failure, Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Reply }));
 }
 
 #[tokio::test]
@@ -289,10 +305,19 @@ async fn install_waiting_for_a_confirmation_says_so() {
     panic!("the packages weren't read again once the install ended");
 }
 
+/// What the daemon's remote prints for commands starting with `prefix`
+fn remote_prints(r: &Rig, prefix: &str, out: &str) {
+    r.d.fake_remote.outputs.lock().unwrap().push((prefix.into(), stdout(out)));
+}
+
 #[tokio::test]
 async fn uninstall_requires_exact_package() {
-    let installed = stdout("package:com.example.notes\npackage:com.example.notes.pro\npackage:com.android.chrome\n");
-    let r = rig(device().with_shell("pm list packages", installed)).await;
+    let r = rig(device()).await;
+    remote_prints(
+        &r,
+        "pm list packages",
+        "package:com.example.notes\npackage:com.example.notes.pro\npackage:com.android.chrome\n",
+    );
     let (message, failure) = error(handle(&r, Request::UninstallApp { app: "notes".into() }).await);
     assert_eq!(
         message,
@@ -302,21 +327,51 @@ async fn uninstall_requires_exact_package() {
     assert_eq!(failure, PREFLIGHT);
     let (message, _) = error(handle(&r, Request::UninstallApp { app: "telegram".into() }).await);
     assert_eq!(message, "\"telegram\" is not installed (uninstalling needs the full package id); see iphone_list_apps");
-    assert!(remote_ops(&r).is_empty(), "nothing uninstalled");
     // the package id, in any case
     let done = handle(&r, Request::UninstallApp { app: "COM.example.notes".into() }).await;
     assert_eq!(text(done), "Uninstalled com.example.notes");
-    assert_eq!(remote_ops(&r), ["shell(pm uninstall com.example.notes)"]);
-    // the packages were read again before each look-up, and are read again after the uninstall
-    assert_eq!(r.ops().await.iter().filter(|o| o.starts_with("shell(pm list packages")).count(), 3);
-    assert!(r.d.inner.lock().await.apps.all.is_none());
+    // the packages read again before each look-up; uninstalled once, the right one
+    let list = "shell(pm list packages)";
+    assert_eq!(remote_ops(&r), [list, list, list, "shell(pm uninstall com.example.notes)"]);
+    assert!(r.ops().await.is_empty(), "nothing through the agent");
+    assert!(r.d.inner.lock().await.apps.all.is_none(), "read again after the uninstall");
 }
 
 /// `pm`'s own words when it refuses
 #[tokio::test]
 async fn uninstall_refused_by_pm_says_why() {
-    let r = rig(device().with_shell("pm list packages", stdout("package:com.example.notes\n"))).await;
-    *r.d.fake_remote.output.lock().unwrap() = Some(stdout("Failure [DELETE_FAILED_INTERNAL_ERROR]\n"));
+    let r = rig(device()).await;
+    remote_prints(&r, "pm list packages", "package:com.example.notes\n");
+    remote_prints(&r, "pm uninstall", "Failure [DELETE_FAILED_INTERNAL_ERROR]\n");
     let (message, _) = error(handle(&r, Request::UninstallApp { app: "com.example.notes".into() }).await);
     assert_eq!(message, "Failure [DELETE_FAILED_INTERNAL_ERROR]");
+}
+
+/// adb alone installs and uninstalls, as iOS installs without WDA: the agent down (starting, or gone) refuses neither
+#[tokio::test]
+async fn install_works_while_the_agent_is_down() {
+    let apk = tempfile::NamedTempFile::new().unwrap();
+    let path = apk.path().display().to_string();
+    let r = rig_with(None, DeviceState::WdaStarting { last_error: None }).await;
+    assert_eq!(text(handle(&r, Request::InstallApp { path: path.clone() }).await), format!("Installed {path}"));
+    remote_prints(&r, "pm list packages", "package:com.example.notes\n");
+    let done = handle(&r, Request::UninstallApp { app: "com.example.notes".into() }).await;
+    assert_eq!(text(done), "Uninstalled com.example.notes");
+    assert_eq!(
+        remote_ops(&r),
+        [format!("install({path})"), "shell(pm list packages)".into(), "shell(pm uninstall com.example.notes)".into()]
+    );
+}
+
+/// Without a device controlled there is nothing to install on
+#[tokio::test]
+async fn install_without_a_device_is_refused() {
+    let apk = tempfile::NamedTempFile::new().unwrap();
+    let r = rig_with(None, DeviceState::Absent).await;
+    r.d.inner.lock().await.current = None;
+    let (message, failure) = error(handle(&r, Request::InstallApp { path: apk.path().display().to_string() }).await);
+    assert!(message.starts_with("No device is controlled ("), "{message}");
+    assert!(message.ends_with("); nothing was done"), "{message}");
+    assert_eq!(failure, PREFLIGHT);
+    assert!(remote_ops(&r).is_empty());
 }

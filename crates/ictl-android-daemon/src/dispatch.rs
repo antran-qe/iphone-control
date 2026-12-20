@@ -346,12 +346,12 @@ impl Daemon {
             if let Err(r) = self.check_attachment(&req, &g, received, ctx.expect_endpoint.as_deref()) {
                 return r;
             }
-            let (remote, conn) = match self.remote(&mut g) {
+            let (remote, conn) = match self.remote(&g) {
                 Ok(r) => r,
                 Err(f) => return failure_response(f),
             };
             let package = match &req {
-                Request::UninstallApp { app } => match apps::uninstall_target(&mut g, app).await {
+                Request::UninstallApp { app } => match apps::uninstall_target(&mut g, &remote, app).await {
                     Ok(p) => Some(p),
                     Err(f) => return failure_response(f),
                 },

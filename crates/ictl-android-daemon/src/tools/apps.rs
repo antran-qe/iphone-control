@@ -14,16 +14,15 @@ use ictl_android::adb::{Adb, AdbError};
 use ictl_android::ops::{AndroidOps, ShellOutput};
 use ictl_behavior::notes::{TAP_ALERT, TAP_ALERT_EN, blocking};
 use ictl_behavior::{Caches, Failure, Surface};
-use ictl_protocol::{AppData, Data};
+use ictl_protocol::{AppData, Data, Delivery, FailureStage};
 use tokio::time::Instant;
 
 use super::{device, profile};
 use crate::apps::{
     Installed, LIST_PACKAGES, LIST_THIRD_PARTY, is_package_id, looks_like_package, parse_packages, resolve_app,
 };
-use crate::core::{Daemon, Inner};
+use crate::core::{Daemon, Inner, describe_state};
 use crate::dev::Dev;
-use crate::dispatch::agent_unavailable;
 use crate::supervise::Conn;
 use crate::unlock::ensure_unlocked;
 
@@ -60,7 +59,14 @@ pub(crate) async fn installed(g: &mut Inner, include_system: bool) -> Result<Vec
         return Ok(list.clone());
     }
     let cmd = if include_system { LIST_PACKAGES } else { LIST_THIRD_PARTY };
-    let out = device(g)?.shell(cmd, PM_TIMEOUT).await?;
+    let list = package_list(cmd, &device(g)?.shell(cmd, PM_TIMEOUT).await?)?;
+    let kept = if include_system { &mut g.apps.all } else { &mut g.apps.user };
+    *kept = Some(list.clone());
+    Ok(list)
+}
+
+/// The packages in what `cmd` ([`LIST_PACKAGES`], [`LIST_THIRD_PARTY`]) printed, sorted
+fn package_list(cmd: &str, out: &ShellOutput) -> Result<Vec<String>, Failure> {
     if out.code != 0 {
         return Err(Failure::msg(ictl_l10n::trf!(
             "读不到已安装的 App：`{cmd}` 以 {} 退出",
@@ -71,8 +77,6 @@ pub(crate) async fn installed(g: &mut Inner, include_system: bool) -> Result<Vec
     let mut list = parse_packages(&out.text());
     list.sort();
     list.dedup();
-    let kept = if include_system { &mut g.apps.all } else { &mut g.apps.user };
-    *kept = Some(list.clone());
     Ok(list)
 }
 
@@ -135,10 +139,14 @@ fn said(out: &ShellOutput) -> String {
     [stdout.trim(), stderr.trim()].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// What `am start` said when it didn't start anything: it exits 0 and prints `Error: …` for most refusals
-fn am_refused(out: &ShellOutput) -> Option<String> {
+/// What `am start` said when it didn't start anything, and whether anything was: it exits 0 and prints `Error: …`
+/// for the refusals it knows (nothing started); another exit code without that says nothing of what it did
+fn am_refused(out: &ShellOutput) -> Option<(String, Delivery)> {
     let said = said(out);
-    (out.code != 0 || said.lines().any(|l| l.trim_start().starts_with("Error"))).then_some(said)
+    if said.lines().any(|l| l.trim_start().starts_with("Error")) {
+        return Some((said, Delivery::NotSent));
+    }
+    (out.code != 0).then_some((said, Delivery::Unknown))
 }
 
 /// How a launch or a link went (the iOS daemon's `Launch`)
@@ -177,8 +185,9 @@ pub(crate) async fn launch_app(g: &mut Inner, app: &str) -> Result<(String, bool
         )));
     };
     let out = dev.shell(&format!("am start -n {}", quote(&component)), PM_TIMEOUT).await?;
-    if let Some(why) = am_refused(&out) {
-        return Err(Failure::msg(ictl_l10n::trf!("没能启动 {pkg}:{why}", "Couldn't launch {pkg}: {why}")));
+    if let Some((why, delivery)) = am_refused(&out) {
+        let said = ictl_l10n::trf!("没能启动 {pkg}:{why}", "Couldn't launch {pkg}: {why}");
+        return Err(Failure::action(delivery, FailureStage::Reply, said));
     }
     let r = wait_launched(dev, &pkg, &dialogs, started).await;
     let blocked = matches!(r, Launch::Blocked(_));
@@ -272,8 +281,9 @@ pub(crate) async fn open_url(g: &mut Inner, url: &str) -> Result<(String, bool),
     let started = Instant::now();
     let before = dev.foreground().await.ok().flatten().unwrap_or_default();
     let out = dev.shell(&format!("am start -a android.intent.action.VIEW -d {}", quote(url)), PM_TIMEOUT).await?;
-    if let Some(why) = am_refused(&out) {
-        return Err(Failure::msg(ictl_l10n::trf!("没能打开 {url}:{why}", "Couldn't open {url}: {why}")));
+    if let Some((why, delivery)) = am_refused(&out) {
+        let said = ictl_l10n::trf!("没能打开 {url}:{why}", "Couldn't open {url}: {why}");
+        return Err(Failure::action(delivery, FailureStage::Reply, said));
     }
     let deadline = started + LAUNCH_WAIT;
     // the same app at two looks in a row: an app starting may show another's window for an instant
@@ -327,22 +337,22 @@ pub(crate) fn missing_apk(path: &str) -> Option<String> {
     })
 }
 
-/// The package to uninstall for `app` ([`crate::apps::uninstall_target`]), among the packages read again first: an
-/// app installed a moment ago is found. As the iOS daemon's `uninstall_target_of`
-pub(crate) async fn uninstall_target(g: &mut Inner, app: &str) -> Result<String, Failure> {
+/// The package to uninstall for `app` ([`crate::apps::uninstall_target`]), among the packages read again first
+/// through `remote` (the agent isn't needed): an app installed a moment ago is found. They are kept for the next
+/// look. As the iOS daemon's `uninstall_target_of`
+pub(crate) async fn uninstall_target(g: &mut Inner, remote: &Remote, app: &str) -> Result<String, Failure> {
     g.apps = Installed::default();
-    let all = installed(g, true).await?;
+    let all = package_list(LIST_PACKAGES, &remote.shell(LIST_PACKAGES, PM_TIMEOUT).await?)?;
+    g.apps.all = Some(all.clone());
     checked(crate::apps::uninstall_target(&all, app).map_err(Failure::preflight)?)
 }
 
-/// The device as install and uninstall reach it, without the device lock: adb, on the serial of the connection the
-/// agent is on. In this crate's tests, the daemon's [`FakeRemote`]
+/// The device as install and uninstall reach it, without the device lock nor the agent: adb, on the serial of the
+/// device controlled. In this crate's tests, always the daemon's [`FakeRemote`]: no test reaches an adb server
 #[derive(Clone)]
 pub(crate) enum Remote {
-    Adb {
-        adb: Adb,
-        serial: String,
-    },
+    #[cfg_attr(test, allow(dead_code, reason = "tests reach the fake alone"))]
+    Adb { adb: Adb, serial: String },
     #[cfg(test)]
     Fake(Arc<FakeRemote>),
 }
@@ -350,7 +360,7 @@ pub(crate) enum Remote {
 impl Remote {
     async fn shell(&self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
         match self {
-            Remote::Adb { adb, serial } => adb.shell(serial, cmd, timeout).await.map_err(Failure::msg),
+            Remote::Adb { adb, serial } => adb.shell(serial, cmd, timeout).await.map_err(|e| shell_failure(cmd, e)),
             #[cfg(test)]
             Remote::Fake(f) => Ok(f.shell(cmd)),
         }
@@ -369,6 +379,21 @@ impl Remote {
     }
 }
 
+/// A shell command that did not complete, as `ictl-android`'s own `shell_failure` says it: the adb server refusing
+/// the stream is before the command started; anything later (a timeout too) may have run it
+fn shell_failure(cmd: &str, e: AdbError) -> Failure {
+    let message = ictl_l10n::trf!(
+        "设备上的命令 `{cmd}` 没有完成：{e}",
+        "The command `{cmd}` did not complete on the device: {e}"
+    );
+    match e {
+        AdbError::NotRunning | AdbError::Failed(_) => {
+            Failure::action(Delivery::NotSent, FailureStage::Connect, message)
+        }
+        AdbError::Io(_) | AdbError::Protocol(_) => Failure::action(Delivery::Unknown, FailureStage::Reply, message),
+    }
+}
+
 /// What install and uninstall reach in this crate's tests ([`Daemon::fake_remote`]): every call recorded, as
 /// [`ictl_android::fake::FakeDevice`] records them; an install ends once [`Self::gate`] is free
 #[cfg(test)]
@@ -378,15 +403,17 @@ pub(crate) struct FakeRemote {
     pub(crate) ops: std::sync::Mutex<Vec<String>>,
     /// Held by a test, an install doesn't end
     pub(crate) gate: Arc<tokio::sync::Mutex<()>>,
-    /// What every shell command prints (else `Success`)
-    pub(crate) output: std::sync::Mutex<Option<ShellOutput>>,
+    /// What a shell command prints: the first `(prefix, output)` whose prefix starts it, else `Success`
+    pub(crate) outputs: std::sync::Mutex<Vec<(String, ShellOutput)>>,
 }
 
 #[cfg(test)]
 impl FakeRemote {
     fn shell(&self, cmd: &str) -> ShellOutput {
         self.ops.lock().unwrap().push(format!("shell({cmd})"));
-        self.output.lock().unwrap().clone().unwrap_or_else(|| ictl_android::fake::stdout("Success\n"))
+        let outputs = self.outputs.lock().unwrap();
+        let out = outputs.iter().find(|(prefix, _)| cmd.starts_with(prefix.as_str())).map(|(_, out)| out.clone());
+        out.unwrap_or_else(|| ictl_android::fake::stdout("Success\n"))
     }
 
     async fn install(&self, apk: &Path) -> Result<(), Failure> {
@@ -398,16 +425,20 @@ impl FakeRemote {
 
 impl Daemon {
     /// How install and uninstall reach the device controlled without the device lock ([`Remote`]), and the connection
-    /// that is: the agent up on it, as for every tool
-    pub(crate) fn remote(&self, g: &mut Inner) -> Result<(Remote, Conn), Failure> {
-        let Some(c) = &g.current else { return Err(Failure::preflight(agent_unavailable(&g.state))) };
-        let (serial, conn) = (c.serial.clone(), Conn::of(c));
-        let remote = match device(g)? {
-            Dev::Agent(_) => Remote::Adb { adb: self.cfg.adb.clone(), serial },
-            #[cfg(test)]
-            Dev::Fake(_) => Remote::Fake(Arc::clone(&self.fake_remote)),
+    /// that is. adb alone is enough, as the iOS daemon installs without WDA: whatever the agent's state
+    pub(crate) fn remote(&self, g: &Inner) -> Result<(Remote, Conn), Failure> {
+        let Some(c) = &g.current else {
+            return Err(Failure::preflight(ictl_l10n::trf!(
+                "没有在控制的设备({}),什么都没做",
+                "No device is controlled ({}); nothing was done",
+                describe_state(&g.state)
+            )));
         };
-        Ok((remote, conn))
+        #[cfg(not(test))]
+        let remote = Remote::Adb { adb: self.cfg.adb.clone(), serial: c.serial.clone() };
+        #[cfg(test)]
+        let remote = Remote::Fake(Arc::clone(&self.fake_remote));
+        Ok((remote, Conn::of(c)))
     }
 
     /// Installs the APK at `path` (on this machine; [`missing_apk`] checked) on `conn`, without the device lock:
@@ -463,14 +494,24 @@ impl Daemon {
     }
 
     /// The text of the maker's installer asking to confirm an install, when it is in front on `conn`. Not looked at
-    /// while a request holds the device: next time
+    /// while a request holds the device: next time. Without the agent it can't be looked at: the install goes on
+    /// unwatched
     async fn install_confirm(&self, conn: &Conn) -> Option<String> {
         let mut g = self.inner.try_lock().ok()?;
         if g.current.as_ref().map(Conn::of).as_ref() != Some(conn) {
             return None;
         }
         let confirm = &profile(&g).install_confirm_packages;
-        let dev = g.surface()?;
+        let Some(dev) = g.surface() else {
+            tracing::debug!(
+                "{}",
+                ictl_l10n::log_tr!(
+                    "UiAutomator2 代理不可用，看不到安装时要确认的对话框",
+                    "The UiAutomator2 agent is unavailable: a dialog asking to confirm the install can't be seen"
+                )
+            );
+            return None;
+        };
         let owner = dev.foreground().await.ok()??;
         if !confirm.contains(&owner) {
             return None;

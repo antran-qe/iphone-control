@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use ictl_android::fake::{FakeDevice, stdout};
 use ictl_behavior::LockCheck;
 use ictl_behavior::fake::{Method, tree_of};
 use ictl_protocol::{Delivery, FailureStage, Request, Response};
@@ -12,7 +13,6 @@ use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, device, error, rig, text};
 
 const LOCKED: LockCheck = LockCheck { locked: true, uncertain: false };
 const UNLOCKED: LockCheck = LockCheck { locked: false, uncertain: false };
-const UNCERTAIN: LockCheck = LockCheck { locked: false, uncertain: true };
 const LAUNCHER: &str = "com.google.android.apps.nexuslauncher";
 const APP: &str = "com.example.app";
 const PERMISSIONS: &str = "com.google.android.permissioncontroller";
@@ -112,48 +112,86 @@ async fn back_unlocks_first() {
     assert_eq!(r.ops().await, ["key(224)", "shell(wm dismiss-keyguard)", "key(4)"]);
 }
 
+/// The screen's states `dumpsys power` gives, one per read, the last repeating
+fn screen(mut d: FakeDevice, states: &[&str]) -> FakeDevice {
+    for state in states {
+        d = d.with_shell("dumpsys power", stdout(&format!("Power Manager State:\n  mWakefulness={state}\n")));
+    }
+    d
+}
+
+/// What was sent, but the reads of the screen's state
+async fn sent(r: &Rig) -> Vec<String> {
+    r.ops().await.into_iter().filter(|o| o != "shell(dumpsys power)").collect()
+}
+
 /// Power on a dark screen would turn it on: a phone already locked isn't pressed, nor unlocked
 #[tokio::test]
 async fn lock_when_already_locked_presses_nothing() {
-    let r = rig(device().with_surface(|s| s.with_locks([LOCKED]))).await;
+    let r = rig(screen(device(), &["Awake"]).with_surface(|s| s.with_locks([LOCKED]))).await;
     assert_eq!(text(call(&r, press("lock")).await), "Locked");
-    assert!(r.ops().await.is_empty(), "{:?}", r.ops().await);
+    assert!(sent(&r).await.is_empty(), "{:?}", r.ops().await);
+}
+
+/// A dark screen with no lock screen yet (it comes a while after, or never without a screen lock): done already,
+/// nothing pressed
+#[tokio::test]
+async fn dark_unlocked_screen_presses_nothing() {
+    for state in ["Asleep", "Dozing"] {
+        let r = rig(screen(device(), &[state]).with_surface(|s| s.with_locks([UNLOCKED]))).await;
+        assert_eq!(text(call(&r, press("lock")).await), "Locked");
+        assert_eq!(r.ops().await, ["shell(dumpsys power)"], "{state}");
+    }
 }
 
 /// Pressed once, then waited for until it is locked
 #[tokio::test(start_paused = true)]
 async fn lock_presses_power_and_waits_for_the_lock() {
-    let r = rig(device().with_surface(|s| s.with_locks([UNLOCKED, UNLOCKED, UNLOCKED, LOCKED]))).await;
+    let r =
+        rig(screen(device(), &["Awake"]).with_surface(|s| s.with_locks([UNLOCKED, UNLOCKED, UNLOCKED, LOCKED]))).await;
     r.d.inner.lock().await.unlock.unlocked_at = Some(std::time::Instant::now());
     assert_eq!(text(call(&r, press("lock")).await), "Locked");
-    assert_eq!(r.ops().await, ["key(26)"], "not unlocked first, pressed once");
+    assert_eq!(sent(&r).await, ["key(26)"], "not unlocked first, pressed once");
     assert!(r.d.inner.lock().await.unlock.unlocked_at.is_none(), "no longer known unlocked");
 }
 
-/// Not locked within 3 s: said so, the key known delivered; never pressed again (that would turn the screen on)
+/// Without a screen lock no lock screen ever shows: the screen going dark is the phone locked
 #[tokio::test(start_paused = true)]
-async fn lock_that_doesnt_lock_says_so() {
-    let r = rig(device().with_surface(|s| s.with_locks([UNLOCKED]))).await;
-    let (message, failure) = error(call(&r, press("lock")).await);
-    assert_eq!(
-        message,
-        "Pressed the power key, but the phone wasn't seen locked within 3 s (with no screen lock set, Android only \
-         turns the screen off); take a screenshot to see the screen as it is now"
-    );
-    assert_eq!(failure.map(|f| (f.delivery, f.stage)), Some((Delivery::Sent, FailureStage::Readback)));
-    assert_eq!(r.ops().await, ["key(26)"]);
+async fn lock_without_keyguard_succeeds_when_screen_goes_dark() {
+    let r = rig(screen(device(), &["Awake", "Awake", "Asleep"]).with_surface(|s| s.with_locks([UNLOCKED]))).await;
+    assert_eq!(text(call(&r, press("lock")).await), "Locked");
+    assert_eq!(sent(&r).await, ["key(26)"]);
+    // and locking again presses nothing: that would turn the screen back on
+    assert_eq!(text(call(&r, press("lock")).await), "Locked");
+    assert_eq!(sent(&r).await, ["key(26)"]);
 }
 
-/// A lock state that can't be told: the phone may be dark, so nothing is pressed
-#[tokio::test]
-async fn lock_with_an_uncertain_state_presses_nothing() {
-    let r = rig(device().with_surface(|s| s.with_locks([UNCERTAIN]))).await;
+/// Neither dark nor locked within 3 s: said so, the key known delivered; never pressed again
+#[tokio::test(start_paused = true)]
+async fn lock_that_doesnt_lock_says_so() {
+    let r = rig(screen(device(), &["Awake"]).with_surface(|s| s.with_locks([UNLOCKED]))).await;
     let (message, failure) = error(call(&r, press("lock")).await);
     assert_eq!(
         message,
-        "Can't tell whether the phone is locked, so the power key wasn't pressed (on a dark screen it would turn it \
-         on); take a screenshot first"
+        "Pressed the power key, but 3 s later the screen was still on and the phone not locked; take a screenshot \
+         to see the screen as it is now"
     );
-    assert_eq!(failure, PREFLIGHT);
-    assert!(r.ops().await.is_empty());
+    assert_eq!(failure.map(|f| (f.delivery, f.stage)), Some((Delivery::Sent, FailureStage::Readback)));
+    assert_eq!(sent(&r).await, ["key(26)"]);
+}
+
+/// A screen whose state can't be read may be dark, so nothing is pressed
+#[tokio::test]
+async fn lock_with_an_unknown_screen_presses_nothing() {
+    for d in [device(), screen(device(), &["Unknown"])] {
+        let r = rig(d.with_surface(|s| s.with_locks([UNLOCKED]))).await;
+        let (message, failure) = error(call(&r, press("lock")).await);
+        assert_eq!(
+            message,
+            "Can't tell whether the screen is on, so the power key wasn't pressed (on a dark screen it would turn it \
+             on); take a screenshot first"
+        );
+        assert_eq!(failure, PREFLIGHT);
+        assert!(sent(&r).await.is_empty());
+    }
 }
