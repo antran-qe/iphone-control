@@ -1,0 +1,474 @@
+//! uiautomator trees mapped onto `ictl_ui`, on real dumps.
+//!
+//! The fixtures in `fixtures/tree/` are UiAutomator2 `source` answers with `enableMultiWindows`
+//! on emulator-5554 (API 36, Gboard). Each `.xml` has a `.json` beside it with the display and the
+//! input method package at the time of the capture. `keyboard-first.xml` is `keyboard-up.xml`
+//! with the keyboard window moved to the front of the dump; nothing else changed.
+
+use ictl_android::display::Display;
+use ictl_android::tree::{self, MapCtx};
+use ictl_ui::{Element, Node, Source, TapPoint, Tree};
+use serde_json::Value;
+
+/// What C9's OEM profiles will own; enough for the emulator.
+const DIALOG_PACKAGES: [&str; 3] =
+    ["com.android.permissioncontroller", "com.google.android.permissioncontroller", "android"];
+const IME: &str = "com.google.android.inputmethod.latin";
+const SYSTEM_UI: &str = "com.android.systemui";
+/// A row of the Settings search results that the floating keyboard hides completely.
+const UNDER_KEYBOARD: &str = "Only download data on Wi-Fi";
+const ALL: [&str; 9] = [
+    "settings-home",
+    "settings-list-scrolled",
+    "keyboard-up",
+    "keyboard-first",
+    "permission-dialog",
+    "app-alert",
+    "chrome-page",
+    "compose-app-info",
+    "compose-dialog",
+];
+
+struct Fixture {
+    xml: String,
+    display: Display,
+    ime: Option<String>,
+}
+
+fn fixture(name: &str) -> Fixture {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tree");
+    let read = |ext: &str| {
+        let path = dir.join(format!("{name}.{ext}"));
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let meta: Value = serde_json::from_str(&read("json")).unwrap();
+    let d = &meta["display"];
+    let display = Display::parse(
+        d["wm_size"].as_str().unwrap(),
+        d["wm_density"].as_str().unwrap(),
+        u16::try_from(d["rotation"].as_u64().unwrap()).unwrap(),
+    )
+    .unwrap();
+    Fixture { xml: read("xml"), display, ime: meta["ime_package"].as_str().map(str::to_owned) }
+}
+
+fn dialog_packages() -> Vec<String> {
+    DIALOG_PACKAGES.iter().map(|p| p.to_string()).collect()
+}
+
+/// The 1080x2424 px, 420 dpi screen of the emulator, for trees written in the test.
+fn emulator() -> Display {
+    Display::parse("Physical size: 1080x2424", "Physical density: 420", 0).unwrap()
+}
+
+fn source_of(xml: &str, display: &Display, ime: Option<&str>) -> Source {
+    let dialogs = dialog_packages();
+    tree::to_source(xml, &MapCtx { display, ime_package: ime, dialog_packages: &dialogs }).unwrap()
+}
+
+fn tree_of(xml: &str, display: &Display, ime: Option<&str>) -> Tree {
+    let dialogs = dialog_packages();
+    tree::to_tree(xml, &MapCtx { display, ime_package: ime, dialog_packages: &dialogs }).unwrap()
+}
+
+fn fixture_source(name: &str) -> Source {
+    let f = fixture(name);
+    source_of(&f.xml, &f.display, f.ime.as_deref())
+}
+
+fn fixture_tree(name: &str) -> Tree {
+    let f = fixture(name);
+    tree_of(&f.xml, &f.display, f.ime.as_deref())
+}
+
+/// The kinds of the windows, in the order the source lists them.
+fn window_kinds(source: &Source) -> Vec<&str> {
+    assert_eq!(source.roots.len(), 1, "one Application root");
+    assert_eq!(source.roots[0].kind, "Application");
+    source.roots[0].children.iter().map(|w| w.kind.as_str()).collect()
+}
+
+fn node_named<'a>(source: &'a Source, name: &str) -> &'a Node {
+    source.nodes().find(|n| n.name == name).unwrap_or_else(|| panic!("no node named {name:?}"))
+}
+
+fn node_labelled<'a>(source: &'a Source, label: &str) -> Vec<&'a Node> {
+    source.nodes().filter(|n| n.label == label).collect()
+}
+
+fn only<'a>(tree: &'a Tree, text: &str) -> &'a Element {
+    let found = ictl_ui::find(&tree.elements, text);
+    assert_eq!(found.len(), 1, "{text:?}: {found:?}");
+    found[0]
+}
+
+/// One window in a written tree: `[l,t][r,b]` bounds and the nodes inside.
+fn window(package: &str, bounds: &str, inner: &str) -> String {
+    format!(
+        r#"<android.widget.FrameLayout index="0" package="{package}" class="android.widget.FrameLayout" text="" bounds="{bounds}">{inner}</android.widget.FrameLayout>"#
+    )
+}
+
+fn hierarchy(windows: &[String]) -> String {
+    format!(
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\r\n<hierarchy index=\"0\" class=\"hierarchy\" rotation=\"0\" width=\"1080\" height=\"2424\">{}</hierarchy>",
+        windows.concat()
+    )
+}
+
+/// `keyboard-up.xml` with the keyboard window moved to the end of the dump: the order a reader
+/// would expect if the dump listed windows bottom to top. Each window is a block of lines
+/// starting at a line indented by two spaces.
+fn keyboard_last(xml: &str) -> String {
+    let lines: Vec<&str> = xml.split("\r\n").collect();
+    let starts: Vec<usize> =
+        (0..lines.len()).filter(|&i| lines[i].starts_with("  <") && !lines[i].starts_with("  </")).collect();
+    let end = lines.iter().rposition(|l| l.starts_with("  </")).unwrap() + 1;
+    let mut blocks: Vec<&[&str]> =
+        starts.iter().enumerate().map(|(k, &s)| &lines[s..starts.get(k + 1).copied().unwrap_or(end)]).collect();
+    let ime = blocks.iter().position(|b| b[0].contains(&format!("package=\"{IME}\""))).unwrap();
+    let moved = blocks.remove(ime);
+    blocks.push(moved);
+    let mut out: Vec<&str> = lines[..starts[0]].to_vec();
+    out.extend(blocks.concat());
+    out.extend(&lines[end..]);
+    out.join("\r\n")
+}
+
+#[test]
+fn systemui_bars_are_dropped() {
+    let f = fixture("settings-home");
+    let raw = tree::parse_hierarchy(&f.xml).unwrap();
+    let mut said = Vec::new();
+    let mut stack: Vec<&tree::AndroidNode> = raw.iter().filter(|w| w.package == SYSTEM_UI).collect();
+    while let Some(n) = stack.pop() {
+        said.extend([n.text.trim(), n.content_desc.trim()].into_iter().filter(|s| !s.is_empty()));
+        stack.extend(&n.children);
+    }
+    assert!(said.contains(&"Battery 100 percent."), "the dump has a status bar: {said:?}");
+
+    let source = source_of(&f.xml, &f.display, f.ime.as_deref());
+    assert_eq!(window_kinds(&source), ["Window"], "only the Settings window is left");
+    let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
+    for e in &tree.elements {
+        for s in [&e.label, &e.name, &e.value] {
+            assert!(!said.contains(&s.as_str()), "{} comes from SystemUI", e.describe());
+        }
+    }
+    assert!(!ictl_ui::find(&tree.elements, "Network & internet").is_empty());
+}
+
+#[test]
+fn a_systemui_dialog_is_kept_and_its_nodes_elsewhere_are_not() {
+    let display = emulator();
+    let xml = hierarchy(&[
+        window(
+            "com.example.app",
+            "[0,0][1080,2424]",
+            r#"<android.widget.TextView package="com.example.app" class="android.widget.TextView" text="Hello" bounds="[0,300][500,400]" />
+               <android.widget.TextView package="com.android.systemui" class="android.widget.TextView" text="Injected" bounds="[0,500][500,600]" />"#,
+        ),
+        window(
+            SYSTEM_UI,
+            "[100,800][980,1600]",
+            r#"<android.widget.TextView package="com.android.systemui" class="android.widget.TextView" text="Allow USB debugging?" resource-id="android:id/alertTitle" bounds="[150,850][930,950]" />
+               <android.widget.Button package="com.android.systemui" class="android.widget.Button" text="Allow" resource-id="android:id/button1" bounds="[700,1400][930,1550]" />"#,
+        ),
+        window(
+            SYSTEM_UI,
+            "[0,0][1080,142]",
+            r#"<android.widget.TextView package="com.android.systemui" class="android.widget.TextView" text="3:03" bounds="[50,40][150,100]" />"#,
+        ),
+    ]);
+    let source = source_of(&xml, &display, Some(IME));
+    assert_eq!(window_kinds(&source), ["Window", "Alert"]);
+    assert!(node_labelled(&source, "Injected").is_empty());
+    assert!(node_labelled(&source, "3:03").is_empty());
+    let tree = tree_of(&xml, &display, Some(IME));
+    assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Allow USB debugging?"));
+}
+
+#[test]
+fn kinds_are_normalized() {
+    let source = fixture_source("keyboard-up");
+    let field = node_named(&source, "open_search_view_edit_text");
+    assert_eq!((field.kind.as_str(), field.value.as_str()), ("TextField", "on"));
+    let text = node_labelled(&source, UNDER_KEYBOARD);
+    assert_eq!(text.len(), 1);
+    assert_eq!(text[0].kind, "StaticText");
+    assert_eq!(text[0].name, "title", "`android:id/` is not part of the name");
+    let switch: Vec<_> =
+        node_labelled(&source, "Notification dot on app icon").into_iter().filter(|n| n.kind == "Switch").collect();
+    assert_eq!(switch.len(), 1);
+    assert_eq!(switch[0].value, "1", "the switch is on");
+    assert_eq!(node_named(&source, "list_results").kind, "ScrollView", "a RecyclerView");
+    // Keys of the keyboard: a clickable FrameLayout described by its letter.
+    assert!(node_labelled(&source, "q").iter().any(|n| n.kind == "Button"));
+}
+
+#[test]
+fn kinds_follow_the_table() {
+    let node = |class: &str, attrs: &str| {
+        format!(r#"<{class} package="com.example.app" class="{class}" bounds="[0,300][500,400]" {attrs} />"#)
+    };
+    let xml = hierarchy(&[window(
+        "com.example.app",
+        "[0,0][1080,2424]",
+        &[
+            node("android.widget.Button", r#"text="b1" resource-id="com.example.app:id/b1""#),
+            node("android.widget.ImageButton", r#"content-desc="b2""#),
+            node("android.widget.TextView", r#"text="t1""#),
+            node("android.widget.EditText", r#"text="typed" resource-id="com.example.app:id/f1""#),
+            node("android.widget.AutoCompleteTextView", r#"text="auto" resource-id="com.example.app:id/f2""#),
+            node("android.widget.EditText", r#"text="••••" password="true" resource-id="com.example.app:id/f3""#),
+            node("android.widget.CheckBox", r#"text="c1" checkable="true" checked="false""#),
+            node("android.widget.Switch", r#"text="s1" checkable="true" checked="false""#),
+            node("android.widget.ToggleButton", r#"text="s2" checkable="true" checked="true""#),
+            node("android.widget.ImageView", r#"content-desc="i1""#),
+            node(
+                "androidx.recyclerview.widget.RecyclerView",
+                r#"resource-id="com.example.app:id/r1" scrollable="true""#,
+            ),
+            node("android.widget.ListView", r#"content-desc="r2""#),
+            node("android.widget.ScrollView", r#"content-desc="r3""#),
+            node("android.webkit.WebView", r#"text="w1" scrollable="true""#),
+            node("android.widget.LinearLayout", r#"resource-id="com.example.app:id/l1" scrollable="true""#),
+            node("android.view.View", r#"content-desc="v1" clickable="true""#),
+            node("android.view.View", r#"text="v2""#),
+            node("android.view.View", r#"text="v3" checkable="true" checked="true""#),
+            node("android.view.View", r#"resource-id="com.example.app:id/v4" clickable="true""#),
+            node("android.widget.FrameLayout", r#"resource-id="com.example.app:id/frame""#),
+        ]
+        .concat(),
+    )]);
+    let source = source_of(&xml, &emulator(), Some(IME));
+    let kind = |text: &str| {
+        let by_label = node_labelled(&source, text);
+        let n = if by_label.is_empty() { node_named(&source, text) } else { by_label[0] };
+        (n.kind.as_str(), n.value.as_str())
+    };
+    assert_eq!(kind("b1"), ("Button", ""));
+    assert_eq!(node_labelled(&source, "b1")[0].name, "b1");
+    assert_eq!(kind("b2"), ("Button", ""));
+    assert_eq!(kind("t1"), ("StaticText", ""));
+    assert_eq!(kind("f1"), ("TextField", "typed"));
+    assert_eq!(kind("f2"), ("TextField", "auto"));
+    assert_eq!(kind("f3"), ("SecureTextField", "••••"));
+    assert_eq!(kind("c1"), ("CheckBox", "0"));
+    assert_eq!(kind("s1"), ("Switch", "0"));
+    assert_eq!(kind("s2"), ("Switch", "1"));
+    assert_eq!(kind("i1"), ("Image", ""));
+    assert_eq!(kind("r1"), ("ScrollView", ""));
+    assert_eq!(kind("r2"), ("ScrollView", ""));
+    assert_eq!(kind("r3"), ("ScrollView", ""));
+    assert_eq!(kind("w1"), ("WebView", ""), "a WebView stays one when it scrolls");
+    assert_eq!(kind("l1"), ("ScrollView", ""), "anything that scrolls is a scroll area");
+    assert_eq!(kind("v1"), ("Button", ""), "clickable with text and no telling class");
+    assert_eq!(kind("v2"), ("StaticText", ""));
+    assert_eq!(kind("v3"), ("CheckBox", "1"));
+    assert_eq!(kind("v4"), ("Other", ""), "clickable without text: named by its id");
+    assert!(source.nodes().all(|n| n.name != "frame"), "a layout that does nothing has no name");
+}
+
+#[test]
+fn frames_are_dp() {
+    let display = emulator();
+    assert_eq!(display.scale(), 2.625);
+    let xml = hierarchy(&[window(
+        "com.example.app",
+        "[0,0][1080,2424]",
+        r#"<android.widget.TextView package="com.example.app" class="android.widget.TextView" text="Row" bounds="[0,210][1080,378]" />"#,
+    )]);
+    let source = source_of(&xml, &display, None);
+    let f = node_labelled(&source, "Row")[0].frame;
+    for (got, want) in [(f.x, 0.0), (f.y, 80.0), (f.w, 411.43), (f.h, 64.0)] {
+        assert!((got - want).abs() < 0.01, "{f:?}");
+    }
+    let app = &source.roots[0];
+    let screen = display.screen();
+    assert_eq!((app.frame.w, app.frame.h), (screen.width, screen.height), "the Application is the screen");
+    let window = &app.children[0];
+    assert_eq!((window.frame.w, window.frame.h), (screen.width, screen.height), "a window has its bounds");
+}
+
+#[test]
+fn button_under_keyboard_is_covered() {
+    let tree = fixture_tree("keyboard-up");
+    match tree.tap_point(only(&tree, UNDER_KEYBOARD)) {
+        // The keyboard window is named by its package (cut short to 20 characters).
+        TapPoint::Covered { by } => assert!(by.starts_with("com.google.android.i"), "{by}"),
+        other => panic!("{other:?}"),
+    }
+    // Above the keyboard nothing is in the way.
+    assert!(matches!(tree.tap_point(only(&tree, "On-body detection")), TapPoint::Center(_)));
+}
+
+#[test]
+fn keyboard_listed_first_still_covers() {
+    for (name, xml) in [
+        ("keyboard-up", fixture("keyboard-up").xml),
+        ("keyboard-first", fixture("keyboard-first").xml),
+        ("keyboard last", keyboard_last(&fixture("keyboard-up").xml)),
+    ] {
+        let f = fixture("keyboard-up");
+        let source = source_of(&xml, &f.display, Some(IME));
+        assert_eq!(window_kinds(&source), ["Window", "Keyboard"], "{name}");
+        let tree = tree_of(&xml, &f.display, Some(IME));
+        let tap = tree.tap_point(only(&tree, UNDER_KEYBOARD));
+        assert!(matches!(tap, TapPoint::Covered { .. }), "{name}: {tap:?}");
+    }
+    let raw = tree::parse_hierarchy(&fixture("keyboard-first").xml).unwrap();
+    assert_eq!(raw[0].package, IME, "the keyboard comes first in the dump");
+}
+
+#[test]
+fn windows_stack_app_popover_alert_keyboard() {
+    let xml = hierarchy(&[
+        window(IME, "[0,1541][1080,2424]", ""),
+        window("com.google.android.permissioncontroller", "[28,757][1052,1745]", ""),
+        window("com.example.app", "[0,900][1080,1300]", ""),
+        window("com.example.app", "[0,0][1080,2424]", ""),
+        window("com.example.other", "[0,100][500,400]", ""),
+        window("com.example.app", "[0,0][1080,2290]", ""),
+    ]);
+    let source = source_of(&xml, &emulator(), Some(IME));
+    assert_eq!(window_kinds(&source), ["Window", "Window", "Popover", "Popover", "Alert", "Keyboard"]);
+    let tops: Vec<f64> = source.roots[0].children.iter().map(|w| (w.frame.y * 2.625).round()).collect();
+    assert_eq!(tops, [0.0, 0.0, 900.0, 100.0, 757.0, 1541.0], "same rank keeps the dump order");
+    let heights: Vec<f64> = source.roots[0].children[..2].iter().map(|w| (w.frame.h * 2.625).round()).collect();
+    assert_eq!(heights, [2424.0, 2290.0]);
+}
+
+#[test]
+fn permission_dialog_is_an_alert() {
+    let source = fixture_source("permission-dialog");
+    assert_eq!(window_kinds(&source), ["Alert"]);
+    let tree = fixture_tree("permission-dialog");
+    let alert = tree.alert().expect("an alert");
+    assert_eq!(alert.label, "Allow Camera to take pictures and record video?");
+    assert!(!ictl_behavior::notes::alert_note(&tree).is_empty());
+    // The buttons are inside the alert: it does not cover them.
+    assert!(matches!(tree.tap_point(only(&tree, "Don’t allow")), TapPoint::Center(_)));
+}
+
+#[test]
+fn app_alert_is_an_alert() {
+    let source = fixture_source("app-alert");
+    assert_eq!(window_kinds(&source), ["Alert"], "Settings is no dialog package: the alert ids tell");
+    let tree = fixture_tree("app-alert");
+    assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Select Private DNS Mode"));
+    assert!(matches!(tree.tap_point(only(&tree, "Save")), TapPoint::Center(_)));
+}
+
+#[test]
+fn compose_dialog_without_alert_ids_is_a_popover() {
+    // A Compose AlertDialog has neither `alertTitle` nor `button1`, and Settings is no dialog
+    // package: the rules make its window a Popover, so `alert()` does not see it.
+    let source = fixture_source("compose-dialog");
+    assert_eq!(window_kinds(&source), ["Popover"]);
+    let tree = fixture_tree("compose-dialog");
+    assert!(tree.alert().is_none());
+    assert_eq!(only(&tree, "Disable app").kind, "StaticText");
+}
+
+#[test]
+fn chrome_target_is_found() {
+    let tree = fixture_tree("chrome-page");
+    let target = only(&tree, "Target");
+    assert_eq!(target.kind, "Button");
+    assert!(target.in_scroll(), "web content scrolls with the page");
+    assert!(matches!(tree.tap_point(target), TapPoint::Center(_)));
+}
+
+#[test]
+fn compose_screen_is_read() {
+    let source = fixture_source("compose-app-info");
+    assert_eq!(window_kinds(&source), ["Window"]);
+    assert!(source.nodes().any(|n| n.kind == "ScrollView"));
+    let tree = fixture_tree("compose-app-info");
+    for text in ["App info", "Force stop", "Navigate up", "Permissions"] {
+        only(&tree, text);
+    }
+}
+
+#[test]
+fn scrolled_list_is_a_scroll_area() {
+    let tree = fixture_tree("settings-list-scrolled");
+    let storage = only(&tree, "Storage");
+    assert!(storage.in_scroll());
+    assert!(matches!(tree.tap_point(storage), TapPoint::Center(_)));
+    assert!(ictl_ui::find(&tree.elements, "Network & internet").is_empty(), "scrolled out of sight");
+}
+
+#[test]
+fn elements_have_text() {
+    for name in ALL {
+        let tree = fixture_tree(name);
+        assert!(!tree.elements.is_empty(), "{name}");
+        for e in &tree.elements {
+            assert!(!(e.label.is_empty() && e.name.is_empty() && e.value.is_empty()), "{name}: {}", e.describe());
+        }
+    }
+}
+
+#[test]
+fn every_fixture_has_a_display_and_no_email() {
+    assert!(has_email("x name.surname@example.com y") && !has_email("127.0.0.1:18080 @ home"));
+    for name in ALL {
+        let f = fixture(name);
+        assert_eq!((f.display.screen().width * 2.625).round(), 1080.0, "{name}");
+        assert!(!has_email(&f.xml), "{name} has something like an email address");
+    }
+}
+
+/// `[a-z0-9._-]+@[a-z0-9-]+\.[a-z]`, the check from the constraints, without a regex crate.
+fn has_email(s: &str) -> bool {
+    let b = s.to_ascii_lowercase().into_bytes();
+    let local = |c: u8| c.is_ascii_alphanumeric() || b"._-".contains(&c);
+    let domain = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+    (1..b.len()).any(|at| {
+        let rest = &b[at + 1..];
+        let n = rest.iter().take_while(|&&c| domain(c)).count();
+        b[at] == b'@'
+            && local(b[at - 1])
+            && n > 0
+            && rest.get(n) == Some(&b'.')
+            && rest.get(n + 1).is_some_and(u8::is_ascii_lowercase)
+    })
+}
+
+#[test]
+fn bad_xml_is_an_error() {
+    let display = emulator();
+    let dialogs = dialog_packages();
+    let ctx = MapCtx { display: &display, ime_package: None, dialog_packages: &dialogs };
+    let full = hierarchy(&[window("com.example.app", "[0,0][1080,2424]", "")]);
+    assert!(tree::to_source(&full, &ctx).is_ok());
+    for bad in [&full[..full.len() - 20], "", "<node />", "<hierarchy><a></b></hierarchy>", "not xml at all <"] {
+        assert!(tree::parse_hierarchy(bad).is_err(), "{bad:?}");
+        assert!(tree::to_source(bad, &ctx).is_err(), "{bad:?}");
+        assert!(tree::to_tree(bad, &ctx).is_err(), "{bad:?}");
+    }
+    let deep = format!("<hierarchy>{}{}</hierarchy>", "<a>".repeat(600), "</a>".repeat(600));
+    assert!(tree::parse_hierarchy(&deep).is_err(), "too deep to walk");
+}
+
+#[test]
+fn hierarchy_keeps_the_android_fields() {
+    let raw = tree::parse_hierarchy(&fixture("keyboard-up").xml).unwrap();
+    assert_eq!(raw.len(), 3, "status bar, keyboard, app");
+    let mut stack: Vec<&tree::AndroidNode> = raw.iter().collect();
+    let mut field = None;
+    while let Some(n) = stack.pop() {
+        if n.resource_id.ends_with(":id/open_search_view_edit_text") {
+            field = Some(n);
+        }
+        stack.extend(&n.children);
+    }
+    let field = field.unwrap();
+    assert_eq!(field.class, "android.widget.EditText");
+    assert_eq!(field.package, "com.google.android.settings.intelligence");
+    assert_eq!(field.text, "on");
+    assert_eq!(field.bounds_px, [126, 142, 933, 331]);
+    assert!(field.focused && field.clickable && !field.password && !field.scrollable);
+}
