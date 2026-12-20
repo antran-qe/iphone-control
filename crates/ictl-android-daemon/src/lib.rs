@@ -18,6 +18,8 @@ mod scope;
 mod server;
 pub mod state;
 pub mod supervise;
+mod tools;
+mod unlock;
 
 pub use config::Config;
 pub use core::{CallCtx, Daemon};

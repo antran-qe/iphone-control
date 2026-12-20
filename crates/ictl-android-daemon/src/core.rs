@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use ictl_android::identity::{Device, DeviceId};
 use ictl_behavior::Caches;
-use ictl_protocol::{DaemonSnapshot, DeviceInfo, DeviceState, InstanceIdentity, StatusData};
+use ictl_protocol::{DaemonSnapshot, DeviceInfo, DeviceState, InstanceIdentity};
 use ictl_tasks::Tasks;
 use tokio::sync::{Mutex, Notify, watch};
 
@@ -20,6 +20,7 @@ use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
 use crate::state::{self, Saved};
 use crate::supervise::{self, Conn, Launch, Supervisor};
+use crate::unlock::Unlock;
 use crate::{Config, registry};
 
 pub use crate::supervise::TICK;
@@ -94,6 +95,8 @@ pub(crate) struct Inner {
     pub(crate) agent: Supervisor,
     /// What the tools remember of the screen between calls; forgotten with the device
     pub(crate) cache: Caches,
+    /// What is known of the lock screen ([`crate::unlock`]); forgotten with the device
+    pub(crate) unlock: Unlock,
 }
 
 pub struct Daemon {
@@ -166,6 +169,7 @@ impl Daemon {
                 saved,
                 agent: Supervisor::default(),
                 cache: Caches::default(),
+                unlock: Unlock::default(),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
@@ -222,6 +226,7 @@ impl Daemon {
         if before != next.as_ref().map(Conn::of) {
             self.attachment.fetch_add(1, Ordering::SeqCst);
             g.cache = Caches::default();
+            g.unlock = Unlock::default();
             // a task on this device (back after a while away, too) looks again; one on another ends ([`Self::publish`])
             if let Some(next) = &next {
                 self.tasks.connection_changed(&next.info.udid);
@@ -445,10 +450,19 @@ fn lease_device<'a>(found: &'a Found, lease: &Lease) -> Option<&'a Device> {
     found.devices.iter().find(|d| lease.is_for(&d.id))
 }
 
-/// The status for people and agents, and the same as data for programs. Without a device: the daemon's line alone
-pub(crate) fn status(g: &Inner) -> (String, StatusData) {
-    let data = StatusData { wda_ready: g.state == DeviceState::Ready && g.agent.running(), ..StatusData::default() };
-    (ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe()), data)
+/// The device's state for people, as [`DeviceState::describe`] says it, with the UiAutomator2 agent where that
+/// names WDA: the protocol's state stays `WdaStarting` while the agent starts
+pub(crate) fn describe_state(state: &DeviceState) -> String {
+    match state {
+        DeviceState::WdaStarting { last_error: None } => {
+            ictl_l10n::tr!("正在启动 UiAutomator2 代理", "Starting the UiAutomator2 agent").into()
+        }
+        DeviceState::WdaStarting { last_error: Some(e) } => ictl_l10n::trf!(
+            "UiAutomator2 代理启动失败，稍后重试：{e}",
+            "The UiAutomator2 agent failed to start, retrying later: {e}"
+        ),
+        other => other.describe(),
+    }
 }
 
 #[cfg(test)]

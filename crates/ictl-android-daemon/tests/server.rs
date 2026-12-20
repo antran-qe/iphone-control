@@ -163,7 +163,7 @@ async fn status_without_device_says_absent() {
 #[tokio::test]
 async fn unserved_request_is_an_error() {
     let d = start().await;
-    let r = call(&socket_of(&d), &Request::AlertCheck).await.unwrap();
+    let r = call(&socket_of(&d), &Request::ListApps { include_system: false }).await.unwrap();
     assert!(matches!(r, Response::Error { .. }), "{r:?}");
 }
 

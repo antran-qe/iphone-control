@@ -17,9 +17,11 @@ use ictl_protocol::{
 };
 use tokio::sync::{Mutex, MutexGuard, oneshot};
 
-use crate::core::{CallCtx, Daemon, Inner, MAX_GESTURE_SECONDS, MAX_WAIT_MS, STALE, status};
+use crate::core::{CallCtx, Daemon, Inner, MAX_GESTURE_SECONDS, MAX_WAIT_MS, STALE, describe_state};
 use crate::dev::Dev;
 use crate::scope::Gated;
+use crate::tools::{self, alert, observe};
+use crate::unlock::with_unlock_note;
 
 /// The caller's going away ([`CallCtx::gone`])
 pub(crate) type Gone = Option<oneshot::Receiver<()>>;
@@ -139,6 +141,19 @@ impl Daemon {
         // the layout stays (max_age_ms > 0) keeps them
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         let invalidates = req.is_device_action() && !keeps_cache;
+        // a loop that waits or scrolls stops once the caller goes away, or the task may no longer act
+        let mut caller_cancelled = false;
+        let mut may_continue = |req: &Request| {
+            if caller_cancelled {
+                return false;
+            }
+            if ctx.gone.as_mut().is_some_and(|rx| rx.try_recv().is_ok()) {
+                caller_cancelled = true;
+                ctx.gone = None;
+                return false;
+            }
+            matches!(self.tasks.still(admission, req), ictl_tasks::Still::Admitted)
+        };
         let response = if background {
             // an action that comes meanwhile gets the device at once: the check is read-only, dropping it is safe
             let action = self.give_way.notified();
@@ -147,7 +162,7 @@ impl Daemon {
             if self.waiting.load(Ordering::SeqCst) > 0 {
                 gave_way()
             } else {
-                let check = Box::pin(self.dispatch(g, req));
+                let check = Box::pin(self.dispatch(g, req, &mut may_continue));
                 tokio::select! {
                     r = check => r.with_device(response_device(g)),
                     () = action => gave_way(),
@@ -163,7 +178,7 @@ impl Daemon {
                 g.cache.swiped_tree = None;
                 g.cache.screenshot = None;
             }
-            let r = Box::pin(self.dispatch(g, req)).await.with_device(response_device(g));
+            let r = Box::pin(self.dispatch(g, req, &mut may_continue)).await.with_device(response_device(g));
             if acted {
                 g.cache.seen = Default::default();
                 g.cache.screenshot = None;
@@ -186,26 +201,69 @@ impl Daemon {
         response
     }
 
-    /// The tool for `req`, with the device lock held
-    async fn dispatch(&self, g: &mut Inner, req: Request) -> Response {
-        match req {
+    /// The tool for `req`, with the device lock held. `may_continue`: whether a loop that waits or scrolls may go on
+    async fn dispatch(
+        &self,
+        g: &mut Inner,
+        req: Request,
+        may_continue: &mut (dyn FnMut(&Request) -> bool + Send),
+    ) -> Response {
+        // the same facts as the text, for programs (`Response::Text.data`)
+        let mut data = None;
+        g.unlock.took = None;
+        let r = match req {
             Request::Status => {
-                let (text, data) = status(g);
-                Response::text_data(text, Outcome::default(), Some(Data::Status(data)))
+                let (text, status) = tools::status(g).await;
+                data = Some(Data::Status(status));
+                Ok(text)
+            }
+            Request::Screenshot { region, max_age_ms } => {
+                let r = tools::screenshot(g, region, Duration::from_millis(max_age_ms))
+                    .await
+                    .unwrap_or_else(failure_response);
+                return with_unlock_note(r, g.unlock.took.take());
+            }
+            Request::ListElements { filter, limit, max_age_ms, keep_locked } => {
+                observe::list_elements(g, &filter, limit, Duration::from_millis(max_age_ms), keep_locked).await.map(
+                    |(text, elements)| {
+                        data = Some(elements);
+                        text
+                    },
+                )
+            }
+            Request::ScrollCollect(ref scan) => {
+                observe::scroll_collect(g, scan, || may_continue(&req)).await.map(|(text, collection)| {
+                    data = Some(collection);
+                    text
+                })
+            }
+            Request::Settle { max_ms } => observe::settle(g, Duration::from_millis(max_ms)).await,
+            Request::AlertCheck => alert::alert_check(g).await.map(|(text, alert)| {
+                data = Some(Data::Alert { text: alert });
+                text
+            }),
+            Request::WaitFor { ref text, timeout_ms, ref selector } => {
+                let timeout = Duration::from_millis(timeout_ms);
+                observe::wait_for(g, text, selector, timeout, false, &mut || may_continue(&req)).await
+            }
+            Request::WaitForDisappearance { ref text, timeout_ms, ref selector } => {
+                let timeout = Duration::from_millis(timeout_ms);
+                observe::wait_for(g, text, selector, timeout, true, &mut || may_continue(&req)).await
             }
             Request::Tap { x, y, count } => {
                 let why = agent_unavailable(&g.state);
-                let Some(dev) = g.surface() else {
-                    return Response::error(why).with_failure(Delivery::NotSent, FailureStage::Preflight);
-                };
-                tap(dev, x, y, count).await.map_or_else(failure_response, Response::text)
+                match g.surface() {
+                    Some(dev) => tap(dev, x, y, count).await,
+                    None => Err(Failure::preflight(why)),
+                }
             }
-            _ => Response::error(ictl_l10n::tr!(
+            _ => Err(Failure::preflight(ictl_l10n::tr!(
                 "安卓守护进程还不支持这个请求",
                 "The Android daemon doesn't serve this request yet"
-            ))
-            .with_failure(Delivery::NotSent, FailureStage::Preflight),
-        }
+            ))),
+        };
+        let r = r.map_or_else(failure_response, |t| Response::text_data(t, Outcome::default(), data));
+        with_unlock_note(r, g.unlock.took.take())
     }
 
     /// A request on another connection to the device than the one its caller saw (`endpoint`), or an action that
@@ -388,7 +446,7 @@ pub(crate) fn agent_unavailable(state: &DeviceState) -> String {
     let why = if *state == DeviceState::Ready {
         ictl_l10n::tr!("刚掉线", "just dropped").to_owned()
     } else {
-        state.describe()
+        describe_state(state)
     };
     ictl_l10n::trf!(
         "UiAutomator2 代理不可用（{why}），什么都没有做；守护进程会自动启动它，稍后再试",
@@ -616,4 +674,4 @@ async fn tap(dev: &mut Dev, x: f64, y: f64, count: u32) -> Result<String, Failur
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -17,11 +17,11 @@ use crate::dev::Dev;
 use crate::supervise::Conn;
 use crate::{Config, devices};
 
-const SCREEN: ScreenSize = ScreenSize { width: 400.0, height: 800.0 };
-const EMULATOR: &str = "emulator:Pixel_9a";
+pub(crate) const SCREEN: ScreenSize = ScreenSize { width: 400.0, height: 800.0 };
+pub(crate) const EMULATOR: &str = "emulator:Pixel_9a";
 const LAUNCHER: &str = "com.google.android.apps.nexuslauncher";
 const WAIT: Duration = Duration::from_secs(5);
-const PREFLIGHT: Option<ActionFailure> =
+pub(crate) const PREFLIGHT: Option<ActionFailure> =
     Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Preflight });
 
 /// A local port nothing listens on: nothing here reaches an adb server
@@ -47,12 +47,12 @@ fn config(root: &Path) -> Config {
 
 /// A daemon controlling the emulator [`EMULATOR`] (a Google one), its agent's surface `fake` when there is one. No
 /// supervision round ever runs
-struct Rig {
+pub(crate) struct Rig {
     _tmp: tempfile::TempDir,
-    d: Arc<Daemon>,
+    pub(crate) d: Arc<Daemon>,
 }
 
-async fn rig_with(fake: Option<FakeDevice>, state: DeviceState) -> Rig {
+pub(crate) async fn rig_with(fake: Option<FakeDevice>, state: DeviceState) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
     let d = Daemon::new(config(tmp.path()));
     {
@@ -79,16 +79,16 @@ async fn rig_with(fake: Option<FakeDevice>, state: DeviceState) -> Rig {
     Rig { _tmp: tmp, d }
 }
 
-async fn rig(fake: FakeDevice) -> Rig {
+pub(crate) async fn rig(fake: FakeDevice) -> Rig {
     rig_with(Some(fake), DeviceState::Ready).await
 }
 
-fn device() -> FakeDevice {
+pub(crate) fn device() -> FakeDevice {
     FakeDevice::new(SCREEN)
 }
 
 impl Rig {
-    async fn call(&self, req: Request, ctx: CallCtx) -> Response {
+    pub(crate) async fn call(&self, req: Request, ctx: CallCtx) -> Response {
         self.call_queued(req, Instant::now(), ctx).await
     }
 
@@ -98,7 +98,7 @@ impl Rig {
     }
 
     /// What the device was sent
-    async fn ops(&self) -> Vec<String> {
+    pub(crate) async fn ops(&self) -> Vec<String> {
         self.d.inner.lock().await.surface().expect("a device").fake().ops()
     }
 
@@ -118,14 +118,14 @@ fn with_token(token: &str) -> CallCtx {
 }
 
 /// The error's text and failure
-fn error(r: Response) -> (String, Option<ActionFailure>) {
+pub(crate) fn error(r: Response) -> (String, Option<ActionFailure>) {
     match r {
         Response::Error { message, failure, .. } => (message, failure),
         other => panic!("not an error: {other:?}"),
     }
 }
 
-fn text(r: Response) -> String {
+pub(crate) fn text(r: Response) -> String {
     match r {
         Response::Text { text, .. } => text,
         other => panic!("not a text: {other:?}"),
@@ -334,8 +334,8 @@ async fn an_agent_not_ready_sends_nothing() {
     let (message, failure) = error(r.call(tap(), CallCtx::default()).await);
     assert_eq!(
         message,
-        "The UiAutomator2 agent is unavailable (Starting WDA); nothing was done. The daemon starts it by itself, try \
-         again shortly"
+        "The UiAutomator2 agent is unavailable (Starting the UiAutomator2 agent); nothing was done. The daemon starts \
+         it by itself, try again shortly"
     );
     assert_eq!(failure, PREFLIGHT);
 }

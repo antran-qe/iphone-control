@@ -244,11 +244,6 @@ impl Supervisor {
         *self = Self::default();
     }
 
-    /// Whether an agent runs (and worked at the last check)
-    pub(crate) fn running(&self) -> bool {
-        self.running.is_some()
-    }
-
     /// For tests: `surface` as the agent running on `conn`, ready
     #[cfg(test)]
     pub(crate) fn install(&mut self, conn: Conn, surface: Dev) {
@@ -263,6 +258,13 @@ impl Inner {
     pub(crate) fn surface(&mut self) -> Option<&mut Dev> {
         let conn = Conn::of(self.current.as_ref()?);
         self.agent.running.as_mut().filter(|a| a.conn == conn).map(|a| &mut a.surface)
+    }
+
+    /// [`Self::surface`] with what the tools remember of its screen, for the loops that take both
+    pub(crate) fn surface_and_cache(&mut self) -> Option<(&mut Dev, &mut ictl_behavior::Caches)> {
+        let conn = Conn::of(self.current.as_ref()?);
+        let dev = self.agent.running.as_mut().filter(|a| a.conn == conn).map(|a| &mut a.surface)?;
+        Some((dev, &mut self.cache))
     }
 }
 

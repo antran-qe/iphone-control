@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ictl_android::identity::DeviceId;
-use ictl_protocol::{Data, DeviceState, Link, Request, Response, instance};
+use ictl_protocol::{Data, DeviceState, Link, Request, Response, StatusData, instance};
 
 use super::*;
 use crate::fake_adb::{FakeAdb, FakeEndpoint};
