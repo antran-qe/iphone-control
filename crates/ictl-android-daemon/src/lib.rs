@@ -13,6 +13,7 @@ pub mod lease;
 pub mod registry;
 mod server;
 pub mod state;
+pub mod supervise;
 
 pub use config::Config;
 pub use core::Daemon;

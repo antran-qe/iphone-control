@@ -3,6 +3,7 @@
 //!
 //! It answers what the daemon asks of adb while it finds devices: `host:devices-l`, `host:track-devices-l` (the
 //! list again at every [`FakeAdb::set`]) and `getprop` through `host:transport:<serial>` + `shell,v2,raw:getprop`.
+//! Any other shell command fails (exit code 1, nothing printed): the agent isn't on the device.
 //! Every connection reads all the client sends before it ends (macOS turns unread bytes into a reset).
 
 use std::net::SocketAddr;
@@ -79,6 +80,8 @@ struct Shared {
     endpoints: Vec<FakeEndpoint>,
     props_reads: usize,
     connections: usize,
+    /// The shell commands other than `getprop`, in order
+    shells: Vec<String>,
 }
 
 pub(crate) struct FakeAdb {
@@ -136,6 +139,11 @@ impl FakeAdb {
     /// How many times a device's properties were read
     pub(crate) fn props_reads(&self) -> usize {
         self.shared.lock().unwrap().props_reads
+    }
+
+    /// The shell commands run other than `getprop`, in order
+    pub(crate) fn shells(&self) -> Vec<String> {
+        self.shared.lock().unwrap().shells.clone()
     }
 
     /// How many connections were made to it
@@ -239,15 +247,21 @@ async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch:
                     return drain(s).await;
                 };
                 s.write_all(b"OKAY").await.unwrap();
-                assert_eq!(read_request(&mut s).await.as_deref(), Some("shell,v2,raw:getprop"));
-                shared.lock().unwrap().props_reads += 1;
+                let service = read_request(&mut s).await.unwrap_or_default();
+                let cmd = service.strip_prefix("shell,v2,raw:").unwrap_or_else(|| panic!("unexpected {service}"));
                 s.write_all(b"OKAY").await.unwrap();
                 // the client closes stdin
                 let mut close = [0u8; 5];
                 s.read_exact(&mut close).await.unwrap();
-                let out = if endpoint.props_fail {
+                let out = if cmd != "getprop" {
+                    // any other command (the agent's `pm path`, say) fails: nothing of it is on the device
+                    shared.lock().unwrap().shells.push(cmd.to_owned());
+                    packet(3, &[1])
+                } else if endpoint.props_fail {
+                    shared.lock().unwrap().props_reads += 1;
                     [packet(2, b"getprop: no"), packet(3, &[1])].concat()
                 } else {
+                    shared.lock().unwrap().props_reads += 1;
                     let text: String = endpoint.props.iter().map(|(k, v)| format!("[{k}]: [{v}]\n")).collect();
                     [packet(1, text.as_bytes()), packet(3, &[0])].concat()
                 };

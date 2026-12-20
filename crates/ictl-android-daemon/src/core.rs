@@ -1,4 +1,5 @@
-//! The daemon's shared state, how a request is answered, and the supervision round that finds the device.
+//! The daemon's shared state, how a request is answered, and the supervision round that finds the device (the
+//! agent's supervision is in [`crate::supervise`]).
 //!
 //! [`Daemon`] is shared (`Arc`) by every connection. What concerns the device is behind one async lock (`Inner`):
 //! requests that act on it take turns. The snapshot `Request::Daemon` returns is kept apart, so it is answered
@@ -7,7 +8,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use ictl_android::identity::{Device, DeviceId};
 use ictl_protocol::{
@@ -18,11 +18,10 @@ use tokio::sync::{Mutex, Notify, watch};
 use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
 use crate::state::{self, Saved};
+use crate::supervise::{self, Launch, Supervisor};
 use crate::{Config, registry};
 
-/// How often the supervision round runs, as the iOS daemon's (`ictl-daemon/src/core.rs` `TICK`); adb's device
-/// tracking wakes it sooner
-pub const TICK: Duration = Duration::from_secs(10);
+pub use crate::supervise::TICK;
 /// Rounds in a row the device list can't be had before the device counts as gone (adb restarting is a blip), as the
 /// iOS daemon's `LIST_ERRORS_OFFLINE`
 const LIST_ERRORS_OFFLINE: u32 = 3;
@@ -36,7 +35,6 @@ pub(crate) struct Current {
     pub(crate) transport_id: Option<u64>,
     pub(crate) info: DeviceInfo,
     /// Its system properties, as read when it was found
-    #[cfg_attr(not(test), expect(dead_code, reason = "the agent's supervision (D5) reads them"))]
     pub(crate) props: BTreeMap<String, String>,
 }
 
@@ -57,6 +55,8 @@ pub(crate) struct Inner {
     list_errors: u32,
     /// What is kept across restarts ([`Config::state_file`])
     pub(crate) saved: Saved,
+    /// The agent on the device controlled
+    pub(crate) agent: Supervisor,
 }
 
 pub struct Daemon {
@@ -68,8 +68,10 @@ pub struct Daemon {
     pub(crate) task_opening: AtomicUsize,
     /// New at every start ([`InstanceIdentity::boot_id`])
     boot_id: String,
-    /// Asks for a supervision round now (adb's device list changed)
+    /// Asks for a supervision round now (adb's device list changed, an agent's start ended)
     pub(crate) wake: Arc<Notify>,
+    /// How the agent is started ([`supervise::real_launch`])
+    pub(crate) launch: Launch,
 }
 
 impl Daemon {
@@ -77,15 +79,23 @@ impl Daemon {
     /// the daemon could take another device
     pub fn try_new(cfg: Config) -> std::io::Result<Arc<Self>> {
         let saved = Saved::load_checked(&cfg.state_file())?;
-        Ok(Self::with_saved(cfg, saved))
+        Ok(Self::with_saved(cfg, saved, supervise::real_launch()))
     }
 
+    /// For tests: an agent's start never ends
     #[cfg(test)]
     pub(crate) fn new(cfg: Config) -> Arc<Self> {
-        Self::try_new(cfg).expect("the saved selection")
+        Self::with_launch(cfg, Arc::new(|_, _, _| Box::pin(std::future::pending())))
     }
 
-    fn with_saved(cfg: Config, saved: Saved) -> Arc<Self> {
+    /// For tests: the agent started by `launch`
+    #[cfg(test)]
+    pub(crate) fn with_launch(cfg: Config, launch: Launch) -> Arc<Self> {
+        let saved = Saved::load_checked(&cfg.state_file()).expect("the saved selection");
+        Self::with_saved(cfg, saved, launch)
+    }
+
+    fn with_saved(cfg: Config, saved: Saved, launch: Launch) -> Arc<Self> {
         let first = DaemonSnapshot {
             version: Some(env!("CARGO_PKG_VERSION").into()),
             pid: Some(std::process::id()),
@@ -105,11 +115,13 @@ impl Daemon {
                 props_cache: PropsCache::new(),
                 list_errors: 0,
                 saved,
+                agent: Supervisor::default(),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
             boot_id: uuid::Uuid::new_v4().to_string(),
             wake: Arc::new(Notify::new()),
+            launch,
         })
     }
 
@@ -175,6 +187,7 @@ impl Daemon {
         };
         let Ok(mut g) = self.inner.try_lock() else { return false };
         self.round(&mut g).await;
+        self.supervise(&mut g).await;
         self.publish(&g);
         true
     }
@@ -220,6 +233,7 @@ impl Daemon {
             Pick::Offline(id) => {
                 // pinned or selected: the device stays this instance's while it is away (its lease kept)
                 g.current = None;
+                g.agent.reset();
                 if g.lease.as_ref().is_some_and(|l| !l.is_for(&id)) {
                     self.let_go(g);
                 }
@@ -288,6 +302,7 @@ impl Daemon {
         });
         if !same || !matches!(g.state, DeviceState::WdaStarting { .. } | DeviceState::Ready) {
             g.state = DeviceState::WdaStarting { last_error: None };
+            g.agent.reset();
         }
         g.current = Some(Current {
             id: device.id.clone(),
@@ -321,6 +336,7 @@ impl Daemon {
     /// No device controlled and no lease held any more
     fn let_go(&self, g: &mut Inner) {
         g.current = None;
+        g.agent.reset();
         if g.lease.take().is_some() {
             tracing::info!("let go of the device lease");
         }
@@ -361,7 +377,8 @@ fn lease_device<'a>(found: &'a Found, lease: &Lease) -> Option<&'a Device> {
 
 /// The status for people and agents, and the same as data for programs. Without a device: the daemon's line alone
 fn status(g: &Inner) -> (String, StatusData) {
-    (ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe()), StatusData::default())
+    let data = StatusData { wda_ready: g.state == DeviceState::Ready && g.agent.running(), ..StatusData::default() };
+    (ictl_l10n::trf!("守护进程: {}", "Daemon: {}", g.state.describe()), data)
 }
 
 #[cfg(test)]

@@ -333,3 +333,107 @@ async fn the_same_device_on_another_connection_starts_again() {
     drop(g);
     adb.finish().await;
 }
+
+// ------------------------------------------------------------------ the agent ([`crate::supervise`])
+
+/// Waits up to 5 s for a round to be asked for (an agent's start ended)
+async fn woken(d: &Daemon) {
+    tokio::time::timeout(Duration::from_secs(5), d.wake.notified()).await.expect("woken");
+}
+
+/// A start that fails with `error` at once, counting the starts
+fn failing(error: &'static str, starts: Arc<AtomicUsize>) -> supervise::Launch {
+    Arc::new(move |_, _, _| {
+        starts.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move { Err(error.to_string()) })
+    })
+}
+
+#[tokio::test]
+async fn a_missing_apk_is_why_the_agent_does_not_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    let server_apk = cfg.agent_apks.0.clone();
+    let d = Daemon::with_launch(cfg, supervise::real_launch());
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    woken(&d).await;
+    round(&d).await;
+    let DeviceState::WdaStarting { last_error: Some(e) } = d.snapshot().state else { panic!("{:?}", d.snapshot()) };
+    assert!(e.contains(&server_apk.display().to_string()), "{e}");
+    assert!(e.contains(ictl_protocol::env::U2_SERVER_APK), "{e}");
+    // the device was asked whether it holds the agent, and nothing more (no start without it)
+    assert!(adb.shells().iter().all(|c| c.starts_with("pm path ")), "{:?}", adb.shells());
+    assert!(d.inner.lock().await.surface().is_none());
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_start_shows_its_error_and_waits_before_the_next() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), failing("no agent", starts.clone()));
+    round(&d).await;
+    woken(&d).await;
+    for _ in 0..3 {
+        round(&d).await;
+        assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: Some("no agent".into()) });
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "the next start waits {:?}", supervise::BACKOFF_START);
+    let s = d.handle(Request::Status).await;
+    assert!(matches!(s, Response::Text { data: Some(Data::Status(StatusData { wda_ready: false, .. })), .. }), "{s:?}");
+    // another device: started at once, the waits of before not its
+    adb.set(vec![emulator("emulator-5556", "Other", 2)]);
+    round(&d).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_start_ended_for_a_device_gone_is_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "A", 1)]).await;
+    let gate = Arc::new(Notify::new());
+    let launch: supervise::Launch = Arc::new({
+        let gate = gate.clone();
+        move |_, serial, _| {
+            let gate = gate.clone();
+            Box::pin(async move {
+                if serial == "emulator-5554" {
+                    gate.notified().await;
+                    return Err("A's agent".to_string());
+                }
+                std::future::pending().await
+            })
+        }
+    });
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    // A gone, B there: A's start, ending now, says nothing of B's agent
+    adb.set(vec![emulator("emulator-5556", "B", 2)]);
+    round(&d).await;
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!(s.device.unwrap().udid, "emulator:B");
+    assert_eq!(s.state, DeviceState::WdaStarting { last_error: None });
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn the_status_answers_while_the_agent_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    // the start never ends
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    let status = tokio::time::timeout(Duration::from_secs(1), d.handle(Request::Status)).await.expect("at once");
+    assert!(matches!(status, Response::Text { .. }), "{status:?}");
+    // and the rounds go on meanwhile, not starting another
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    adb.finish().await;
+}

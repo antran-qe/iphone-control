@@ -83,6 +83,14 @@ impl AndroidSurface {
         Ok(AndroidSurface { adb, serial, client, display, view_rotation: None, ime, profile, props })
     }
 
+    /// Whether the agent works ([`crate::agent::alive`]), checked through this surface's own
+    /// session. A health check must use this, never a client of its own: the agent keeps one
+    /// session at a time, and one opened by another client makes this one's id unknown to it
+    /// (`invalid session id`, seen on the emulator), so every call of this surface would fail.
+    pub async fn alive(&self) -> bool {
+        crate::agent::alive(&self.client).await
+    }
+
     /// Refuse a gesture when the screen was read in another rotation than the latest tree or
     /// screenshot: a point measured on it would land elsewhere. A turn by half (90° to 270°) keeps the
     /// size, so nothing else catches it.

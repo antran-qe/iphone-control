@@ -831,3 +831,40 @@ async fn shell_returns_the_output_and_its_code() {
     assert_eq!(dev.shells(), ["pm list packages"]);
     dev.finish().await;
 }
+
+/// The health check goes through the surface's own session: the agent keeps one session, and
+/// one opened by another client would make this one's id unknown to it.
+#[tokio::test]
+async fn alive_checks_through_the_surfaces_session() {
+    let dev = FakeDevice::start(
+        |cmd| panic!("unexpected shell command {cmd:?}"),
+        |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/status") => Answer::Json(200, STATUS.into()),
+            _ => settings_agent(seen),
+        },
+    )
+    .await;
+    assert!(dev.surface().alive().await);
+    let paths: Vec<_> = dev.requests.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, ["/status".to_string(), format!("/session/{SESSION_ID}/source")], "no new session");
+    dev.finish().await;
+}
+
+/// A session the agent no longer knows (another client opened one) is not alive.
+#[tokio::test]
+async fn alive_is_false_when_the_session_is_gone() {
+    let dev = FakeDevice::start(
+        |cmd| panic!("unexpected shell command {cmd:?}"),
+        |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/status") => Answer::Json(200, STATUS.into()),
+            _ => Answer::Json(
+                404,
+                json!({"sessionId": SESSION_ID, "value": {"error": "invalid session id", "message": "not known"}})
+                    .to_string(),
+            ),
+        },
+    )
+    .await;
+    assert!(!dev.surface().alive().await);
+    dev.finish().await;
+}
