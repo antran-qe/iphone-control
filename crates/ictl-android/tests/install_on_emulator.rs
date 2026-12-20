@@ -6,6 +6,9 @@
 //! ICTL_ANDROID_SERIAL=emulator-5554 ICTL_U2_TEST_APK=<test apk> [ICTL_U2_SERVER_APK=<server apk>] \
 //!     cargo test -p ictl-android -- --ignored install_on_emulator
 //! ```
+//!
+//! It uninstalls the agent first, so with a phone's serial it does nothing and passes, with a
+//! note: `cargo test -p ictl-android -- --ignored` runs the device tests on a phone as well.
 
 use ictl_android::adb::Adb;
 use std::path::Path;
@@ -17,7 +20,10 @@ use std::time::Duration;
 #[ignore = "needs an emulator: see the module docs"]
 async fn install_on_emulator() {
     let serial = std::env::var("ICTL_ANDROID_SERIAL").expect("ICTL_ANDROID_SERIAL");
-    assert!(serial.starts_with("emulator-"), "this test only runs on an emulator, not {serial}");
+    if !serial.starts_with("emulator-") {
+        println!("install_on_emulator: skipped, {serial} is not an emulator (it would uninstall the agent from it)");
+        return;
+    }
     let adb = Adb::default();
     let mut apks =
         vec![(std::env::var("ICTL_U2_TEST_APK").expect("ICTL_U2_TEST_APK"), "io.appium.uiautomator2.server.test")];

@@ -119,7 +119,7 @@ ICTL_ANDROID_SERIAL=<serial> cargo test -p ictl-android -- --ignored --nocapture
 cargo run -p ictl-android --example probe -- --serial <serial> --tap "Network & internet"
 ```
 
-`install_on_emulator` refuses a serial that is not an emulator's. The agent test and `probe` install the agent when the device lacks it and stop it again at the end. Give `--tap` the text the device shows (it follows the device's language).
+`install_on_emulator` uninstalls and reinstalls the agent, so it runs only on an emulator: with a phone's serial it prints a note and passes without touching the phone. The agent test and `probe` install the agent when the device lacks it and stop it again at the end. Give `--tap` the text the device shows (it follows the device's language).
 
 ## Rules of thumb
 
