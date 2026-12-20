@@ -189,6 +189,30 @@ fn nothing_from_a_system_bar_is_listed() {
     }
 }
 
+/// The top of the 3-button navigation bar in `navbar-three-button`, in dp.
+const NAV_TOP: f64 = 2298.0 / 2.625;
+
+/// A tap on `text` does not land on the navigation bar.
+fn assert_not_under_nav_bar(tree: &Tree, text: &str) {
+    let tap = tree.tap_point(only(tree, text));
+    match &tap {
+        TapPoint::Covered { .. } => {}
+        TapPoint::Moved { at, .. } => assert!(at.1 < NAV_TOP, "{text}: {tap:?}"),
+        TapPoint::Center(_) => panic!("{text}: the tap would press a navigation button: {tap:?}"),
+    }
+}
+
+/// `xml` with `window` listed first, that is on top.
+fn with_top_window(xml: &str, window: &str) -> String {
+    let at = xml.find("<hierarchy").and_then(|i| xml[i..].find('>').map(|j| i + j + 1)).unwrap();
+    format!("{}{window}{}", &xml[..at], &xml[at..])
+}
+
+/// `navbar-three-button` with its Settings window turned into a permission manager screen.
+fn permission_screen(xml: &str) -> String {
+    xml.replace(r#"package="com.android.settings""#, r#"package="com.google.android.permissioncontroller""#)
+}
+
 #[test]
 fn navigation_bar_covers_the_row_behind_it() {
     let f = fixture("navbar-three-button");
@@ -199,15 +223,8 @@ fn navigation_bar_covers_the_row_behind_it() {
     let source = source_of(&f.xml, &f.display, f.ime.as_deref());
     assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Toolbar"], "app, then status bar and taskbar");
     let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
-    let row = only(&tree, BEHIND_NAV_BAR);
-    assert!(row.in_scroll());
-    let tap = tree.tap_point(row);
-    let nav_top = 2298.0 / 2.625;
-    match &tap {
-        TapPoint::Covered { .. } => {}
-        TapPoint::Moved { at, .. } => assert!(at.1 < nav_top, "{tap:?}"),
-        TapPoint::Center(_) => panic!("the tap would press a navigation button: {tap:?}"),
-    }
+    assert!(only(&tree, BEHIND_NAV_BAR).in_scroll());
+    assert_not_under_nav_bar(&tree, BEHIND_NAV_BAR);
     // A row well above the bar is not in its way. (`Tree::of` widens a bar in the lower part of
     // the screen by 24 points, as iOS's glass bars take taps that far out: the row right above the
     // bar, "Manage app if unused", is tapped at its upper part.)
@@ -512,14 +529,115 @@ fn a_tall_window_with_a_pane_title_at_its_root_is_an_alert() {
 #[test]
 fn a_full_screen_window_of_a_dialog_package_shows_no_alert() {
     // The permission manager's own screens are full-screen windows of a dialog package.
-    let xml = hierarchy(&[window(
-        "com.google.android.permissioncontroller",
-        "[0,0][1080,2424]",
-        r#"<android.widget.TextView package="com.google.android.permissioncontroller" class="android.widget.TextView" text="App permissions" bounds="[100,300][980,400]" />"#,
-    )]);
+    let xml = hierarchy(&[
+        window(SYSTEM_UI, "[0,0][1080,142]", ""),
+        window(
+            "com.google.android.permissioncontroller",
+            "[0,0][1080,2424]",
+            r#"<android.widget.TextView package="com.google.android.permissioncontroller" class="android.widget.TextView" text="App permissions" bounds="[100,300][980,400]" />
+               <android.widget.Button package="com.google.android.permissioncontroller" class="android.widget.Button" text="Behind the status bar" bounds="[100,20][980,130]" />"#,
+        ),
+    ]);
+    let source = source_of(&xml, &emulator(), Some(IME));
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar"], "the app, under the status bar");
     let tree = tree_of(&xml, &emulator(), Some(IME));
     assert!(tree.alert().is_none(), "{:?}", tree.alert());
     assert!(matches!(tree.tap_point(only(&tree, "App permissions")), TapPoint::Center(_)));
+    assert!(!matches!(tree.tap_point(only(&tree, "Behind the status bar")), TapPoint::Center(_)));
+}
+
+#[test]
+fn a_permission_manager_screen_stays_under_the_navigation_bar() {
+    let f = fixture("navbar-three-button");
+    let xml = permission_screen(&f.xml);
+    assert_eq!(window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())), ["Window", "Toolbar", "Toolbar"]);
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert!(tree.alert().is_none(), "{:?}", tree.alert());
+    assert_not_under_nav_bar(&tree, BEHIND_NAV_BAR);
+}
+
+#[test]
+fn a_permission_manager_screen_that_stops_at_the_navigation_bar_is_no_alert() {
+    // Before API 35 apps are not edge to edge: the window ends where the navigation bar starts.
+    let f = fixture("navbar-three-button");
+    let settings_window = r#"bounds="[0,0][1080,2424]""#;
+    assert!(f.xml.contains(settings_window));
+    let xml = permission_screen(&f.xml).replacen(settings_window, r#"bounds="[0,0][1080,2298]""#, 1);
+    assert_eq!(window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())), ["Window", "Toolbar", "Toolbar"]);
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert!(tree.alert().is_none(), "{:?}", tree.alert());
+    assert_not_under_nav_bar(&tree, BEHIND_NAV_BAR);
+}
+
+/// `xml` with `title` as the pane title of the first Compose `View` with `bounds`.
+fn with_pane_title(xml: &str, bounds: &str, title: &str) -> String {
+    let bounds = format!(r#"bounds="{bounds}""#);
+    let at = xml
+        .match_indices("<android.view.View ")
+        .map(|(i, _)| i + xml[i..].find('>').unwrap())
+        .find(|&end| xml[..end].rsplit('<').next().unwrap().contains(&bounds))
+        .unwrap();
+    let at = at - usize::from(xml[..at].ends_with('/'));
+    format!(r#"{} pane-title="{title}"{}"#, &xml[..at], &xml[at..])
+}
+
+#[test]
+fn a_pane_title_on_part_of_the_app_is_no_dialog() {
+    // Material 3's navigation drawer puts "Navigation menu" on a pane a few levels down. Settings
+    // goes over another full-screen window here, so that only the pane title can make it a dialog.
+    let f = fixture("navbar-three-button");
+    let below = |xml: String| {
+        xml.replacen("</hierarchy>", &format!("{}</hierarchy>", window("com.example.app", "[0,0][1080,2424]", "")), 1)
+    };
+    // The top bar of the Compose screen, 6 levels down: part of the window.
+    let xml = below(with_pane_title(&f.xml, "[0,0][1080,289]", "Navigation menu"));
+    assert_eq!(
+        window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())),
+        ["Window", "Window", "Toolbar", "Toolbar"]
+    );
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert!(tree.alert().is_none(), "{:?}", tree.alert());
+    assert_not_under_nav_bar(&tree, BEHIND_NAV_BAR);
+    // The same title on a node the size of the window marks a dialog, still under the bars.
+    let xml = below(with_pane_title(&f.xml, "[0,0][1080,2424]", "Dialog"));
+    assert_eq!(window_kinds(&source_of(&xml, &f.display, f.ime.as_deref())), ["Window", "Alert", "Toolbar", "Toolbar"]);
+    assert_not_under_nav_bar(&tree_of(&xml, &f.display, f.ime.as_deref()), BEHIND_NAV_BAR);
+}
+
+#[test]
+fn a_tall_dialog_over_the_app_covers_it_and_stays_under_the_navigation_bar() {
+    let f = fixture("navbar-three-button");
+    let dialog = window(
+        "com.android.settings",
+        "[28,150][1052,2260]",
+        r#"<android.widget.TextView package="com.android.settings" class="android.widget.TextView" text="Choose one" resource-id="com.android.settings:id/alertTitle" bounds="[80,200][1000,300]" />
+           <android.widget.Button package="com.android.settings" class="android.widget.Button" text="OK" resource-id="android:id/button1" bounds="[800,2120][1000,2240]" />"#,
+    );
+    let xml = with_top_window(&f.xml, &dialog);
+    let source = source_of(&xml, &f.display, f.ime.as_deref());
+    assert_eq!(window_kinds(&source), ["Window", "Alert", "Toolbar", "Toolbar"]);
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Choose one"));
+    assert!(matches!(tree.tap_point(only(&tree, "Unused app settings")), TapPoint::Covered { .. }));
+    assert!(matches!(tree.tap_point(only(&tree, "OK")), TapPoint::Center(_)), "its own button is free");
+}
+
+#[test]
+fn a_full_screen_dialog_over_the_app_is_an_alert_under_the_bars() {
+    let f = fixture("navbar-three-button");
+    let prompt = window(
+        "com.google.android.permissioncontroller",
+        "[0,0][1080,2424]",
+        r#"<android.widget.TextView package="com.google.android.permissioncontroller" class="android.widget.TextView" text="Allow Camera?" bounds="[100,900][980,1000]" />
+           <android.widget.Button package="com.google.android.permissioncontroller" class="android.widget.Button" text="Deny" bounds="[100,2320][980,2400]" />"#,
+    );
+    let xml = with_top_window(&f.xml, &prompt);
+    let source = source_of(&xml, &f.display, f.ime.as_deref());
+    assert_eq!(window_kinds(&source), ["Window", "Alert", "Toolbar", "Toolbar"]);
+    let tree = tree_of(&xml, &f.display, f.ime.as_deref());
+    assert!(matches!(tree.tap_point(only(&tree, "Unused app settings")), TapPoint::Covered { .. }), "under the dialog");
+    assert!(matches!(tree.tap_point(only(&tree, "Allow Camera?")), TapPoint::Center(_)));
+    assert!(!matches!(tree.tap_point(only(&tree, "Deny")), TapPoint::Center(_)), "under the navigation bar");
 }
 
 #[test]

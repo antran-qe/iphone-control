@@ -7,23 +7,31 @@
 //! iOS, which elements are kept and what covers what.
 //!
 //! What covers what comes from the windows. Each window becomes one node under an
-//! `Application` root:
+//! `Application` root. `Tree::of` draws a node that comes later in the tree on top of one that
+//! comes earlier. The dump lists the windows top first (on API 36 the status bar, then the
+//! keyboard, then the app it covers) and promises no order across kinds, so the windows are put in
+//! stacking order here, bottom first, by geometry and role alone:
 //!
-//! - the app: `Window`;
-//! - the system bars (SystemUI's status bar, navigation bar and heads-up notifications, and the
-//!   navigation bar Launcher3 draws in its taskbar window on API 36): `Toolbar`, with every text
-//!   cleared, so they cover the app but list nothing (spec 5.6);
-//! - any other window that leaves part of the screen free: `Popover`;
-//! - a dialog: `Alert`, whatever its size (an AlertDialog's ids, a dialog package, a pane title
-//!   near the window's root; deeper down, a pane title counts only in a window that leaves part of
-//!   the screen free);
-//! - the keyboard: `Keyboard`.
+//! 1. windows that cover the screen (the apps);
+//! 2. the system bars (SystemUI's status bar, navigation bar and heads-up notifications, and the
+//!    navigation bar Launcher3 draws in its taskbar window on API 36);
+//! 3. other windows that leave part of the screen free, popovers then dialogs;
+//! 4. the keyboard.
 //!
-//! `Tree::of` treats `Toolbar` as a floating bar and the last three as modal overlays, and draws a
-//! node that comes later in the tree on top of one that comes earlier. The dump lists the windows
-//! top first (on API 36 the status bar, then the keyboard, then the app it covers), and promises no
-//! order across kinds, so the windows are put in stacking order here: by layer in the order above,
-//! and within a layer bottom first (the reverse of the dump).
+//! Within a group the order is the reverse of the dump. A window that covers the screen never goes
+//! above the bars, whatever it says it is: the bars are drawn over it.
+//!
+//! The kind is the window's role for `Tree::of`:
+//!
+//! - the lowest window that covers the screen: `Window`, the app, whatever it says it is;
+//! - the bars: `Toolbar`, with every text cleared, so they cover the app but list nothing
+//!   (spec 5.6); `Tree::of` makes them floating blockers;
+//! - a dialog: `Alert`, a modal overlay. A dialog is a window with an AlertDialog's ids, of a
+//!   dialog package, or with a pane title; in a window that covers the screen only a pane title
+//!   on a node the size of the window counts (a navigation drawer's is on part of it). A window
+//!   that covers the screen above the app is a dialog only by these signals, else `Window`;
+//! - any other window that leaves part of the screen free: `Popover`, a modal overlay;
+//! - the keyboard: `Keyboard`, a modal overlay.
 //!
 //! A window that takes up much of the screen is no blocker in `Tree::of` (it skips anything over
 //! half the screen, which on iOS is a background). For a keyboard, popover or alert, that would
@@ -49,9 +57,9 @@ const TASKBAR_ID: &str = ":id/taskbar_container";
 /// the whole screen: an app window can stop at both system bars (11% of the emulator's height) or
 /// at a display cutout in landscape (6% of its width).
 const FULL_SCREEN_SHARE: f64 = 0.85;
-/// How deep under a window's root a pane title still names the window: a Compose dialog has its
-/// title 6 levels down; an app's search suggestions in `keyboard-up` are 16 levels down.
-const PANE_DEPTH: usize = 8;
+/// How far, in dp, the node with a pane title may be from the bounds of a window that covers the
+/// screen for the title to mark the window as a dialog.
+const PANE_SLOP: f64 = 4.0;
 /// An overlay window that takes up this share of the screen or more is tiled with slabs.
 const SLAB_FROM: f64 = 0.4;
 /// The most of the screen one slab covers: below the half that `Tree::of` ignores.
@@ -72,11 +80,31 @@ pub struct MapCtx<'a> {
 /// one node per window in stacking order (see the module docs).
 pub fn to_source(xml: &str, ctx: &MapCtx) -> Result<Source, String> {
     let screen = ctx.display.screen();
-    // The dump is top first: reversed, each layer is bottom first, and the sort is stable.
-    let mut windows: Vec<(Layer, Node)> = parse_hierarchy(xml)?.iter().rev().map(|w| window(w, ctx)).collect();
-    // Across layers the order is fixed. One case it gets wrong: an autocomplete list (a popover)
+    // The dump is top first: reversed, each group is bottom first, and the sort is stable.
+    let mut app_seen = false;
+    let mut windows: Vec<(Stack, Node)> = parse_hierarchy(xml)?
+        .iter()
+        .rev()
+        .map(|w| {
+            let (stack, kind) = match role(w, ctx) {
+                Role::Bar => (Stack::Bars, Kind::Bar),
+                Role::Keyboard => (Stack::Keyboard, Kind::Keyboard),
+                Role::Covering { dialog } => {
+                    // The lowest is the app whatever it says it is; one above it is a dialog by
+                    // its signals.
+                    let kind = if app_seen && dialog { Kind::Alert } else { Kind::App };
+                    app_seen = true;
+                    (Stack::Covering, kind)
+                }
+                Role::Overlay { dialog: true } => (Stack::Alert, Kind::Alert),
+                Role::Overlay { dialog: false } => (Stack::Popover, Kind::Popover),
+            };
+            (stack, window(w, kind, ctx))
+        })
+        .collect();
+    // Across groups the order is fixed. One case it gets wrong: an autocomplete list (a popover)
     // that an alert's text field opens goes under the alert, which then covers it.
-    windows.sort_by_key(|(layer, _)| *layer);
+    windows.sort_by_key(|(stack, _)| *stack);
     let app = Node {
         kind: "Application".into(),
         frame: Rect { x: 0.0, y: 0.0, w: screen.width, h: screen.height },
@@ -93,80 +121,103 @@ pub fn to_tree(xml: &str, ctx: &MapCtx) -> Result<Tree, String> {
     Ok(Tree::of(&to_source(xml, ctx)?, view))
 }
 
-/// Where a window stacks; declared bottom to top.
+/// Where a window stacks; declared bottom to top. Geometry and role decide it, never a dialog
+/// signal, so a window that covers the screen stays under the bars.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Layer {
-    App,
+enum Stack {
+    Covering,
     Bars,
     Popover,
     Alert,
     Keyboard,
 }
 
-impl Layer {
-    fn kind(self) -> &'static str {
+/// What a window is, from itself alone.
+#[derive(Debug, Clone, Copy)]
+enum Role {
+    Bar,
+    Keyboard,
+    /// At least [`FULL_SCREEN_SHARE`] of the screen.
+    Covering {
+        dialog: bool,
+    },
+    /// Leaves part of the screen free.
+    Overlay {
+        dialog: bool,
+    },
+}
+
+/// The kind a window's node has in the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    App,
+    Bar,
+    Popover,
+    Alert,
+    Keyboard,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
         match self {
-            Layer::App => "Window",
+            Kind::App => "Window",
             // `Tree::of` makes a `Toolbar` and what is in it floating blockers: they cover the
             // app's plain and scrolling elements, not a keyboard or a dialog.
-            Layer::Bars => "Toolbar",
-            Layer::Popover => "Popover",
-            Layer::Alert => "Alert",
-            Layer::Keyboard => "Keyboard",
+            Kind::Bar => "Toolbar",
+            Kind::Popover => "Popover",
+            Kind::Alert => "Alert",
+            Kind::Keyboard => "Keyboard",
         }
     }
 }
 
-/// One window as a node of its kind, with the window's root under it.
-fn window(root: &AndroidNode, ctx: &MapCtx) -> (Layer, Node) {
-    let screen = ctx.display.screen();
-    let frame = frame(root.bounds_px, ctx.display);
+fn role(root: &AndroidNode, ctx: &MapCtx) -> Role {
+    let window = frame(root.bounds_px, ctx.display);
+    let covers = covers_screen(window, ctx.display.screen());
     let dialog_ids =
         root.nodes().any(|n| n.resource_id.ends_with(":id/alertTitle") || n.resource_id == "android:id/button1");
+    if (root.package == SYSTEM_UI && !dialog_ids) || (!covers && is_taskbar(root)) {
+        return Role::Bar;
+    }
+    if ctx.ime_package == Some(root.package.as_str()) {
+        return Role::Keyboard;
+    }
+    // A pane title marks a dialog in any language, Compose ones too, which have no ids. In a
+    // window that covers the screen only on a node of the window's size: an app's own panes have
+    // titles too (a navigation drawer, "Showing search suggestions" on a list in `keyboard-up`).
+    let pane = root
+        .nodes()
+        .any(|n| !n.pane_title.trim().is_empty() && (!covers || same_frame(frame(n.bounds_px, ctx.display), window)));
+    let dialog = dialog_ids || ctx.dialog_packages.contains(&root.package) || pane;
+    if covers { Role::Covering { dialog } } else { Role::Overlay { dialog } }
+}
+
+/// One window as a node of `kind`, with the window's root under it.
+fn window(root: &AndroidNode, kind: Kind, ctx: &MapCtx) -> Node {
+    let screen = ctx.display.screen();
+    let frame = frame(root.bounds_px, ctx.display);
     let system_ui = root.package == SYSTEM_UI;
-    let covers = covers_screen(frame, screen);
-    let layer = if (system_ui && !dialog_ids) || (!covers && is_taskbar(root)) {
-        Layer::Bars
-    } else if ctx.ime_package == Some(root.package.as_str()) {
-        Layer::Keyboard
-    } else if dialog_ids || ctx.dialog_packages.contains(&root.package) || has_pane_title(root, PANE_DEPTH) {
-        // Before the size: a dialog with a long list can be nearly as big as the screen. A pane
-        // title marks a dialog in any language, Compose ones too, which have no ids; near the
-        // root it is the dialog's own. A full-screen window of a dialog package (the permission
-        // manager screens) becomes an `Alert` too; while it fills the screen `Tree::of` does not
-        // list it, so `alert()` stays `None`.
-        Layer::Alert
-    } else if covers {
-        Layer::App
-    } else if has_pane_title(root, usize::MAX) {
-        // A pane title deep in the window only after the size: an app's own panes have titles
-        // too ("Showing search suggestions", 16 levels down the Settings search window in
-        // `keyboard-up`).
-        Layer::Alert
-    } else {
-        Layer::Popover
-    };
     // In a bar every text is cleared; elsewhere only SystemUI's, except in its own dialogs.
-    let text = match layer {
-        Layer::Bars => Text::None,
+    let text = match kind {
+        Kind::Bar => Text::None,
         _ if system_ui => Text::All,
         _ => Text::NotSystemUi,
     };
     // An alert is named by its first text, as iOS names it by its title: the title of an
     // AlertDialog, the question of a permission prompt.
-    let label = match layer {
-        Layer::Alert => root.nodes().filter(|n| text.keeps(n)).map(label).find(|l| !l.is_empty()).unwrap_or_default(),
+    let label = match kind {
+        Kind::Alert => root.nodes().filter(|n| text.keeps(n)).map(label).find(|l| !l.is_empty()).unwrap_or_default(),
         _ => String::new(),
     };
     // The package is the window's name: a covered element says what covers it (the keyboard's
     // first text is a button of its toolbar), and the keyboard or a popover is listed.
-    let name = if layer == Layer::Bars { String::new() } else { root.package.trim().to_owned() };
-    let mut children = match layer {
-        Layer::Keyboard | Layer::Popover | Layer::Alert => slabs(frame, screen, &root.package),
-        Layer::App | Layer::Bars => Vec::new(),
+    let name = if kind == Kind::Bar { String::new() } else { root.package.trim().to_owned() };
+    let mut children = match kind {
+        Kind::Keyboard | Kind::Popover | Kind::Alert => slabs(frame, screen, &root.package),
+        Kind::App | Kind::Bar => Vec::new(),
     };
     children.push(node(root, ctx.display, text));
-    (layer, Node { kind: layer.kind().into(), label, name, value: String::new(), frame, children })
+    Node { kind: kind.name().into(), label, name, value: String::new(), frame, children }
 }
 
 /// Which texts of a window are kept.
@@ -187,9 +238,11 @@ impl Text {
     }
 }
 
-/// Whether `n` or a node at most `depth` levels under it has a pane title.
-fn has_pane_title(n: &AndroidNode, depth: usize) -> bool {
-    !n.pane_title.trim().is_empty() || (depth > 0 && n.children.iter().any(|c| has_pane_title(c, depth - 1)))
+/// Whether `a` and `b` are the same rectangle, give or take [`PANE_SLOP`].
+fn same_frame(a: Rect, b: Rect) -> bool {
+    [(a.x, b.x), (a.y, b.y), (a.x + a.w, b.x + b.w), (a.y + a.h, b.y + b.h)]
+        .iter()
+        .all(|(p, q)| (p - q).abs() <= PANE_SLOP)
 }
 
 /// Launcher3's taskbar: the window's own `taskbar_container` is its root or at most two levels
