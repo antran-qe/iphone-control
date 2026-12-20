@@ -15,6 +15,7 @@ mod fake_adb;
 pub mod lease;
 pub mod registry;
 mod scope;
+mod select;
 mod server;
 pub mod state;
 pub mod supervise;

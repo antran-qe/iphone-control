@@ -23,6 +23,7 @@ use crate::apps::{
 };
 use crate::core::{Daemon, Inner, describe_state};
 use crate::dev::Dev;
+use crate::select::ApartWork;
 use crate::supervise::Conn;
 use crate::unlock::ensure_unlocked;
 
@@ -358,7 +359,8 @@ pub(crate) enum Remote {
 }
 
 impl Remote {
-    async fn shell(&self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
+    /// `cmd` in the device's shell, given up after `timeout`
+    pub(crate) async fn shell(&self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
         match self {
             Remote::Adb { adb, serial } => adb.shell(serial, cmd, timeout).await.map_err(|e| shell_failure(cmd, e)),
             #[cfg(test)]
@@ -445,12 +447,14 @@ impl Daemon {
     /// installs queue among themselves alone. While it runs, the maker's installer asking to confirm (MIUI's "Install
     /// via USB", [`oem::OemProfile::install_confirm_packages`](ictl_android::oem::OemProfile)) is reported as a system
     /// alert in the way, at once; the install goes on behind the answer. The packages kept are read again once it
-    /// ends. Returns the text and whether it reports a dialog. The iOS daemon's `install_app`, its words
+    /// ends. `work`: counted until the install ends ([`crate::select::Apart`]). Returns the text and whether it reports a
+    /// dialog. The iOS daemon's `install_app`, its words
     pub(crate) async fn install_app(
         self: &Arc<Self>,
         remote: Remote,
         conn: Conn,
         path: &str,
+        work: ApartWork,
     ) -> Result<(String, bool), Failure> {
         let queued = Arc::clone(&self.installing).lock_owned().await;
         // on a task of its own: it ends, and the packages kept are forgotten, even when the caller goes away or a
@@ -460,6 +464,7 @@ impl Daemon {
             let r = remote.install(&apk).await;
             d.forget_installed(&on).await;
             drop(queued);
+            drop(work);
             r
         }));
         loop {

@@ -20,7 +20,7 @@ use tokio::sync::{Mutex, MutexGuard, oneshot};
 use crate::core::{CallCtx, Daemon, Inner, MAX_GESTURE_SECONDS, MAX_WAIT_MS, STALE, describe_state};
 use crate::scope::Gated;
 use crate::tools::gesture::{self, Stroke};
-use crate::tools::{self, alert, apps, keys, observe, text};
+use crate::tools::{self, alert, apps, keys, logs, observe, text};
 use crate::unlock::with_unlock_note;
 
 /// The caller's going away ([`CallCtx::gone`])
@@ -104,6 +104,10 @@ impl Daemon {
     ) -> Response {
         if matches!(req, Request::InstallApp { .. } | Request::UninstallApp { .. }) {
             return Box::pin(self.handle_apart(req, queued_at, received, ctx, admission)).await;
+        }
+        // with the device lock, but not a request on the connection it arrived on: it changes the connection
+        if matches!(req, Request::SelectDevice { .. }) {
+            return Box::pin(self.select_admitted(&req, queued_at, ctx, admission)).await;
         }
         // a check the page repeats anyway: only while nothing else wants the device
         let background = ctx.background
@@ -309,10 +313,57 @@ impl Daemon {
                 outcome.alert_reported = alert;
                 t
             }),
-            _ => Err(Failure::preflight(ictl_l10n::tr!(
-                "安卓守护进程还不支持这个请求",
-                "The Android daemon doesn't serve this request yet"
-            ))),
+            Request::ListDevices { links } => {
+                let (t, devices) = self.list_devices_text(g, links);
+                data = devices;
+                Ok(t)
+            }
+            // through adb: the agent isn't needed
+            Request::AppLogs { ref process, ref grep, since_secs, limit, errors_only } => match self.remote(g) {
+                Ok((remote, _)) => {
+                    let since = Duration::from_secs(since_secs);
+                    logs::app_logs(&remote, process, grep, since, limit, errors_only).await
+                }
+                Err(f) => Err(f),
+            },
+            Request::CrashReports { ref filter, ref name } => match self.remote(g) {
+                Ok((remote, _)) => logs::crash_reports(&remote, filter, name).await,
+                Err(f) => Err(f),
+            },
+            // answered before the device lock is held here: the snapshot, the tasks' requests, what Android has no
+            // counterpart for ([`not_on_android`]), install and uninstall ([`Self::handle_apart`]), the selection
+            // ([`Daemon::select_admitted`]). Every request is listed, so a new one is given its place
+            Request::Daemon
+            | Request::InstallApp { .. }
+            | Request::UninstallApp { .. }
+            | Request::SelectDevice { .. }
+            | Request::TaskOpen { .. }
+            | Request::TaskEvents { .. }
+            | Request::TaskList
+            | Request::TaskControl { .. }
+            | Request::TaskAgent
+            | Request::TaskCheck
+            | Request::TaskStep { .. }
+            | Request::TaskStepDone { .. }
+            | Request::TaskConfirm { .. }
+            | Request::TaskNote { .. }
+            | Request::TaskFinish { .. }
+            | Request::Resign { .. }
+            | Request::SetupStep { .. }
+            | Request::PinCurrent { .. }
+            | Request::WdaForward { .. }
+            | Request::MjpegStream
+            | Request::ScreenStream
+            | Request::WebTargets
+            | Request::WebEval { .. }
+            | Request::Wifi { .. }
+            | Request::WifiList
+            | Request::UnlockReset
+            | Request::UnlockResetDevice { .. }
+            | Request::Touch { .. }
+            | Request::Doctor => {
+                Err(Failure::msg(ictl_l10n::tr!("这个请求不在这里处理", "This request isn't answered here")))
+            }
         };
         let r = r.map_or_else(failure_response, |t| Response::text_data(t, outcome, data));
         with_unlock_note(r, g.unlock.took.take())
@@ -334,7 +385,7 @@ impl Daemon {
         {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
-        let (remote, conn, package, device) = loop {
+        let (remote, conn, package, device, work) = loop {
             let mut g =
                 match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
                     Ok(g) => g,
@@ -358,9 +409,11 @@ impl Daemon {
                 _ => None,
             };
             let device = response_device(&g);
+            // counted before the device lock goes: a switch that takes it next sees the work under way
+            let work = self.apart.start(matches!(req, Request::InstallApp { .. }));
             drop(g);
             match self.preflight_task_check(&req, admission, &mut ctx.gone) {
-                TaskCheck::Admitted => break (remote, conn, package, device),
+                TaskCheck::Admitted => break (remote, conn, package, device, work),
                 TaskCheck::Refused(r) => return r,
                 TaskCheck::Retry => {}
                 TaskCheck::Wait(t) => {
@@ -373,11 +426,15 @@ impl Daemon {
         };
         let mut outcome = Outcome::default();
         let r = match (&req, package) {
-            (Request::InstallApp { path }, _) => self.install_app(remote, conn, path).await.map(|(t, alert)| {
+            (Request::InstallApp { path }, _) => self.install_app(remote, conn, path, work).await.map(|(t, alert)| {
                 outcome.alert_reported = alert;
                 t
             }),
-            (_, Some(package)) => self.uninstall_app(remote, conn, &package).await,
+            (_, Some(package)) => {
+                let r = self.uninstall_app(remote, conn, &package).await;
+                drop(work);
+                r
+            }
             _ => unreachable!("an uninstall has its package"),
         };
         self.record_action();

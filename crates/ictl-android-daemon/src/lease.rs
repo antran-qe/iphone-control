@@ -108,6 +108,19 @@ pub fn try_claim(dir: &Path, id: &DeviceId, holder: &Holder) -> io::Result<Claim
     Ok(Claim::Held(read_hint(&file).filter(|h| pid_alive(h.pid))))
 }
 
+/// What the holder of `id`'s lease in `dir` says of itself, without taking the lease (as the iOS daemon's
+/// `lease::holder`): `None` when no one holds it, the hint can't be read, or its process has ended. Nothing is created:
+/// a lease no one ever took has no file
+pub fn holder(dir: &Path, id: &DeviceId) -> Option<Holder> {
+    let file = ictl_fs::open_read_no_follow(&dir.join(format!("{}.lock", lease_file_name(id)))).ok()?;
+    let probe = file.try_clone().ok()?;
+    // a shared lock is refused while an exclusive one is held; any other error says nothing
+    match ictl_fs::FileLock::try_lock_shared_file(probe) {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => read_hint(&file).filter(|h| pid_alive(h.pid)),
+        _ => None,
+    }
+}
+
 /// Whether the process `pid` exists (`kill(pid, 0)`; a process of another user counts). Zero and what is no pid are
 /// not processes
 fn pid_alive(pid: u32) -> bool {
@@ -186,6 +199,19 @@ mod tests {
         }
         drop(first);
         let _again = got(try_claim(&dir, &id(), &Holder::instance("b")).unwrap());
+    }
+
+    #[test]
+    fn holder_is_read_without_taking_the_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(holder(tmp.path(), &id()), None, "never taken: no file");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0, "nothing created");
+        let lease = got(try_claim(tmp.path(), &id(), &Holder::instance("a")).unwrap());
+        assert_eq!(holder(tmp.path(), &id()).and_then(|h| h.instance_name().map(str::to_owned)).as_deref(), Some("a"));
+        drop(lease);
+        assert_eq!(holder(tmp.path(), &id()), None, "let go of");
+        // read, not taken: anyone may take it now
+        let _again = got(try_claim(tmp.path(), &id(), &Holder::instance("b")).unwrap());
     }
 
     #[test]

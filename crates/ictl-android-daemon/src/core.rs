@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Notify, watch};
 use crate::apps::Installed;
 use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
+use crate::select::Apart;
 use crate::state::{self, Saved};
 use crate::supervise::{self, Conn, Launch, Supervisor};
 use crate::unlock::Unlock;
@@ -128,6 +129,8 @@ pub struct Daemon {
     pub(crate) attachment: AtomicU64,
     /// Held by the install running: installs queue among themselves (an APK goes to the same place on the device)
     pub(crate) installing: Arc<Mutex<()>>,
+    /// Installs and uninstalls under way without the device lock: no switch meanwhile ([`crate::select`])
+    pub(crate) apart: Arc<Apart>,
     /// What install and uninstall reach in this crate's tests ([`crate::tools::apps::Remote`])
     #[cfg(test)]
     pub(crate) fake_remote: Arc<crate::tools::apps::FakeRemote>,
@@ -191,6 +194,7 @@ impl Daemon {
             last_action: std::sync::Mutex::new(None),
             attachment: AtomicU64::new(0),
             installing: Arc::new(Mutex::new(())),
+            apart: Arc::default(),
             #[cfg(test)]
             fake_remote: Arc::default(),
         })
@@ -233,7 +237,7 @@ impl Daemon {
     /// The device controlled from now on (`None`: none). Another device, or the same one reached another way (or
     /// again), is another connection: what was read of the screen is forgotten, and a task on the device looks again
     /// before it acts
-    fn set_current(&self, g: &mut Inner, next: Option<Current>) {
+    pub(crate) fn set_current(&self, g: &mut Inner, next: Option<Current>) {
         let before = g.current.as_ref().map(Conn::of);
         if before != next.as_ref().map(Conn::of) {
             self.attachment.fetch_add(1, Ordering::SeqCst);
@@ -328,7 +332,7 @@ impl Daemon {
 
     /// Controls `id` (found), its lease taken if this instance doesn't hold it yet. `automatic` (nothing pinned or
     /// selected): when another instance holds it, the other devices found are tried in turn
-    async fn control(&self, g: &mut Inner, found: &Found, id: DeviceId, automatic: bool) {
+    pub(crate) async fn control(&self, g: &mut Inner, found: &Found, id: DeviceId, automatic: bool) {
         if !g.lease.as_ref().is_some_and(|l| l.is_for(&id)) {
             // the device of before is gone, or isn't the one to control: its lease goes first
             self.let_go(g);
@@ -399,7 +403,7 @@ impl Daemon {
     }
 
     /// How this instance's lease describes it, with the device `info`
-    fn holder(&self, info: &DeviceInfo) -> Holder {
+    pub(crate) fn holder(&self, info: &DeviceInfo) -> Holder {
         Holder {
             name: info.name.clone(),
             model: info.product_type.clone(),
@@ -410,7 +414,7 @@ impl Daemon {
 
     /// The lease of `id`, taken if no one holds it ([`lease::try_claim`], which may wait a few milliseconds: on a
     /// blocking thread)
-    async fn claim(&self, id: &DeviceId, holder: Holder) -> std::io::Result<Claim> {
+    pub(crate) async fn claim(&self, id: &DeviceId, holder: Holder) -> std::io::Result<Claim> {
         let (dir, id) = (self.cfg.devices_dir(), id.clone());
         tokio::task::spawn_blocking(move || lease::try_claim(&dir, &id, &holder))
             .await

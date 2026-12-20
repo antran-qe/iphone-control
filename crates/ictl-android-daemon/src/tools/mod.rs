@@ -8,6 +8,7 @@ pub(crate) mod alert;
 pub(crate) mod apps;
 pub(crate) mod gesture;
 pub(crate) mod keys;
+pub(crate) mod logs;
 pub(crate) mod observe;
 pub(crate) mod text;
 
@@ -226,6 +227,7 @@ mod tests {
     mod apps;
     mod gesture;
     mod keys;
+    mod logs;
     mod observe;
     mod text;
 }

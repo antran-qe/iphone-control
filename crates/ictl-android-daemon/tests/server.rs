@@ -159,15 +159,6 @@ async fn status_without_device_says_absent() {
     }
 }
 
-/// A request this daemon doesn't serve yet is answered with an error, never left without a reply
-#[tokio::test]
-async fn unserved_request_is_an_error() {
-    let d = start().await;
-    let unserved = Request::CrashReports { filter: String::new(), name: String::new() };
-    let r = call(&socket_of(&d), &unserved).await.unwrap();
-    assert!(matches!(r, Response::Error { .. }), "{r:?}");
-}
-
 /// One raw request line, and the line answered
 async fn raw(socket: &Path, line: &str) -> Response {
     let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
