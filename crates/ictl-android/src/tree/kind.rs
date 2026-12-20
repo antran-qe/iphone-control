@@ -25,6 +25,8 @@ pub(super) fn of(n: &AndroidNode) -> &'static str {
             "ScrollView"
         }
         "WebView" => "WebView",
+        // Not in the spec's table: what `Tree::loading` looks for.
+        "ProgressBar" => "ActivityIndicator",
         _ => "",
     };
     if !by_class.is_empty() {

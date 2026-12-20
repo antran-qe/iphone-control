@@ -4,6 +4,8 @@
 //! on emulator-5554 (API 36, Gboard). Each `.xml` has a `.json` beside it with the display and the
 //! input method package at the time of the capture. `keyboard-first.xml` is `keyboard-up.xml`
 //! with the keyboard window moved to the front of the dump; nothing else changed.
+//! `navbar-three-button.xml` has 3-button navigation (drawn by Launcher3's taskbar window on API
+//! 36), `keyboard-landscape.xml` a docked keyboard with the screen turned 90 degrees.
 
 use ictl_android::display::Display;
 use ictl_android::tree::{self, MapCtx};
@@ -17,7 +19,7 @@ const IME: &str = "com.google.android.inputmethod.latin";
 const SYSTEM_UI: &str = "com.android.systemui";
 /// A row of the Settings search results that the floating keyboard hides completely.
 const UNDER_KEYBOARD: &str = "Only download data on Wi-Fi";
-const ALL: [&str; 9] = [
+const ALL: [&str; 11] = [
     "settings-home",
     "settings-list-scrolled",
     "keyboard-up",
@@ -27,7 +29,11 @@ const ALL: [&str; 9] = [
     "chrome-page",
     "compose-app-info",
     "compose-dialog",
+    "navbar-three-button",
+    "keyboard-landscape",
 ];
+/// A row of App info scrolled behind the 3-button navigation bar.
+const BEHIND_NAV_BAR: &str = "Remove permissions, delete temporary files, stop notifications, and archive the app";
 
 struct Fixture {
     xml: String,
@@ -135,27 +141,77 @@ fn keyboard_last(xml: &str) -> String {
     out.join("\r\n")
 }
 
+/// Every text and id of the system bars' windows in a dump: SystemUI's, and Launcher3's taskbar.
+fn bar_texts(xml: &str) -> Vec<String> {
+    let raw = tree::parse_hierarchy(xml).unwrap();
+    let bar = |w: &&tree::AndroidNode| {
+        w.package == SYSTEM_UI || w.nodes().any(|n| n.resource_id.ends_with(":id/taskbar_container"))
+    };
+    let mut said = Vec::new();
+    for n in raw.iter().filter(bar).flat_map(|w| w.nodes()) {
+        let id = n.resource_id.split_once(":id/").map_or("", |(_, id)| id);
+        said.extend(
+            [n.text.trim(), n.content_desc.trim(), id].into_iter().filter(|s| !s.is_empty()).map(str::to_owned),
+        );
+    }
+    said
+}
+
+fn assert_no_bar_text(name: &str, said: &[String], tree: &Tree) {
+    for e in &tree.elements {
+        for s in [&e.label, &e.name, &e.value] {
+            assert!(!said.contains(s), "{name}: {} comes from a system bar", e.describe());
+        }
+    }
+}
+
 #[test]
 fn systemui_bars_are_dropped() {
     let f = fixture("settings-home");
-    let raw = tree::parse_hierarchy(&f.xml).unwrap();
-    let mut said = Vec::new();
-    let mut stack: Vec<&tree::AndroidNode> = raw.iter().filter(|w| w.package == SYSTEM_UI).collect();
-    while let Some(n) = stack.pop() {
-        said.extend([n.text.trim(), n.content_desc.trim()].into_iter().filter(|s| !s.is_empty()));
-        stack.extend(&n.children);
-    }
-    assert!(said.contains(&"Battery 100 percent."), "the dump has a status bar: {said:?}");
+    let said = bar_texts(&f.xml);
+    assert!(said.iter().any(|s| s == "Battery 100 percent."), "the dump has a status bar: {said:?}");
 
     let source = source_of(&f.xml, &f.display, f.ime.as_deref());
-    assert_eq!(window_kinds(&source), ["Window"], "only the Settings window is left");
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar"], "the status bar stays, as a bar");
+    let bar = &source.roots[0].children[1];
+    assert!(bar.nodes().all(|n| n.label.is_empty() && n.name.is_empty() && n.value.is_empty()), "{bar:?}");
+    assert!(bar.nodes().count() > 10, "its nodes keep their frames");
     let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
-    for e in &tree.elements {
-        for s in [&e.label, &e.name, &e.value] {
-            assert!(!said.contains(&s.as_str()), "{} comes from SystemUI", e.describe());
-        }
-    }
+    assert_no_bar_text("settings-home", &said, &tree);
     assert!(!ictl_ui::find(&tree.elements, "Network & internet").is_empty());
+}
+
+#[test]
+fn nothing_from_a_system_bar_is_listed() {
+    for name in ALL {
+        let f = fixture(name);
+        assert_no_bar_text(name, &bar_texts(&f.xml), &tree_of(&f.xml, &f.display, f.ime.as_deref()));
+    }
+}
+
+#[test]
+fn navigation_bar_covers_the_row_behind_it() {
+    let f = fixture("navbar-three-button");
+    let said = bar_texts(&f.xml);
+    for button in ["Back", "Home", "Recents"] {
+        assert!(said.iter().any(|s| s == button), "{button}: {said:?}");
+    }
+    let source = source_of(&f.xml, &f.display, f.ime.as_deref());
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Toolbar"], "app, then status bar and taskbar");
+    let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
+    let row = only(&tree, BEHIND_NAV_BAR);
+    assert!(row.in_scroll());
+    let tap = tree.tap_point(row);
+    let nav_top = 2298.0 / 2.625;
+    match &tap {
+        TapPoint::Covered { .. } => {}
+        TapPoint::Moved { at, .. } => assert!(at.1 < nav_top, "{tap:?}"),
+        TapPoint::Center(_) => panic!("the tap would press a navigation button: {tap:?}"),
+    }
+    // A row well above the bar is not in its way. (`Tree::of` widens a bar in the lower part of
+    // the screen by 24 points, as iOS's glass bars take taps that far out: the row right above the
+    // bar, "Manage app if unused", is tapped at its upper part.)
+    assert!(matches!(tree.tap_point(only(&tree, "Unused app settings")), TapPoint::Center(_)));
 }
 
 #[test]
@@ -181,9 +237,10 @@ fn a_systemui_dialog_is_kept_and_its_nodes_elsewhere_are_not() {
         ),
     ]);
     let source = source_of(&xml, &display, Some(IME));
-    assert_eq!(window_kinds(&source), ["Window", "Alert"]);
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Alert"]);
     assert!(node_labelled(&source, "Injected").is_empty());
     assert!(node_labelled(&source, "3:03").is_empty());
+    assert!(source.nodes().any(|n| n.frame.y == 500.0 / 2.625), "a SystemUI node keeps its frame");
     let tree = tree_of(&xml, &display, Some(IME));
     assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Allow USB debugging?"));
 }
@@ -224,6 +281,9 @@ fn kinds_follow_the_table() {
             node("android.widget.CheckBox", r#"text="c1" checkable="true" checked="false""#),
             node("android.widget.Switch", r#"text="s1" checkable="true" checked="false""#),
             node("android.widget.ToggleButton", r#"text="s2" checkable="true" checked="true""#),
+            node("android.widget.CheckBox", r#"text="c2" checkable="true" selected="true""#),
+            node("android.widget.EditText", r#"text="Hint" showing-hint="true" resource-id="com.example.app:id/f4""#),
+            node("android.widget.ProgressBar", r#"resource-id="com.example.app:id/p1""#),
             node("android.widget.ImageView", r#"content-desc="i1""#),
             node(
                 "androidx.recyclerview.widget.RecyclerView",
@@ -242,6 +302,7 @@ fn kinds_follow_the_table() {
         .concat(),
     )]);
     let source = source_of(&xml, &emulator(), Some(IME));
+    assert!(tree_of(&xml, &emulator(), Some(IME)).loading, "a progress bar on screen is loading");
     let kind = |text: &str| {
         let by_label = node_labelled(&source, text);
         let n = if by_label.is_empty() { node_named(&source, text) } else { by_label[0] };
@@ -257,6 +318,10 @@ fn kinds_follow_the_table() {
     assert_eq!(kind("c1"), ("CheckBox", "0"));
     assert_eq!(kind("s1"), ("Switch", "0"));
     assert_eq!(kind("s2"), ("Switch", "1"));
+    assert_eq!(kind("c2"), ("CheckBox", "1"), "selected counts as on");
+    assert_eq!(kind("f4"), ("TextField", ""), "a hint is not a value");
+    assert_eq!(node_named(&source, "f4").label, "Hint");
+    assert_eq!(source.nodes().filter(|n| n.kind == "ActivityIndicator").count(), 1, "a ProgressBar");
     assert_eq!(kind("i1"), ("Image", ""));
     assert_eq!(kind("r1"), ("ScrollView", ""));
     assert_eq!(kind("r2"), ("ScrollView", ""));
@@ -312,7 +377,7 @@ fn keyboard_listed_first_still_covers() {
     ] {
         let f = fixture("keyboard-up");
         let source = source_of(&xml, &f.display, Some(IME));
-        assert_eq!(window_kinds(&source), ["Window", "Keyboard"], "{name}");
+        assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Keyboard"], "{name}");
         let tree = tree_of(&xml, &f.display, Some(IME));
         let tap = tree.tap_point(only(&tree, UNDER_KEYBOARD));
         assert!(matches!(tap, TapPoint::Covered { .. }), "{name}: {tap:?}");
@@ -322,21 +387,103 @@ fn keyboard_listed_first_still_covers() {
 }
 
 #[test]
-fn windows_stack_app_popover_alert_keyboard() {
+fn windows_stack_app_bars_popover_alert_keyboard() {
+    // Listed top first, as the device does within a kind.
     let xml = hierarchy(&[
         window(IME, "[0,1541][1080,2424]", ""),
         window("com.google.android.permissioncontroller", "[28,757][1052,1745]", ""),
         window("com.example.app", "[0,900][1080,1300]", ""),
+        window(SYSTEM_UI, "[0,0][1080,142]", ""),
         window("com.example.app", "[0,0][1080,2424]", ""),
         window("com.example.other", "[0,100][500,400]", ""),
         window("com.example.app", "[0,0][1080,2290]", ""),
+        window("com.example.app", "[0,0][900,2424]", ""),
     ]);
     let source = source_of(&xml, &emulator(), Some(IME));
-    assert_eq!(window_kinds(&source), ["Window", "Window", "Popover", "Popover", "Alert", "Keyboard"]);
-    let tops: Vec<f64> = source.roots[0].children.iter().map(|w| (w.frame.y * 2.625).round()).collect();
-    assert_eq!(tops, [0.0, 0.0, 900.0, 100.0, 757.0, 1541.0], "same rank keeps the dump order");
-    let heights: Vec<f64> = source.roots[0].children[..2].iter().map(|w| (w.frame.h * 2.625).round()).collect();
-    assert_eq!(heights, [2424.0, 2290.0]);
+    assert_eq!(
+        window_kinds(&source),
+        ["Window", "Window", "Toolbar", "Popover", "Popover", "Popover", "Alert", "Keyboard"]
+    );
+    let px = |f: f64| (f * 2.625).round();
+    let tops: Vec<f64> = source.roots[0].children.iter().map(|w| px(w.frame.y)).collect();
+    assert_eq!(tops, [0.0, 0.0, 0.0, 0.0, 100.0, 900.0, 757.0, 1541.0], "within a kind, the reverse of the dump");
+    let sizes: Vec<(f64, f64)> = source.roots[0].children.iter().map(|w| (px(w.frame.w), px(w.frame.h))).collect();
+    assert_eq!(sizes[..2], [(1080.0, 2290.0), (1080.0, 2424.0)], "a window that stops at a bar is the app");
+    assert_eq!(sizes[3], (900.0, 2424.0), "a window narrower than 85% of the screen is not the app");
+}
+
+#[test]
+fn alert_listed_before_the_app_still_covers() {
+    let xml = hierarchy(&[
+        window(
+            "com.example.app",
+            "[100,800][980,1600]",
+            r#"<android.widget.TextView package="com.example.app" class="android.widget.TextView" text="Delete?" resource-id="android:id/alertTitle" bounds="[150,850][930,950]" />"#,
+        ),
+        window(
+            "com.example.app",
+            "[0,0][1080,2424]",
+            r#"<android.widget.Button package="com.example.app" class="android.widget.Button" text="Under" bounds="[200,1000][800,1100]" />"#,
+        ),
+    ]);
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    assert!(matches!(tree.tap_point(only(&tree, "Under")), TapPoint::Covered { .. }));
+    assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Delete?"));
+}
+
+#[test]
+fn a_large_alert_blocks_between_its_buttons() {
+    // An alert over 78% of the screen, with one button at its foot: the app's button lies under
+    // the alert's empty middle.
+    let xml = hierarchy(&[
+        window(
+            "com.google.android.permissioncontroller",
+            "[0,300][1080,2200]",
+            r#"<android.widget.TextView package="com.google.android.permissioncontroller" class="android.widget.TextView" text="Allow?" bounds="[100,350][980,450]" />
+               <android.widget.Button package="com.google.android.permissioncontroller" class="android.widget.Button" text="Allow" bounds="[100,2000][980,2150]" />"#,
+        ),
+        window(
+            "com.example.app",
+            "[0,0][1080,2424]",
+            r#"<android.widget.Button package="com.example.app" class="android.widget.Button" text="Under" bounds="[100,1000][980,1100]" />"#,
+        ),
+    ]);
+    let source = source_of(&xml, &emulator(), Some(IME));
+    let alert = &source.roots[0].children[1];
+    let slabs: Vec<_> = alert.children.iter().filter(|c| c.kind == "Other" && c.children.is_empty()).collect();
+    assert_eq!(slabs.len(), 2, "{:?}", alert.children);
+    let screen = emulator().screen();
+    for s in &slabs {
+        assert!(s.frame.w * s.frame.h < screen.width * screen.height * 0.5);
+        assert!(s.label.is_empty() && s.name.is_empty());
+    }
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    assert!(matches!(tree.tap_point(only(&tree, "Under")), TapPoint::Covered { .. }));
+    assert!(matches!(tree.tap_point(only(&tree, "Allow")), TapPoint::Center(_)), "its own button is free");
+}
+
+#[test]
+fn landscape_keyboard_covers_what_is_under_it() {
+    let f = fixture("keyboard-landscape");
+    let screen = f.display.screen();
+    assert!(screen.width > screen.height, "{screen:?}");
+    let source = source_of(&f.xml, &f.display, f.ime.as_deref());
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Keyboard"]);
+    let keyboard = source.roots[0].children[2].frame;
+    assert!(keyboard.w * keyboard.h > screen.width * screen.height * 0.5, "too big to be a blocker itself");
+    let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
+    let inside = |p: (f64, f64)| {
+        p.0 >= keyboard.x && p.0 < keyboard.x + keyboard.w && p.1 >= keyboard.y && p.1 < keyboard.y + keyboard.h
+    };
+    for text in ["Turn on RCS chats", "Messages"] {
+        let tap = tree.tap_point(only(&tree, text));
+        match &tap {
+            TapPoint::Covered { .. } => {}
+            TapPoint::Moved { at, .. } => assert!(!inside(*at), "{text}: {tap:?}"),
+            TapPoint::Center(_) => panic!("{text}: {tap:?}"),
+        }
+    }
+    assert!(matches!(tree.tap_point(only(&tree, "Device only")), TapPoint::Center(_)), "above the keyboard");
 }
 
 #[test]
@@ -354,21 +501,23 @@ fn permission_dialog_is_an_alert() {
 #[test]
 fn app_alert_is_an_alert() {
     let source = fixture_source("app-alert");
-    assert_eq!(window_kinds(&source), ["Alert"], "Settings is no dialog package: the alert ids tell");
+    assert_eq!(window_kinds(&source), ["Toolbar", "Alert"], "Settings is no dialog package: the alert ids tell");
     let tree = fixture_tree("app-alert");
     assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Select Private DNS Mode"));
     assert!(matches!(tree.tap_point(only(&tree, "Save")), TapPoint::Center(_)));
 }
 
 #[test]
-fn compose_dialog_without_alert_ids_is_a_popover() {
+fn compose_dialog_is_an_alert_by_its_pane_title() {
     // A Compose AlertDialog has neither `alertTitle` nor `button1`, and Settings is no dialog
-    // package: the rules make its window a Popover, so `alert()` does not see it.
+    // package; its `pane-title` tells.
     let source = fixture_source("compose-dialog");
-    assert_eq!(window_kinds(&source), ["Popover"]);
+    assert_eq!(window_kinds(&source), ["Toolbar", "Alert"]);
     let tree = fixture_tree("compose-dialog");
-    assert!(tree.alert().is_none());
-    assert_eq!(only(&tree, "Disable app").kind, "StaticText");
+    let alert = tree.alert().expect("an alert");
+    assert!(alert.label.starts_with("If you disable this app"), "{}", alert.label);
+    assert!(!ictl_behavior::notes::alert_note(&tree).is_empty());
+    assert!(matches!(tree.tap_point(only(&tree, "Disable app")), TapPoint::Center(_)));
 }
 
 #[test]
@@ -383,7 +532,7 @@ fn chrome_target_is_found() {
 #[test]
 fn compose_screen_is_read() {
     let source = fixture_source("compose-app-info");
-    assert_eq!(window_kinds(&source), ["Window"]);
+    assert_eq!(window_kinds(&source), ["Window", "Toolbar"]);
     assert!(source.nodes().any(|n| n.kind == "ScrollView"));
     let tree = fixture_tree("compose-app-info");
     for text in ["App info", "Force stop", "Navigate up", "Permissions"] {
@@ -416,7 +565,8 @@ fn every_fixture_has_a_display_and_no_email() {
     assert!(has_email("x name.surname@example.com y") && !has_email("127.0.0.1:18080 @ home"));
     for name in ALL {
         let f = fixture(name);
-        assert_eq!((f.display.screen().width * 2.625).round(), 1080.0, "{name}");
+        let screen = f.display.screen();
+        assert_eq!((screen.width.min(screen.height) * 2.625).round(), 1080.0, "{name}");
         assert!(!has_email(&f.xml), "{name} has something like an email address");
     }
 }

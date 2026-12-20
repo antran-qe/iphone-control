@@ -17,6 +17,9 @@ pub struct AndroidNode {
     pub resource_id: String,
     pub text: String,
     pub content_desc: String,
+    /// The accessibility pane title: set on the root of a dialog (Compose too), a sheet, a
+    /// status bar.
+    pub pane_title: String,
     /// `[left, top, right, bottom]` in px, in the current orientation.
     pub bounds_px: [i32; 4],
     pub clickable: bool,
@@ -26,6 +29,8 @@ pub struct AndroidNode {
     pub selected: bool,
     pub password: bool,
     pub focused: bool,
+    /// `text` is the hint of an empty field, not what was typed.
+    pub showing_hint: bool,
     pub children: Vec<AndroidNode>,
 }
 
@@ -44,8 +49,9 @@ impl AndroidNode {
 /// The windows of a dump: the children of `<hierarchy>`. With `enableMultiWindows` each one is
 /// the root of one window (status bar, app, keyboard, dialog), in no promised order.
 ///
-/// XML that does not parse, ends early, has no `<hierarchy>` or nests deeper than 512 is an
-/// error: a tree read in part would look like a screen without the missing elements.
+/// XML that does not parse (a malformed attribute or entity included), ends early, has no
+/// `<hierarchy>`, has `bounds` that are not `[l,t][r,b]` or nests deeper than 512 is an error: a
+/// tree read in part, or with nodes in the wrong place, would look like a different screen.
 pub fn parse_hierarchy(xml: &str) -> Result<Vec<AndroidNode>, String> {
     let mut reader = quick_xml::Reader::from_str(xml);
     let mut roots = Vec::new();
@@ -81,7 +87,7 @@ pub fn parse_hierarchy(xml: &str) -> Result<Vec<AndroidNode>, String> {
         if open.len() >= MAX_DEPTH {
             return Err(format!("the hierarchy is deeper than {MAX_DEPTH}"));
         }
-        let n = node(&e);
+        let n = node(&e).map_err(|err| format!("bad node at {}: {err}", reader.buffer_position()))?;
         if empty {
             attach(&mut roots, &mut open, n);
         } else {
@@ -97,10 +103,11 @@ fn attach(roots: &mut Vec<AndroidNode>, open: &mut [AndroidNode], n: AndroidNode
     }
 }
 
-fn node(e: &BytesStart) -> AndroidNode {
+fn node(e: &BytesStart) -> Result<AndroidNode, String> {
     let mut n = AndroidNode::default();
-    for a in e.attributes().flatten() {
-        let value = a.normalized_value(XmlVersion::Implicit1_0).map(|v| v.into_owned()).unwrap_or_default();
+    for a in e.attributes() {
+        let a = a.map_err(|err| err.to_string())?;
+        let value = a.normalized_value(XmlVersion::Implicit1_0).map_err(|err| err.to_string())?.into_owned();
         let flag = value == "true";
         match a.key.as_ref() {
             "class" => n.class = value,
@@ -108,7 +115,8 @@ fn node(e: &BytesStart) -> AndroidNode {
             "resource-id" => n.resource_id = value,
             "text" => n.text = value,
             "content-desc" => n.content_desc = value,
-            "bounds" => n.bounds_px = bounds(&value).unwrap_or_default(),
+            "pane-title" => n.pane_title = value,
+            "bounds" => n.bounds_px = bounds(&value).ok_or_else(|| format!("bounds {value:?} are not [l,t][r,b]"))?,
             "clickable" => n.clickable = flag,
             "scrollable" => n.scrollable = flag,
             "checkable" => n.checkable = flag,
@@ -116,6 +124,7 @@ fn node(e: &BytesStart) -> AndroidNode {
             "selected" => n.selected = flag,
             "password" => n.password = flag,
             "focused" => n.focused = flag,
+            "showing-hint" => n.showing_hint = flag,
             _ => {}
         }
     }
@@ -123,7 +132,7 @@ fn node(e: &BytesStart) -> AndroidNode {
     if n.class.is_empty() {
         n.class = e.name().as_ref().to_owned();
     }
-    n
+    Ok(n)
 }
 
 /// `[0,210][1080,378]` as `[left, top, right, bottom]`.
@@ -158,11 +167,24 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_attribute_entity_or_bounds_is_an_error() {
+        for bad in [
+            r#"<hierarchy><node text="a &bogus; b" bounds="[0,0][1,1]" /></hierarchy>"#,
+            r#"<hierarchy><node text="unquoted bounds="[0,0][1,1]" /></hierarchy>"#,
+            r#"<hierarchy><node text=x bounds="[0,0][1,1]" /></hierarchy>"#,
+            r#"<hierarchy><node text="" bounds="[0,0][1080]" /></hierarchy>"#,
+        ] {
+            assert!(parse_hierarchy(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn attributes_are_unescaped_and_the_tag_stands_in_for_a_missing_class() {
-        let xml = r#"<hierarchy><android.view.View text="Sound &amp; vibration" bounds="[1,2][3,4]" checked="true" /></hierarchy>"#;
+        let xml = r#"<hierarchy><android.view.View text="Sound &amp; vibration" bounds="[1,2][3,4]" checked="true" pane-title="Dialog" showing-hint="true" /></hierarchy>"#;
         let n = &parse_hierarchy(xml).unwrap()[0];
         assert_eq!((n.class.as_str(), n.text.as_str()), ("android.view.View", "Sound & vibration"));
         assert_eq!(n.bounds_px, [1, 2, 3, 4]);
-        assert!(n.checked && !n.checkable);
+        assert_eq!(n.pane_title, "Dialog");
+        assert!(n.checked && !n.checkable && n.showing_hint);
     }
 }
