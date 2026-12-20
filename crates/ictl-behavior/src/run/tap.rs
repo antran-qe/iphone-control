@@ -129,7 +129,8 @@ async fn wait_scrolled<S: Surface>(s: &mut S, vertical: bool) -> Option<(Tree, b
 /// Tap the `index`-th element matching `text` / `selector`. With `scroll`, a target not on screen is looked for by
 /// slow swipes until one with exactly that text shows (or the list ends, or `scroll.max` swipes), going back to one
 /// that only contains it if the search passed it. Returns the result text and whether nothing was tapped (`true`:
-/// not found, index out of range, covered, or refused because the cached tree no longer fits the screen).
+/// not found, index out of range, covered, or refused because the cached tree no longer fits the screen or the
+/// foreground app changed).
 ///
 /// The tree read right before tapping becomes [`Caches::before_action`] (taken from [`Caches::seen`]); the daemon
 /// drops it again when nothing was tapped, as iOS's `dispatch` does. A failed [`Surface::tap`] is returned as it
@@ -314,8 +315,9 @@ pub async fn tap_element<S: Surface>(
 /// The loop of the copied [`crate::target::target_at_rest`] (`ictl-daemon/src/tools/input/search.rs:24`, commit
 /// `46b36f6`), reading through the surface itself: an async closure borrowing the surface, as that copy takes, keeps
 /// the compiler from proving [`tap_element`]'s future `Send` for a generic surface ("higher-ranked lifetime error").
-/// Timed with [`tokio::time::Instant`] where the copy uses `std::time::Instant`.
-async fn target_at_rest<S: Surface>(
+/// Timed with [`tokio::time::Instant`] where the copy uses `std::time::Instant`. `rest_loop_matches_the_copy` (in
+/// `run/tests/tap.rs`) runs both on the same scripts, so the two can't drift apart unnoticed.
+pub(super) async fn target_at_rest<S: Surface>(
     s: &mut S,
     c: &mut Caches,
     mut tree: Tree,
@@ -337,12 +339,14 @@ async fn target_at_rest<S: Surface>(
 }
 
 /// A check right before tapping an element: the tap point stays inside the tree's screen and, when tapping from a
-/// cached tree, the orientation didn't flip since it was read. The message when it did, else None.
+/// cached tree, neither did the foreground app change nor the orientation flip since it was read. The message when
+/// one did, else None.
 ///
 /// Port of `Daemon::check_tap_target_context` (`ictl-daemon/src/tools/input/search.rs:436`, commit `46b36f6`), WDA
-/// path. The orientation is the shape of [`Surface::screen`] (in the current orientation) where WDA asks for it.
-/// Left out: the foreground-app check by bundle ID (a [`Surface`] can't name the foreground app) and the native
-/// route's PID check and measured rotation.
+/// path. [`Surface::foreground`] answers where WDA's `active_app` does: asked only when the cached tree names its app,
+/// and skipped when it fails or names none (`Ok(None)`, or empty), as iOS skips a failed or empty `active_app`. The
+/// orientation is the shape of [`Surface::screen`] (in the current orientation) where WDA asks for it. Left out: the
+/// native route's PID check and measured rotation.
 async fn check_tap_target_context<S: Surface>(
     s: &mut S,
     tree: &Tree,
@@ -350,15 +354,31 @@ async fn check_tap_target_context<S: Surface>(
     x: f64,
     y: f64,
 ) -> Option<String> {
+    let mut current_bundle = None;
     let mut current_landscape = None;
-    if from_cache
-        && tree.screen.is_some()
-        && let Ok(screen) = s.screen().await
-    {
-        current_landscape = Some(screen.width > screen.height);
+    if from_cache {
+        if tree.app_bundle.is_some()
+            && let Ok(Some(bundle)) = s.foreground().await
+            && !bundle.is_empty()
+        {
+            current_bundle = Some(bundle);
+        }
+        if tree.screen.is_some()
+            && let Ok(screen) = s.screen().await
+        {
+            current_landscape = Some(screen.width > screen.height);
+        }
     }
-    target_context_drift(tree.screen, (x, y), current_landscape, tree.app_pid, None, tree.app_bundle.as_deref(), None)
-        .map(TargetDrift::message)
+    target_context_drift(
+        tree.screen,
+        (x, y),
+        current_landscape,
+        tree.app_pid,
+        None,
+        tree.app_bundle.as_deref(),
+        current_bundle.as_deref(),
+    )
+    .map(TargetDrift::message)
 }
 
 /// [`tap_element`] stopped before tapping: the task was paused or taken over, or the caller went away.

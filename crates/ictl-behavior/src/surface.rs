@@ -82,6 +82,15 @@ pub trait Surface {
     ) -> impl Future<Output = Result<(), Failure>> + Send;
 
     fn lock_state(&mut self) -> impl Future<Output = Result<LockCheck, Failure>> + Send;
+
+    /// Who has input focus now: `Ok(Some(id))` is the app or system component that currently has it, `Ok(None)`
+    /// means unknown, so the check that asks is skipped (as iOS skips it when WDA names no app). The shared loops
+    /// compare it with [`Tree::app_bundle`] before tapping from a cached tree.
+    ///
+    /// An implementation must report a focus that is not an app (system UI, the notification shade, a dialog) as
+    /// `Some(<its owner id>)`, never `None`, so a tap from a cached tree is refused, as iOS refuses it when
+    /// SpringBoard is in front.
+    fn foreground(&mut self) -> impl Future<Output = Result<Option<String>, Failure>> + Send;
 }
 
 /// A read taken as a swiped list stopped ([`Caches::swiped_tree`]). Mirrors the iOS daemon's `Swiped<T>`.
@@ -170,6 +179,7 @@ mod tests {
         s.tap((1.0, 2.0)).await?;
         s.swipe((1.0, 2.0), (3.0, 4.0), 0.3).await?;
         s.lock_state().await?;
+        s.foreground().await?;
         Ok(())
     }
 

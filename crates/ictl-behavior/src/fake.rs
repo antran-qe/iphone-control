@@ -2,7 +2,8 @@
 //!
 //! Compiled for this crate's own tests and, for other crates, behind the `fake` feature.
 //!
-//! * Trees and PNGs are queues: each read returns the next one, and once the queue runs out the last one repeats.
+//! * Trees, PNGs, lock states and foreground answers are queues: each call returns the next one, and once the queue
+//!   runs out the last one repeats.
 //! * `fail_on(method, n, failure)` makes the n-th call (1-based) of that method fail; `fail_from(method, n, failure)`
 //!   makes that call and every later one fail. A failed call still counts and does not advance a queue.
 //! * Every `tap` and `swipe` attempt is logged with its arguments and outcome, in call order, failed ones included
@@ -24,6 +25,7 @@ pub enum Method {
     Tap,
     Swipe,
     LockState,
+    Foreground,
 }
 
 /// One logged input
@@ -57,6 +59,15 @@ impl Attempt {
 /// Build a [`Tree`] from `(kind, label, frame)` rows, `frame` being `(x, y, w, h)`, under one full-screen
 /// `Application` root. Kinds are iOS names (`Button`, `Keyboard`, `Alert`, ...).
 pub fn tree_of(screen: ScreenSize, rows: &[Row<'_>]) -> Tree {
+    tree_from(None, screen, rows)
+}
+
+/// [`tree_of`] read in the app `app`: the source names it, so [`Tree::app_bundle`] is `Some(app)`
+pub fn tree_in(app: &str, screen: ScreenSize, rows: &[Row<'_>]) -> Tree {
+    tree_from(Some(app), screen, rows)
+}
+
+fn tree_from(app: Option<&str>, screen: ScreenSize, rows: &[Row<'_>]) -> Tree {
     let children = rows
         .iter()
         .map(|&(kind, label, (x, y, w, h))| Node {
@@ -73,7 +84,8 @@ pub fn tree_of(screen: ScreenSize, rows: &[Row<'_>]) -> Tree {
         children,
         ..Node::default()
     };
-    Tree::of(&Source { roots: vec![root], ..Source::default() }, View::from(screen))
+    let source = Source { roots: vec![root], app_bundle: app.map(str::to_owned), ..Source::default() };
+    Tree::of(&source, View::from(screen))
 }
 
 pub struct FakeSurface {
@@ -84,6 +96,8 @@ pub struct FakeSurface {
     last_png: Vec<u8>,
     locks: VecDeque<LockCheck>,
     last_lock: LockCheck,
+    foregrounds: VecDeque<Option<String>>,
+    last_foreground: Option<String>,
     failures: HashMap<(Method, usize), Failure>,
     failures_from: HashMap<Method, (usize, Failure)>,
     calls: HashMap<Method, usize>,
@@ -100,6 +114,8 @@ impl FakeSurface {
             last_png: Vec::new(),
             locks: VecDeque::new(),
             last_lock: LockCheck::default(),
+            foregrounds: VecDeque::new(),
+            last_foreground: None,
             failures: HashMap::new(),
             failures_from: HashMap::new(),
             calls: HashMap::new(),
@@ -122,6 +138,12 @@ impl FakeSurface {
     /// Queue the answers of `lock_state()`; the last one repeats. Unlocked and certain when none is queued
     pub fn with_locks(mut self, locks: impl IntoIterator<Item = LockCheck>) -> Self {
         self.locks.extend(locks);
+        self
+    }
+
+    /// Queue the answers of `foreground()`; the last one repeats. `None` (unknown) when none is queued
+    pub fn with_foregrounds<'a>(mut self, ids: impl IntoIterator<Item = Option<&'a str>>) -> Self {
+        self.foregrounds.extend(ids.into_iter().map(|id| id.map(str::to_owned)));
         self
     }
 
@@ -225,6 +247,11 @@ impl Surface for FakeSurface {
         self.begin(Method::LockState)?;
         Ok(next(&mut self.locks, &mut self.last_lock))
     }
+
+    async fn foreground(&mut self) -> Result<Option<String>, Failure> {
+        self.begin(Method::Foreground)?;
+        Ok(next(&mut self.foregrounds, &mut self.last_foreground))
+    }
 }
 
 #[cfg(test)]
@@ -294,6 +321,28 @@ mod tests {
         assert!(s.tree().await.unwrap().elements.is_empty());
         assert!(s.screenshot_png().await.unwrap().is_empty());
         assert_eq!(s.lock_state().await.unwrap(), LockCheck::default());
+        assert_eq!(s.foreground().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn foregrounds_replay_count_and_fail() {
+        let mut s = FakeSurface::new(SCREEN).with_foregrounds([Some("a"), None, Some("b")]).fail_on(
+            Method::Foreground,
+            2,
+            Failure::msg("dumpsys failed"),
+        );
+        assert_eq!(s.foreground().await.unwrap().as_deref(), Some("a"));
+        assert_eq!(s.foreground().await.unwrap_err().message, "dumpsys failed");
+        assert_eq!(s.foreground().await.unwrap(), None);
+        assert_eq!(s.foreground().await.unwrap().as_deref(), Some("b"));
+        assert_eq!(s.foreground().await.unwrap().as_deref(), Some("b"));
+        assert_eq!(s.calls(Method::Foreground), 5);
+    }
+
+    #[test]
+    fn tree_in_names_the_app() {
+        assert_eq!(tree_in("a", SCREEN, &[]).app_bundle.as_deref(), Some("a"));
+        assert_eq!(tree_of(SCREEN, &[]).app_bundle, None);
     }
 
     #[test]
