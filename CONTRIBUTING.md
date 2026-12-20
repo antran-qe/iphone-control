@@ -117,6 +117,13 @@ Notes:
 - **Errors:** the daemon returns `crate::error::Result` (`ictl_daemon::error::Error`): WDA's, the device's and unlocking's errors pass through `?` as they are, the daemon's own messages are `Error::Msg`; small pure helpers may keep `Result<_, String>`. The caller gets the text in its language, so word messages for it. The CLI uses `anyhow` (with context for people reading it), the control page's JSON carries a `message` string. New facts a client acts on go into a structured field (`Outcome`, `Data`, `retry_as_gesture`), never into wording it has to match.
 - **Environment variables** are listed in one place, `crates/ictl-protocol/src/env.rs`: add a new one there (an `IPHONE_CONTROL_…` name, with its kind) and read it through the constant. Its tests fail when code uses a name that isn't there, or when a setting is missing from the configuration page (both languages) or `packaging/env.example`. Don't rename existing ones: they are in people's settings files.
 
+## ictl-behavior and the iOS originals
+
+`crates/ictl-behavior` is a copy, made for the Android daemon, of the iOS daemon's pure decision functions (selector, settle, notes, wait, scroll, target). The iOS daemon does not use it. [`crates/ictl-behavior/ios-sources.json`](crates/ictl-behavior/ios-sources.json) records a hash of each original.
+
+- **When CI or `python3 tests/check_behavior_sync.py` reports `CHANGED` or `MISSING`:** read the diff of the original under `crates/ictl-daemon`. If a behaviour rule changed, port it to `ictl-behavior`. Then run `python3 tests/check_behavior_sync.py --update` and commit the manifest. In CI this check only warns; `--strict` makes it exit 1.
+- **Android changes must not touch the iOS paths:** `crates/ictl-daemon`, `ictl-device`, `ictl-wda`, `ictl-ax`, `ictl-sign`, `ictl-unlock`, `ictl-webinspector` and `ictl-video`. The `iOS boundary` workflow fails a pull request that changes them. A pull request that has to (pulling an update from upstream, or the one exception in section 5.0 of the [Android design](docs/superpowers/specs/2026-12-19-android-support-design.md)) gets the `ios-change` label, which skips that check. State the reason in the pull request.
+
 ## Required tests
 
 Every pull request must pass the tests below, and its description must show it: the [pull request template](.github/PULL_REQUEST_TEMPLATE.md) has a section for each. A pull request without them is asked for them before review. The rules apply to maintainers too. 每个 PR 都必须通过下面的测试，并在描述里写明结果。
