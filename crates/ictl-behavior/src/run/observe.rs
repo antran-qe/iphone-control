@@ -35,18 +35,29 @@ pub const SHOT_VIA: &str = "UiAutomator2";
 /// Port of `Daemon::tree` / `Daemon::tree_with_source` (`ictl-daemon/src/tools/observe.rs:7` and `:12`, commit
 /// `46b36f6`), WDA path. The native and unavailable routes are left out.
 pub async fn tree<S: Surface>(s: &mut S, c: &mut Caches, max_age: Duration) -> Result<Tree, Failure> {
+    tree_with_source(s, c, max_age).await.map(|(tree, _)| tree)
+}
+
+/// Like [`tree`], also returning whether the tree came from the cache (`true`) or a fresh read (`false`).
+///
+/// Port of `Daemon::tree_with_source` (`ictl-daemon/src/tools/observe.rs:12`, commit `46b36f6`), WDA path.
+pub(crate) async fn tree_with_source<S: Surface>(
+    s: &mut S,
+    c: &mut Caches,
+    max_age: Duration,
+) -> Result<(Tree, bool), Failure> {
     if !max_age.is_zero()
         && let Some((t, tree)) = &c.elements
         && t.elapsed() <= max_age
     {
         let tree = tree.clone();
         c.seen.saw_tree(&tree);
-        return Ok(tree);
+        return Ok((tree, true));
     }
     let tree = s.tree().await?;
     c.elements = Some((std::time::Instant::now(), tree.clone()));
     c.seen.saw_tree(&tree);
-    Ok(tree)
+    Ok((tree, false))
 }
 
 /// The elements on screen as text lines and as data, narrowed by `filter` and cut at `limit`.
