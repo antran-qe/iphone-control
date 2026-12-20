@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Config, Daemon};
+use crate::{Config, Daemon, registry};
 
 /// The longest request line (a normal one is under 1 KB; typed text too)
 const MAX_REQUEST_LINE: u64 = 1024 * 1024;
@@ -28,11 +28,17 @@ const SHUTDOWN_CONN_DRAIN: Duration = Duration::from_secs(3);
 
 /// Runs the daemon until SIGTERM / SIGINT
 pub async fn run(cfg: Config) -> anyhow::Result<()> {
-    // a named instance's lifecycle lock (in the data root), held for as long as it runs
+    registry::check_instance(&cfg)?;
+    // a named instance's lifecycle lock (in the data root), held for as long as it runs; then its registration read
+    // again: `instance remove` holds the lock while it removes it
     let _named = match &cfg.instance {
         Some(name) => Some(instance_lock(&cfg.root, name, INSTANCE_WAIT).await?),
         None => None,
     };
+    registry::check_still_registered(&cfg)?;
+    // before anything is written in them (the device leases, the state, the logs); after the registration is checked,
+    // so a daemon whose instance was removed doesn't make the data directory `instance remove --purge` deleted
+    cfg.prepare_dirs()?;
     let socket = cfg.socket.clone();
     if let Some(dir) = socket.parent()
         && !dir.exists()

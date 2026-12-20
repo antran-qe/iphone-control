@@ -6,6 +6,8 @@
 
 pub mod config;
 pub mod core;
+pub mod lease;
+pub mod registry;
 mod server;
 
 pub use config::Config;

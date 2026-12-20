@@ -85,9 +85,26 @@ impl Config {
         self.root.join("android-devices")
     }
 
+    /// This instance's logs
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
     /// This instance's saved state (the selected device)
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("android-state.json")
+    }
+
+    /// Makes the directories the daemon writes in (the data root and this instance's data directory, its logs, the
+    /// device leases), every missing one kept in its parent ([`ictl_fs::create_tree`]), all private (0700). Before
+    /// anything is written there, like the iOS daemon's `Config::prepare_dirs`
+    pub fn prepare_dirs(&self) -> std::io::Result<()> {
+        ictl_fs::create_tree(&self.root, &["android-devices"])?;
+        ictl_fs::create_tree(&self.data_dir, &["logs"])?;
+        for dir in [&self.root, &self.data_dir, &self.logs_dir(), &self.devices_dir()] {
+            ictl_fs::ensure_private_dir(dir)?;
+        }
+        Ok(())
     }
 
     /// A shared maintenance lease: in [`Self::maintenance_dir`] when there is one, else the host's
@@ -139,6 +156,32 @@ mod tests {
         assert_eq!(cfg.devices_dir(), Path::new("/r/android-devices"));
         assert_eq!(cfg.state_file(), Path::new("/r/instances/a/android-state.json"));
         assert_eq!(cfg.instance_name(), "a");
+    }
+
+    #[test]
+    fn prepare_dirs_makes_private_directories_from_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("a/b/root");
+        let cfg = Config {
+            data_dir: root.join("instances/x"),
+            root: root.clone(),
+            instance: Some("x".into()),
+            instance_id: "id".into(),
+            registry: tmp.path().join("instances"),
+            socket: tmp.path().join("ctl.sock"),
+            device: None,
+            agent_apks: agent_apks(&root, None, None),
+            offline_alert: Duration::ZERO,
+            maintenance_dir: None,
+            adb: ictl_android::adb::Adb::new(([127, 0, 0, 1], 9).into()),
+        };
+        cfg.prepare_dirs().unwrap();
+        cfg.prepare_dirs().unwrap();
+        for dir in [&cfg.root, &cfg.data_dir, &cfg.logs_dir(), &cfg.devices_dir()] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{dir:?}: {mode:o}");
+        }
     }
 
     #[test]

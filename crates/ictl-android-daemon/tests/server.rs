@@ -53,6 +53,11 @@ async fn call(socket: &Path, req: &Request) -> std::io::Result<Response> {
 async fn start() -> Running {
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());
+    start_with(dir, cfg).await
+}
+
+/// A daemon started from `cfg` (in `dir`), once it answers
+async fn start_with(dir: tempfile::TempDir, cfg: Config) -> Running {
     let task = tokio::spawn(ictl_android_daemon::run(cfg.clone()));
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
@@ -172,4 +177,90 @@ async fn maintenance_refuses_device_requests_not_the_snapshot() {
     assert!(matches!(r, Response::Error { .. }), "{r:?}");
     let s = snapshot(call(&socket_of(&d), &Request::Daemon).await.unwrap());
     assert_eq!(s.maintenance, Some(true));
+}
+
+/// Nothing of the data root is there: the daemon makes what it writes in, private, before anything is written
+#[tokio::test]
+async fn a_fresh_root_gets_its_private_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.root = dir.path().join("a/b/root");
+    cfg.data_dir = cfg.root.clone();
+    let d = start_with(dir, cfg).await;
+    for p in [d.cfg.root.clone(), d.cfg.logs_dir(), d.cfg.devices_dir()] {
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{p:?}: {mode:o}");
+    }
+}
+
+fn named(dir: &Path, name: &str) -> Config {
+    let mut cfg = config(dir);
+    cfg.instance = Some(name.into());
+    cfg.instance_id = "3f2a".into();
+    cfg.data_dir = cfg.root.join("instances").join(name);
+    cfg.socket = dir.join("run").join(format!("{name}.sock"));
+    cfg.device = Some("emulator:Pixel_9a_automation".into());
+    cfg
+}
+
+async fn refused(cfg: Config) -> String {
+    let r = tokio::time::timeout(WAIT, ictl_l10n::scope(ictl_l10n::Lang::En, ictl_android_daemon::run(cfg))).await;
+    r.expect("the daemon neither started nor refused").expect_err("the daemon started").to_string()
+}
+
+#[tokio::test]
+async fn a_named_instance_without_its_device_or_id_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut no_device = named(dir.path(), "a");
+    no_device.device = None;
+    let mut no_id = named(dir.path(), "a");
+    no_id.instance_id = String::new();
+    for cfg in [no_device, no_id] {
+        let e = refused(cfg).await;
+        assert!(e.starts_with("The instance a has no IPHONE_UDID or IPHONE_CONTROL_INSTANCE_ID"), "{e}");
+    }
+}
+
+fn register(dir: &Path, cfg: &Config, id: &str) {
+    use ictl_protocol::instance::{Managed, Registered, render, write_file};
+    let r = Registered {
+        name: cfg.instance_name().into(),
+        managed: Managed {
+            socket: cfg.socket.clone(),
+            data_dir: cfg.data_dir.clone(),
+            udid: cfg.device.clone().unwrap(),
+            port: 8801,
+            id: id.into(),
+        },
+        settings: vec![],
+    };
+    let android = dir.join("instances-android");
+    std::fs::create_dir_all(&android).unwrap();
+    write_file(&android, &format!("{}.env", r.name), render(&r).unwrap().as_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn a_named_instance_that_is_not_registered_is_refused_and_leaves_no_data_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = named(dir.path(), "a");
+    let e = refused(cfg.clone()).await;
+    assert!(e.starts_with("The instance a's registration isn't the one this process started from"), "{e}");
+    assert!(!cfg.data_dir.exists(), "made for an instance that is not registered");
+    // registered again under another id: still not the registration it started from
+    register(dir.path(), &cfg, "another-id");
+    let e = refused(cfg.clone()).await;
+    assert!(e.starts_with("The instance a's registration isn't the one"), "{e}");
+}
+
+#[tokio::test]
+async fn a_registered_named_instance_starts_and_holds_its_lifecycle_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = named(dir.path(), "a");
+    register(dir.path(), &cfg, &cfg.instance_id);
+    let d = start_with(dir, cfg).await;
+    let s = snapshot(call(&socket_of(&d), &Request::Daemon).await.unwrap());
+    let id = s.instance.expect("instance identity");
+    assert_eq!((id.name.as_str(), id.id.as_str()), ("a", "3f2a"));
+    assert!(ictl_protocol::instance::try_lock(&d.cfg.root, "a").unwrap().is_none(), "the lock is held");
 }

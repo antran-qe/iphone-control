@@ -1641,6 +1641,7 @@ dependencies = [
  "ictl-l10n",
  "ictl-protocol",
  "libc",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
