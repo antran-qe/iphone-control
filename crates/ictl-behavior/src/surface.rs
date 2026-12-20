@@ -9,6 +9,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ictl_protocol::{ActionFailure, Delivery, FailureStage};
@@ -83,18 +84,51 @@ pub trait Surface {
     fn lock_state(&mut self) -> impl Future<Output = Result<LockCheck, Failure>> + Send;
 }
 
-/// What the loops remember between calls: the Android counterpart of the fields of the iOS `SessionCaches` that
-/// they use.
+/// A read taken as a swiped list stopped ([`Caches::swiped_tree`]). Mirrors the iOS daemon's `Swiped<T>`.
+#[derive(Debug, Clone)]
+pub struct Swiped<T> {
+    pub at: Instant,
+    pub read: T,
+    /// Two reads in a row agreed the list stood still. A screen with few elements isn't waited for: its single
+    /// read only serves as a starting point for waiting, not as the screen now
+    pub still: bool,
+}
+
+impl<T> Swiped<T> {
+    pub fn now(read: T, still: bool) -> Self {
+        Self { at: Instant::now(), read, still }
+    }
+}
+
+/// A screenshot kept so a following call within its `max_age_ms` can reuse it instead of fetching and decoding
+/// another. Mirrors the iOS daemon's `CachedShot`.
+#[derive(Clone)]
+pub struct CachedShot {
+    pub at: Instant,
+    pub img: Arc<ictl_imaging::DecodedImage>,
+    pub thumb: Vec<u8>,
+    pub png_len: usize,
+    /// Where the picture came from (which capture path produced it)
+    pub via: &'static str,
+}
+
+/// What the loops remember between calls: the Android counterpart of the iOS daemon's `SessionCaches` fields
+/// `elements`, `screenshot`, `swiped_tree`, `seen`, `before_action` and `repeats`. The iOS-only ones (`swiped_snap`,
+/// `sparse_pid`, `unlocked_at`, `acted_at`, `read`) have no Android counterpart.
 #[derive(Default)]
 pub struct Caches {
+    /// The last tree read and when; reused only when the caller allows it, dropped after an action
+    pub elements: Option<(Instant, Tree)>,
+    /// The last screenshot, reused only within the caller's `max_age_ms`; dropped when an action starts
+    pub screenshot: Option<CachedShot>,
+    /// The tree read as a swiped list stopped: where `settle` starts comparing and what `swiped_with` reuses
+    pub swiped_tree: Option<Swiped<Tree>>,
     /// What was read since the last action finished
     pub seen: settle::Seen,
     /// The screen before the latest action started, to tell afterwards whether anything changed
     pub before_action: Option<settle::Seen>,
     /// How many times in a row the same action left the screen unchanged
     pub repeats: settle::Repeats,
-    /// The last tree read and when; reused only when the caller allows it, dropped after an action
-    pub elements: Option<(Instant, Tree)>,
 }
 
 #[cfg(test)]
@@ -117,6 +151,13 @@ mod tests {
     fn caches_start_empty() {
         let c = Caches::default();
         assert!(c.before_action.is_none() && c.elements.is_none());
+        assert!(c.screenshot.is_none() && c.swiped_tree.is_none());
+    }
+
+    #[test]
+    fn swiped_now_stamps_the_read() {
+        let s = Swiped::now(Tree::default(), true);
+        assert!(s.still && s.at.elapsed().as_secs() < 5);
     }
 
     /// The futures of a generic loop over `S: Surface + Send` must be `Send` (ruling R6)

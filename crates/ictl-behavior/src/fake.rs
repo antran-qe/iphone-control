@@ -3,13 +3,16 @@
 //! Compiled for this crate's own tests and, for other crates, behind the `fake` feature.
 //!
 //! * Trees and PNGs are queues: each read returns the next one, and once the queue runs out the last one repeats.
-//! * `fail_on(method, n, failure)` makes the n-th call (1-based) of that method fail. A failed call still counts
-//!   and, for `tap` and `swipe`, is still logged (the input was attempted); it does not advance a queue.
-//! * Every `tap` and `swipe` is logged with its arguments, in call order.
+//! * `fail_on(method, n, failure)` makes the n-th call (1-based) of that method fail; `fail_from(method, n, failure)`
+//!   makes that call and every later one fail. A failed call still counts and does not advance a queue.
+//! * Every `tap` and `swipe` attempt is logged with its arguments and outcome, in call order, failed ones included
+//!   (the input was attempted). [`FakeSurface::delivered`] leaves out those that failed with `NotSent`.
 
 use std::collections::{HashMap, VecDeque};
 
 use ictl_ui::{Node, Rect, ScreenSize, Source, Tree, View};
+
+use ictl_protocol::Delivery;
 
 use crate::surface::{Failure, LockCheck, Surface};
 
@@ -35,6 +38,21 @@ pub type Frame = (f64, f64, f64, f64);
 
 /// A row of [`tree_of`]: `(kind, label, frame)`
 pub type Row<'a> = (&'a str, &'a str, Frame);
+
+/// One logged `tap` or `swipe` attempt and how it ended
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attempt {
+    pub input: Input,
+    /// `None` when the call succeeded
+    pub failure: Option<Failure>,
+}
+
+impl Attempt {
+    /// Whether the input may have reached the device: it succeeded, or failed without saying it was `NotSent`
+    pub fn delivered(&self) -> bool {
+        self.failure.as_ref().and_then(|f| f.action).is_none_or(|a| a.delivery != Delivery::NotSent)
+    }
+}
 
 /// Build a [`Tree`] from `(kind, label, frame)` rows, `frame` being `(x, y, w, h)`, under one full-screen
 /// `Application` root. Kinds are iOS names (`Button`, `Keyboard`, `Alert`, ...).
@@ -67,8 +85,9 @@ pub struct FakeSurface {
     locks: VecDeque<LockCheck>,
     last_lock: LockCheck,
     failures: HashMap<(Method, usize), Failure>,
+    failures_from: HashMap<Method, (usize, Failure)>,
     calls: HashMap<Method, usize>,
-    inputs: Vec<Input>,
+    attempts: Vec<Attempt>,
 }
 
 impl FakeSurface {
@@ -82,8 +101,9 @@ impl FakeSurface {
             locks: VecDeque::new(),
             last_lock: LockCheck::default(),
             failures: HashMap::new(),
+            failures_from: HashMap::new(),
             calls: HashMap::new(),
-            inputs: Vec::new(),
+            attempts: Vec::new(),
         }
     }
 
@@ -106,8 +126,20 @@ impl FakeSurface {
     }
 
     /// Make the `n`-th call (1-based) of `method` fail with `failure`
+    ///
+    /// # Panics
+    /// When a failure is already scripted for that call
     pub fn fail_on(mut self, method: Method, n: usize, failure: Failure) -> Self {
-        self.failures.insert((method, n), failure);
+        assert!(self.failures.insert((method, n), failure).is_none(), "{method:?} call {n} already has a failure");
+        self
+    }
+
+    /// Make the `n`-th call (1-based) of `method` and every later one fail with `failure`
+    ///
+    /// # Panics
+    /// When `method` already has a `fail_from`
+    pub fn fail_from(mut self, method: Method, n: usize, failure: Failure) -> Self {
+        assert!(self.failures_from.insert(method, (n, failure)).is_none(), "{method:?} already fails from a call");
         self
     }
 
@@ -116,23 +148,45 @@ impl FakeSurface {
         self.calls.get(&method).copied().unwrap_or(0)
     }
 
-    /// Every `tap` and `swipe` so far, in order
-    pub fn inputs(&self) -> &[Input] {
-        &self.inputs
+    /// Every `tap` and `swipe` attempt so far, in order, with how each ended
+    pub fn attempts(&self) -> &[Attempt] {
+        &self.attempts
     }
 
+    /// The inputs of every attempt, failed ones included
+    pub fn inputs(&self) -> Vec<Input> {
+        self.attempts.iter().map(|a| a.input.clone()).collect()
+    }
+
+    /// The inputs that may have reached the device: attempts that did not fail with `NotSent`
+    pub fn delivered(&self) -> Vec<Input> {
+        self.attempts.iter().filter(|a| a.delivered()).map(|a| a.input.clone()).collect()
+    }
+
+    /// The points of every `tap` attempt, failed ones included
     pub fn taps(&self) -> Vec<(f64, f64)> {
-        self.inputs.iter().filter_map(|i| if let Input::Tap(p) = i { Some(*p) } else { None }).collect()
+        self.attempts.iter().filter_map(|a| if let Input::Tap(p) = a.input { Some(p) } else { None }).collect()
     }
 
     /// Count the call and return the failure scripted for it, if any
     fn begin(&mut self, method: Method) -> Result<(), Failure> {
         let n = self.calls.entry(method).or_default();
         *n += 1;
-        match self.failures.remove(&(method, *n)) {
-            Some(f) => Err(f),
-            None => Ok(()),
+        let n = *n;
+        if let Some(f) = self.failures.remove(&(method, n)) {
+            return Err(f);
         }
+        match self.failures_from.get(&method) {
+            Some((from, f)) if n >= *from => Err(f.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Log an input attempt, then let it succeed or fail as scripted, recording which
+    fn attempt(&mut self, method: Method, input: Input) -> Result<(), Failure> {
+        let result = self.begin(method);
+        self.attempts.push(Attempt { input, failure: result.clone().err() });
+        result
     }
 }
 
@@ -160,13 +214,11 @@ impl Surface for FakeSurface {
     }
 
     async fn tap(&mut self, at: (f64, f64)) -> Result<(), Failure> {
-        self.inputs.push(Input::Tap(at));
-        self.begin(Method::Tap)
+        self.attempt(Method::Tap, Input::Tap(at))
     }
 
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), secs: f64) -> Result<(), Failure> {
-        self.inputs.push(Input::Swipe { from, to, secs });
-        self.begin(Method::Swipe)
+        self.attempt(Method::Swipe, Input::Swipe { from, to, secs })
     }
 
     async fn lock_state(&mut self) -> Result<LockCheck, Failure> {
@@ -223,6 +275,8 @@ mod tests {
         assert_eq!(s.calls(Method::Tap), 3);
         assert_eq!(s.taps(), [(5.0, 6.0), (7.0, 8.0), (9.0, 10.0)]);
         assert_eq!(s.inputs().last(), Some(&Input::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), secs: 0.5 }));
+        assert_eq!(s.attempts()[1].failure.as_ref().unwrap().message, "lost");
+        assert!(s.attempts()[0].failure.is_none());
     }
 
     #[tokio::test]
@@ -246,8 +300,57 @@ mod tests {
     fn tree_of_applies_ios_kinds() {
         let t = tree_of(
             SCREEN,
-            &[("Button", "OK", (10.0, 100.0, 100.0, 40.0)), ("Keyboard", "", (0.0, 500.0, 400.0, 300.0))],
+            &[
+                ("Button", "Under", (10.0, 550.0, 100.0, 40.0)),
+                ("Button", "Above", (10.0, 100.0, 100.0, 40.0)),
+                ("Keyboard", "", (0.0, 500.0, 400.0, 300.0)),
+            ],
         );
-        assert!(t.elements.iter().any(|e| e.label == "OK"));
+        let find = |label: &str| t.elements.iter().find(|e| e.label == label).unwrap();
+        assert!(matches!(t.tap_point(find("Under")), ictl_ui::TapPoint::Covered { .. }));
+        assert_eq!(t.tap_point(find("Above")), ictl_ui::TapPoint::Center((60.0, 120.0)));
+    }
+
+    #[tokio::test]
+    async fn attempts_record_outcomes_and_delivered_skips_not_sent() {
+        let mut s = FakeSurface::new(SCREEN)
+            .fail_on(Method::Tap, 1, Failure::preflight("agent down"))
+            .fail_on(Method::Tap, 2, Failure::action(Delivery::Sent, FailureStage::Reply, "timeout"))
+            .fail_on(Method::Swipe, 1, Failure::msg("plain"));
+        assert!(s.tap((1.0, 1.0)).await.is_err());
+        assert!(s.tap((2.0, 2.0)).await.is_err());
+        assert!(s.tap((3.0, 3.0)).await.is_ok());
+        assert!(s.swipe((0.0, 0.0), (1.0, 1.0), 0.1).await.is_err());
+
+        assert_eq!(s.inputs().len(), 4);
+        assert_eq!(s.attempts()[0].failure.as_ref().unwrap().message, "agent down");
+        assert!(s.attempts()[2].failure.is_none());
+        let delivered = s.delivered();
+        assert_eq!(
+            delivered,
+            [
+                Input::Tap((2.0, 2.0)),
+                Input::Tap((3.0, 3.0)),
+                Input::Swipe { from: (0.0, 0.0), to: (1.0, 1.0), secs: 0.1 }
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_from_fails_every_call_after() {
+        let mut s = FakeSurface::new(SCREEN).fail_from(Method::Screen, 2, Failure::msg("gone"));
+        assert!(s.screen().await.is_ok());
+        assert!(s.screen().await.is_err());
+        assert!(s.screen().await.is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "already has a failure")]
+    fn duplicate_fail_on_panics() {
+        let _ = FakeSurface::new(SCREEN).fail_on(Method::Tap, 1, Failure::msg("a")).fail_on(
+            Method::Tap,
+            1,
+            Failure::msg("b"),
+        );
     }
 }

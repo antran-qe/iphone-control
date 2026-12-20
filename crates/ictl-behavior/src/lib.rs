@@ -24,4 +24,4 @@ pub mod surface;
 pub mod target;
 pub mod wait;
 
-pub use surface::{Caches, Failure, LockCheck, Surface};
+pub use surface::{CachedShot, Caches, Failure, LockCheck, Surface, Swiped};
