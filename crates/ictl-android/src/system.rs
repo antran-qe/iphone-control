@@ -45,13 +45,14 @@ fn first_flag(text: &str, key: &str) -> Option<Result<bool, ()>> {
 ///
 /// `isKeyguardShowing=` decides, and only it can say `Unlocked`:
 /// - `true` is `Locked`, whatever `mDreamingLockscreen=` says (an occluded keyguard, over the
-///   camera or a call, is still locked, and a locked phone with the screen on probably reports
-///   `mDreamingLockscreen=false`);
+///   camera or a call, is still locked);
 /// - `false` with `mDreamingLockscreen=true` is `Uncertain`, a real contradiction;
 /// - `false` with `mDreamingLockscreen` false or absent is `Unlocked`;
 /// - missing, or not a boolean, is `Uncertain`, whatever else the dump says.
 ///
-/// The screen-on locked capture in the Pixel device batch will confirm the `true` case.
+/// A Pixel 8a on Android 16, locked with the screen on, reports `isKeyguardShowing=true`,
+/// `mDreamingLockscreen=true` and `mShowingDream=false`, with `NotificationShade` focused:
+/// `mDreamingLockscreen` is true on the lock screen even with no dream showing.
 /// This does not yet use `OemProfile::keyguard_packages`; a later task may add that.
 pub fn lock_state(dumpsys_window: &str) -> LockState {
     let Some(Ok(keyguard)) = first_flag(dumpsys_window, KEYGUARD_KEY) else {
@@ -207,7 +208,13 @@ mod tests {
 
     #[test]
     fn only_a_hidden_keyguard_means_unlocked() {
-        // A locked phone with the screen on: the keyguard shows, nothing dreams.
+        // A locked phone with the screen on, as a Pixel 8a on Android 16 reports it: the keyguard
+        // shows and the lock screen "dreams", though no dream shows.
+        assert_eq!(
+            lock_state("isKeyguardShowing=true\nmShowingDream=false mDreamingLockscreen=true\n"),
+            LockState::Locked
+        );
+        // The keyguard decides whatever the dreaming flag says.
         assert_eq!(
             lock_state("isKeyguardShowing=true\nmShowingDream=false mDreamingLockscreen=false\n"),
             LockState::Locked
