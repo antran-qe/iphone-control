@@ -17,6 +17,7 @@ pub use ictl_protocol as protocol;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod notes;
+pub mod run;
 pub mod scroll;
 pub mod selector;
 pub mod settle;
