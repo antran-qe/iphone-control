@@ -6,9 +6,11 @@
 use super::*;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// The server side of one accepted connection.
 pub(crate) struct FakeConn {
@@ -51,9 +53,13 @@ impl FakeConn {
 }
 
 /// A listener on `127.0.0.1:0` that runs `handler` for every connection it accepts.
+///
+/// A handler that panics (a failed `assert_eq!` on a request, say) only ends its own task, so a
+/// test that cares calls [`FakeAdb::finish`] at its end to turn that panic into a test failure.
 pub(crate) struct FakeAdb {
     addr: SocketAddr,
     task: tokio::task::JoinHandle<()>,
+    handlers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl FakeAdb {
@@ -64,16 +70,37 @@ impl FakeAdb {
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(handler(FakeConn { stream }));
+        let handlers = Arc::new(Mutex::new(Vec::new()));
+        let task = tokio::spawn({
+            let handlers = handlers.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let handle = tokio::spawn(handler(FakeConn { stream }));
+                    handlers.lock().unwrap().push(handle);
+                }
             }
         });
-        Self { addr, task }
+        Self { addr, task, handlers }
     }
 
     pub(crate) fn adb(&self) -> Adb {
         Adb::new(self.addr)
+    }
+
+    /// Wait for every handler to end and re-raise the panic of one that panicked. A handler that
+    /// does not end within 5 seconds fails the test too: it is waiting for something the test
+    /// never did.
+    pub(crate) async fn finish(self) {
+        self.task.abort();
+        let handles = std::mem::take(&mut *self.handlers.lock().unwrap());
+        for handle in handles {
+            match tokio::time::timeout(Duration::from_secs(5), handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Ok(Err(e)) => panic!("fake adb handler failed: {e}"),
+                Err(_) => panic!("fake adb handler did not finish within 5 s"),
+            }
+        }
     }
 }
 
@@ -93,6 +120,7 @@ async fn host_returns_payload() {
     })
     .await;
     assert_eq!(server.adb().host("host:version").await.unwrap(), "0029");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -104,6 +132,7 @@ async fn fail_is_reported_with_message() {
     .await;
     let err = server.adb().host("host:transport:x").await.unwrap_err();
     assert!(matches!(&err, AdbError::Failed(m) if m == "device 'x' not found"), "{err:?}");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -128,6 +157,7 @@ async fn server_that_closes_mid_answer_is_an_io_error() {
     .await;
     let err = server.adb().host("host:version").await.unwrap_err();
     assert!(matches!(err, AdbError::Io(_)), "{err:?}");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -139,6 +169,7 @@ async fn garbage_status_is_a_protocol_error() {
     .await;
     let err = server.adb().host("host:version").await.unwrap_err();
     assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -220,6 +251,7 @@ async fn devices_asks_for_devices_l() {
     })
     .await;
     assert_eq!(server.adb().devices().await.unwrap().len(), 6);
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -253,6 +285,7 @@ async fn open_switches_transport_then_service() {
     let mut pong = [0u8; 4];
     stream.read_exact(&mut pong).await.unwrap();
     assert_eq!(&pong, b"ping");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -264,6 +297,7 @@ async fn open_reports_a_failed_transport_switch() {
     .await;
     let err = server.adb().open("S1", "shell:true").await.err().unwrap();
     assert!(matches!(&err, AdbError::Failed(m) if m == "device 'S1' not found"), "{err:?}");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -277,6 +311,7 @@ async fn open_reports_a_failed_service() {
     .await;
     let err = server.adb().open("S1", "tcp:6790").await.err().unwrap();
     assert!(matches!(&err, AdbError::Failed(m) if m == "closed"), "{err:?}");
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -298,6 +333,7 @@ async fn track_devices_yields_each_update() {
     assert_eq!(second.len(), 2);
     assert_eq!(second[1].state, EndpointState::Offline);
     assert!(tracker.next().await.is_none());
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -311,6 +347,7 @@ async fn track_devices_reports_an_empty_list() {
     let mut tracker = server.adb().track_devices().await.unwrap();
     assert_eq!(tracker.next().await.unwrap().unwrap(), []);
     assert!(tracker.next().await.is_none());
+    server.finish().await;
 }
 
 #[tokio::test]
@@ -324,6 +361,7 @@ async fn track_devices_cut_off_mid_block_is_an_error() {
     let mut tracker = server.adb().track_devices().await.unwrap();
     let err = tracker.next().await.unwrap().unwrap_err();
     assert!(matches!(err, AdbError::Io(_)), "{err:?}");
+    server.finish().await;
 }
 
 /// Later layers box the stream or move it into tasks: it must stay a plain async byte stream.
@@ -331,4 +369,133 @@ async fn track_devices_cut_off_mid_block_is_an_error() {
 fn adb_stream_is_an_async_byte_stream() {
     fn assert_stream<T: AsyncRead + AsyncWrite + Unpin + Send>() {}
     assert_stream::<AdbStream>();
+}
+
+#[test]
+fn length_digits_must_be_hex() {
+    assert_eq!(parse_len(*b"0000").unwrap(), 0);
+    assert_eq!(parse_len(*b"00ff").unwrap(), 255);
+    assert_eq!(parse_len(*b"FFFF").unwrap(), 0xFFFF);
+    for bad in [*b"zzzz", *b"+0ff", *b"-001", *b"00 1", *b"0x01", *b"\0\0\0\0"] {
+        let err = parse_len(bad).unwrap_err();
+        assert!(matches!(err, AdbError::Protocol(_)), "{bad:?}: {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn track_devices_bad_length_is_a_protocol_error() {
+    let server = FakeAdb::start(|mut conn| async move {
+        conn.read_request().await;
+        conn.okay().await;
+        conn.stream.write_all(b"+002S1").await.unwrap();
+    })
+    .await;
+    let mut tracker = server.adb().track_devices().await.unwrap();
+    let err = tracker.next().await.unwrap().unwrap_err();
+    assert!(matches!(err, AdbError::Protocol(_)), "{err:?}");
+    server.finish().await;
+}
+
+/// A server that sends each of `chunks` when the test says so (`go` is notified once per chunk).
+async fn tracker_fed_by_steps(chunks: Vec<Vec<u8>>) -> (FakeAdb, Arc<Notify>) {
+    let go = Arc::new(Notify::new());
+    let server = FakeAdb::start({
+        let go = go.clone();
+        move |mut conn| {
+            let go = go.clone();
+            let chunks = chunks.clone();
+            async move {
+                conn.read_request().await;
+                conn.okay().await;
+                for chunk in chunks {
+                    go.notified().await;
+                    conn.stream.write_all(&chunk).await.unwrap();
+                    conn.stream.flush().await.unwrap();
+                }
+            }
+        }
+    })
+    .await;
+    (server, go)
+}
+
+#[tokio::test]
+async fn track_devices_next_survives_being_cancelled_mid_frame() {
+    let body = "S1  device usb:1-1 transport_id:1\nS2  offline transport_id:2\n";
+    let frame = format!("{:04x}{body}", body.len()).into_bytes();
+    // Cut inside the length digits, inside the body, and the rest.
+    let chunks = vec![frame[..2].to_vec(), frame[2..10].to_vec(), frame[10..].to_vec()];
+    let (server, go) = tracker_fed_by_steps(chunks).await;
+    let mut tracker = server.adb().track_devices().await.unwrap();
+
+    for _ in 0..2 {
+        go.notify_one();
+        // The timeout fires with part of the list read; dropping `next()` must not lose it.
+        let cancelled = tokio::time::timeout(Duration::from_millis(100), tracker.next()).await;
+        assert!(cancelled.is_err(), "the list is not complete yet");
+    }
+    go.notify_one();
+    let list = tracker.next().await.unwrap().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].serial, "S1");
+    assert_eq!(list[1].state, EndpointState::Offline);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn track_devices_reassembles_a_frame_split_across_writes() {
+    let first = "S1  device transport_id:1\n";
+    let second = "S1  device transport_id:1\nS2  unauthorized transport_id:2\n";
+    let wire = format!("{:04x}{first}{:04x}{second}", first.len(), second.len()).into_bytes();
+    let server = FakeAdb::start(move |mut conn| {
+        let wire = wire.clone();
+        async move {
+            conn.read_request().await;
+            conn.okay().await;
+            conn.stream.set_nodelay(true).unwrap();
+            // Three bytes at a time, so every length and every body is split.
+            for piece in wire.chunks(3) {
+                conn.stream.write_all(piece).await.unwrap();
+                conn.stream.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    })
+    .await;
+    let mut tracker = server.adb().track_devices().await.unwrap();
+    assert_eq!(tracker.next().await.unwrap().unwrap().len(), 1);
+    assert_eq!(tracker.next().await.unwrap().unwrap().len(), 2);
+    assert!(tracker.next().await.is_none());
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn track_devices_returns_lists_that_arrive_in_one_write() {
+    let server = FakeAdb::start(|mut conn| async move {
+        conn.read_request().await;
+        conn.okay().await;
+        let (a, b) = ("S1  device\n", "S1  device\nS2  device\n");
+        let wire = format!("{:04x}{a}{:04x}{b}", a.len(), b.len());
+        conn.stream.write_all(wire.as_bytes()).await.unwrap();
+    })
+    .await;
+    let mut tracker = server.adb().track_devices().await.unwrap();
+    assert_eq!(tracker.next().await.unwrap().unwrap().len(), 1);
+    assert_eq!(tracker.next().await.unwrap().unwrap().len(), 2);
+    assert!(tracker.next().await.is_none());
+    server.finish().await;
+}
+
+#[tokio::test]
+#[should_panic(expected = "handler boom")]
+async fn finish_surfaces_a_handler_panic() {
+    let server = FakeAdb::start(|mut conn| async move {
+        conn.read_request().await;
+        conn.reply("0029").await;
+        // After the client already got its answer: only `finish` can see this.
+        panic!("handler boom");
+    })
+    .await;
+    assert_eq!(server.adb().host("host:version").await.unwrap(), "0029");
+    server.finish().await;
 }

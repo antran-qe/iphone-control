@@ -121,18 +121,30 @@ async fn read_status(stream: &mut TcpStream) -> Result<(), AdbError> {
     }
 }
 
-/// Read one block: 4 hex digits of length, then that many bytes.
+/// Read one block: 4 hex digits of length, then that many bytes. Not cancel-safe (a dropped
+/// future loses what it read), which is fine for a request that is abandoned with its connection;
+/// a connection kept across calls uses [`take_block`] on a buffer it owns instead.
 async fn read_block(stream: &mut TcpStream) -> Result<Vec<u8>, AdbError> {
     let mut len = [0u8; 4];
     stream.read_exact(&mut len).await?;
-    read_block_body(stream, len).await
-}
-
-async fn read_block_body(stream: &mut TcpStream, len: [u8; 4]) -> Result<Vec<u8>, AdbError> {
-    let len = parse_len(len)?;
-    let mut body = vec![0u8; len];
+    let mut body = vec![0u8; parse_len(len)?];
     stream.read_exact(&mut body).await?;
     Ok(body)
+}
+
+/// Take one complete block off the front of `buf`, or `None` when more bytes must arrive first.
+/// The buffer is left untouched in that case, so it can be filled further and tried again.
+fn take_block(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, AdbError> {
+    let Some(&len) = buf.first_chunk::<4>() else {
+        return Ok(None);
+    };
+    let len = parse_len(len)?;
+    if buf.len() < 4 + len {
+        return Ok(None);
+    }
+    let body = buf[4..4 + len].to_vec();
+    buf.drain(..4 + len);
+    Ok(Some(body))
 }
 
 fn parse_len(digits: [u8; 4]) -> Result<usize, AdbError> {

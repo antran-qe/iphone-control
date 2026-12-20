@@ -1,6 +1,6 @@
 //! Listing devices and watching them come and go (`host:devices-l`, `host:track-devices-l`).
 
-use super::{Adb, AdbError, read_block_body};
+use super::{Adb, AdbError, take_block};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -82,7 +82,7 @@ impl Adb {
     /// it changes, starting with the current one.
     pub async fn track_devices(&self) -> Result<DeviceTracker, AdbError> {
         let stream = self.request("host:track-devices-l").await?;
-        Ok(DeviceTracker { stream })
+        Ok(DeviceTracker { stream, buf: Vec::new() })
     }
 }
 
@@ -90,27 +90,31 @@ impl Adb {
 #[derive(Debug)]
 pub struct DeviceTracker {
     stream: TcpStream,
+    /// Bytes read and not yet returned as a list: what a cancelled [`next`](Self::next) leaves behind.
+    buf: Vec<u8>,
 }
 
 impl DeviceTracker {
     /// The next list of endpoints, waiting for the server to push one. `None` when the server
     /// closed the connection between two lists (adb restarted); a connection cut inside a list
     /// is an error.
+    ///
+    /// Cancel-safe: dropping the future (a `timeout`, a `select!` against shutdown) loses nothing,
+    /// because what was read of a half-arrived list stays in the tracker for the next call.
     pub async fn next(&mut self) -> Option<Result<Vec<Endpoint>, AdbError>> {
-        let mut len = [0u8; 4];
-        let mut filled = 0;
-        while filled < len.len() {
-            match self.stream.read(&mut len[filled..]).await {
-                Ok(0) if filled == 0 => return None,
+        loop {
+            match take_block(&mut self.buf) {
+                Ok(Some(body)) => return Some(parse_devices_l(&String::from_utf8_lossy(&body))),
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
+            }
+            // `read_buf` is cancel-safe: it either reads into `buf` or reads nothing.
+            match self.stream.read_buf(&mut self.buf).await {
+                Ok(0) if self.buf.is_empty() => return None,
                 Ok(0) => return Some(Err(AdbError::Io(std::io::ErrorKind::UnexpectedEof.into()))),
-                Ok(n) => filled += n,
+                Ok(_) => {}
                 Err(e) => return Some(Err(e.into())),
             }
         }
-        let list = async {
-            let body = read_block_body(&mut self.stream, len).await?;
-            parse_devices_l(&String::from_utf8_lossy(&body))
-        };
-        Some(list.await)
     }
 }
