@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Copy of the iOS daemon's pure decision layer (ictl-daemon/src/tools) for the Android daemon; originals are tracked in ios-sources.json"
+description = "The iOS daemon's tool behaviour for the Android daemon: a copy of its pure decision layer (ictl-daemon/src/tools, originals tracked in ios-sources.json), the Surface trait a device implements, and the device loops ported from the iOS daemon to run over it"
 
 [dependencies]
 ictl-ui.workspace = true

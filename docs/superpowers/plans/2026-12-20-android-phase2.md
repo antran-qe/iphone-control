@@ -438,7 +438,7 @@ Quy tắc ánh xạ:
     - `lock_state`: `dumpsys window`, rồi `system::lock_state`
   - Lỗi U2 đổi thành `Failure::action(e.delivery(), stage, msg)`; `stage` là `Connect` khi `NotSent`, `Reply` khi `Sent` hoặc `Agent`. Đọc cây lỗi thì dùng `Failure::msg`.
   - `examples/probe.rs`: `--serial S [--tap TEXT]`. Ví dụ chạy: in id, profile, display; `ensure_installed`, `start`, `wait_ready`; `run::list_elements("", 30, 0)`; nếu có `--tap` thì `run::tap_element`, rồi `run::settle(3s)`, in kết quả từng bước và thời gian.
-- [ ] **Step 1: Viết test trước** (trên stream giả, không cần thiết bị): `tap_converts_dp_to_px`. Display scale 2.625, `tap((100, 200))` gửi `pointerMove` tại `(262, 525)`, làm tròn như bản iOS làm với HID: gần nhất.
+- [ ] **Step 1: Viết test trước** (trên stream giả, không cần thiết bị): `tap_converts_dp_to_px`. Display scale 2.625, `tap((100, 200))` gửi `pointerMove` tại `(262, 525)`, làm tròn như bản iOS làm với HID: gần nhất. *(Đã thay bằng ruling R7: làm tròn bằng `f64::round` như `to_hid` của iOS, 262,5 thành 263, nên kỳ vọng là `(263, 525)`.)*
 - [ ] **Step 2: Cài**, chạy test và các lệnh bắt buộc. Kỳ vọng PASS.
 - [ ] **Step 3: Chạy `probe` trên emulator và Pixel** (máy mở khóa). Mở Settings trước:
 
