@@ -25,8 +25,11 @@ pub(super) fn of(n: &AndroidNode) -> &'static str {
             "ScrollView"
         }
         "WebView" => "WebView",
-        // Not in the spec's table: what `Tree::loading` looks for.
-        "ProgressBar" => "ActivityIndicator",
+        // Not `ActivityIndicator`, which would set `Tree::loading`: the dump does not tell a
+        // spinner from a determinate bar. UiAutomator2 v10.6.6 writes both with `text="0.0"` (the
+        // range's current value; API 36 gives an indeterminate bar a range too) and has no
+        // attribute for the state description. A storage bar would then keep a screen loading.
+        "ProgressBar" => "Other",
         _ => "",
     };
     if !by_class.is_empty() {
@@ -46,4 +49,9 @@ pub(super) fn of(n: &AndroidNode) -> &'static str {
 
 fn has_text(n: &AndroidNode) -> bool {
     !n.text.trim().is_empty() || !n.content_desc.trim().is_empty()
+}
+
+/// A `ProgressBar` (or a subclass reported as one): its text is its value, not a label.
+pub(super) fn is_progress(n: &AndroidNode) -> bool {
+    n.class.rsplit('.').next() == Some("ProgressBar")
 }

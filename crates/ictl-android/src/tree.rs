@@ -14,7 +14,9 @@
 //!   navigation bar Launcher3 draws in its taskbar window on API 36): `Toolbar`, with every text
 //!   cleared, so they cover the app but list nothing (spec 5.6);
 //! - any other window that leaves part of the screen free: `Popover`;
-//! - a dialog: `Alert`;
+//! - a dialog: `Alert`, whatever its size (an AlertDialog's ids, a dialog package, a pane title
+//!   near the window's root; deeper down, a pane title counts only in a window that leaves part of
+//!   the screen free);
 //! - the keyboard: `Keyboard`.
 //!
 //! `Tree::of` treats `Toolbar` as a floating bar and the last three as modal overlays, and draws a
@@ -26,7 +28,8 @@
 //! A window that takes up much of the screen is no blocker in `Tree::of` (it skips anything over
 //! half the screen, which on iOS is a background). For a keyboard, popover or alert, that would
 //! leave only its inner keys and buttons to cover the app, with gaps between them, so such a
-//! window gets text-less slabs that tile it, each small enough to block.
+//! window gets slabs that tile it, each small enough to block. A slab carries the window's package
+//! as label and name: a blocked tap names it, and `Tree::of` does not list it.
 
 mod hierarchy;
 mod kind;
@@ -46,6 +49,9 @@ const TASKBAR_ID: &str = ":id/taskbar_container";
 /// the whole screen: an app window can stop at both system bars (11% of the emulator's height) or
 /// at a display cutout in landscape (6% of its width).
 const FULL_SCREEN_SHARE: f64 = 0.85;
+/// How deep under a window's root a pane title still names the window: a Compose dialog has its
+/// title 6 levels down; an app's search suggestions in `keyboard-up` are 16 levels down.
+const PANE_DEPTH: usize = 8;
 /// An overlay window that takes up this share of the screen or more is tiled with slabs.
 const SLAB_FROM: f64 = 0.4;
 /// The most of the screen one slab covers: below the half that `Tree::of` ignores.
@@ -118,20 +124,24 @@ fn window(root: &AndroidNode, ctx: &MapCtx) -> (Layer, Node) {
     let dialog_ids =
         root.nodes().any(|n| n.resource_id.ends_with(":id/alertTitle") || n.resource_id == "android:id/button1");
     let system_ui = root.package == SYSTEM_UI;
-    let layer = if (system_ui && !dialog_ids) || root.nodes().any(|n| n.resource_id.ends_with(TASKBAR_ID)) {
+    let covers = covers_screen(frame, screen);
+    let layer = if (system_ui && !dialog_ids) || (!covers && is_taskbar(root)) {
         Layer::Bars
     } else if ctx.ime_package == Some(root.package.as_str()) {
         Layer::Keyboard
-    } else if covers_screen(frame, screen) {
-        // The app, also when it belongs to a dialog package (the permission manager screens
-        // do). A full-screen `Alert` would show no alert anyway: `Tree::of` leaves out
-        // elements that fill the screen.
+    } else if dialog_ids || ctx.dialog_packages.contains(&root.package) || has_pane_title(root, PANE_DEPTH) {
+        // Before the size: a dialog with a long list can be nearly as big as the screen. A pane
+        // title marks a dialog in any language, Compose ones too, which have no ids; near the
+        // root it is the dialog's own. A full-screen window of a dialog package (the permission
+        // manager screens) becomes an `Alert` too; while it fills the screen `Tree::of` does not
+        // list it, so `alert()` stays `None`.
+        Layer::Alert
+    } else if covers {
         Layer::App
-    } else if dialog_ids
-        || ctx.dialog_packages.contains(&root.package)
-        // A pane title marks a dialog in any language, Compose ones too, which have no ids.
-        || root.nodes().any(|n| !n.pane_title.trim().is_empty())
-    {
+    } else if has_pane_title(root, usize::MAX) {
+        // A pane title deep in the window only after the size: an app's own panes have titles
+        // too ("Showing search suggestions", 16 levels down the Settings search window in
+        // `keyboard-up`).
         Layer::Alert
     } else {
         Layer::Popover
@@ -152,7 +162,7 @@ fn window(root: &AndroidNode, ctx: &MapCtx) -> (Layer, Node) {
     // first text is a button of its toolbar), and the keyboard or a popover is listed.
     let name = if layer == Layer::Bars { String::new() } else { root.package.trim().to_owned() };
     let mut children = match layer {
-        Layer::Keyboard | Layer::Popover | Layer::Alert => slabs(frame, screen),
+        Layer::Keyboard | Layer::Popover | Layer::Alert => slabs(frame, screen, &root.package),
         Layer::App | Layer::Bars => Vec::new(),
     };
     children.push(node(root, ctx.display, text));
@@ -177,9 +187,27 @@ impl Text {
     }
 }
 
-/// Text-less strips that tile what is on screen of a window taking up [`SLAB_FROM`] of the
-/// screen or more, each at most [`SLAB_MAX`] of it; none for a smaller window.
-fn slabs(frame: Rect, screen: ScreenSize) -> Vec<Node> {
+/// Whether `n` or a node at most `depth` levels under it has a pane title.
+fn has_pane_title(n: &AndroidNode, depth: usize) -> bool {
+    !n.pane_title.trim().is_empty() || (depth > 0 && n.children.iter().any(|c| has_pane_title(c, depth - 1)))
+}
+
+/// Launcher3's taskbar: the window's own `taskbar_container` is its root or at most two levels
+/// under it (one in `navbar-three-button`). An app's own view with that id deeper down does not count.
+fn is_taskbar(root: &AndroidNode) -> bool {
+    let id = format!("{}{TASKBAR_ID}", root.package);
+    let near_root = root.children.iter().flat_map(|c| std::iter::once(c).chain(&c.children));
+    std::iter::once(root).chain(near_root).any(|n| n.resource_id == id)
+}
+
+/// Strips that tile what is on screen of a window taking up [`SLAB_FROM`] of the screen or more,
+/// each at most [`SLAB_MAX`] of it; none for a smaller window.
+///
+/// A slab is labelled and named with the window's package, so a tap it blocks says what blocks
+/// it. `Tree::of` lists no `Other` whose label is its name and looks like an identifier (dots), so
+/// the slabs are not elements. A package without a dot (`android`) would be listed: its slabs
+/// stay without text.
+fn slabs(frame: Rect, screen: ScreenSize, package: &str) -> Vec<Node> {
     let (x0, y0) = (frame.x.max(0.0), frame.y.max(0.0));
     let (x1, y1) = ((frame.x + frame.w).min(screen.width), (frame.y + frame.h).min(screen.height));
     let (w, h) = (x1 - x0, y1 - y0);
@@ -188,9 +216,12 @@ fn slabs(frame: Rect, screen: ScreenSize) -> Vec<Node> {
         return Vec::new();
     }
     let n = (w * h / (screen_area * SLAB_MAX)).ceil();
+    let text = if package.contains('.') { package.trim() } else { "" };
     (0..n as usize)
         .map(|i| Node {
             kind: "Other".into(),
+            label: text.to_owned(),
+            name: text.to_owned(),
             frame: Rect { x: x0, y: y0 + h * i as f64 / n, w, h: h / n },
             ..Node::default()
         })
@@ -206,15 +237,19 @@ fn node(n: &AndroidNode, display: &Display, text: Text) -> Node {
     if !text.keeps(n) {
         return Node { kind: kind.into(), frame, children, ..Node::default() };
     }
+    let progress = kind::is_progress(n);
     let value = if kind::FIELDS.contains(&kind) {
         // An empty field shows its hint as its text.
         if n.showing_hint { String::new() } else { n.text.trim().to_owned() }
     } else if n.checkable {
         if n.checked || n.selected { "1" } else { "0" }.to_owned()
+    } else if progress {
+        // UiAutomator2 writes a progress bar's current value as its text ("93.0").
+        n.text.trim().to_owned()
     } else {
         String::new()
     };
-    let label = label(n);
+    let label = if progress { n.content_desc.trim().to_owned() } else { label(n) };
     // A layout's id is no text: a node without a label that does nothing has no name, so it is
     // not listed (spec 5.6 leaves out containers without text). An id still names whatever can be
     // tapped, scrolled, checked or typed into.

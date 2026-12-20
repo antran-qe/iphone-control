@@ -283,7 +283,7 @@ fn kinds_follow_the_table() {
             node("android.widget.ToggleButton", r#"text="s2" checkable="true" checked="true""#),
             node("android.widget.CheckBox", r#"text="c2" checkable="true" selected="true""#),
             node("android.widget.EditText", r#"text="Hint" showing-hint="true" resource-id="com.example.app:id/f4""#),
-            node("android.widget.ProgressBar", r#"resource-id="com.example.app:id/p1""#),
+            node("android.widget.ProgressBar", r#"text="93.0" resource-id="com.example.app:id/p1""#),
             node("android.widget.ImageView", r#"content-desc="i1""#),
             node(
                 "androidx.recyclerview.widget.RecyclerView",
@@ -302,7 +302,10 @@ fn kinds_follow_the_table() {
         .concat(),
     )]);
     let source = source_of(&xml, &emulator(), Some(IME));
-    assert!(tree_of(&xml, &emulator(), Some(IME)).loading, "a progress bar on screen is loading");
+    // The dump does not tell a spinner from a determinate bar (both `text="0.0"`, storage at
+    // `"93.0"`), so a progress bar is no `ActivityIndicator`: a storage bar would keep the screen
+    // loading.
+    assert!(!tree_of(&xml, &emulator(), Some(IME)).loading, "a progress bar is not loading");
     let kind = |text: &str| {
         let by_label = node_labelled(&source, text);
         let n = if by_label.is_empty() { node_named(&source, text) } else { by_label[0] };
@@ -321,7 +324,9 @@ fn kinds_follow_the_table() {
     assert_eq!(kind("c2"), ("CheckBox", "1"), "selected counts as on");
     assert_eq!(kind("f4"), ("TextField", ""), "a hint is not a value");
     assert_eq!(node_named(&source, "f4").label, "Hint");
-    assert_eq!(source.nodes().filter(|n| n.kind == "ActivityIndicator").count(), 1, "a ProgressBar");
+    assert_eq!(source.nodes().filter(|n| n.kind == "ActivityIndicator").count(), 0, "a ProgressBar");
+    let p1 = source.nodes().find(|n| n.value == "93.0").expect("the progress bar keeps its value");
+    assert_eq!((p1.kind.as_str(), p1.label.as_str()), ("Other", ""), "its value is no label");
     assert_eq!(kind("i1"), ("Image", ""));
     assert_eq!(kind("r1"), ("ScrollView", ""));
     assert_eq!(kind("r2"), ("ScrollView", ""));
@@ -433,6 +438,7 @@ fn alert_listed_before_the_app_still_covers() {
 
 #[test]
 fn a_large_alert_blocks_between_its_buttons() {
+    const PERMISSIONS: &str = "com.google.android.permissioncontroller";
     // An alert over 78% of the screen, with one button at its foot: the app's button lies under
     // the alert's empty middle.
     let xml = hierarchy(&[
@@ -455,11 +461,78 @@ fn a_large_alert_blocks_between_its_buttons() {
     let screen = emulator().screen();
     for s in &slabs {
         assert!(s.frame.w * s.frame.h < screen.width * screen.height * 0.5);
-        assert!(s.label.is_empty() && s.name.is_empty());
+        assert_eq!((s.label.as_str(), s.name.as_str()), (PERMISSIONS, PERMISSIONS), "named by the package");
     }
     let tree = tree_of(&xml, &emulator(), Some(IME));
-    assert!(matches!(tree.tap_point(only(&tree, "Under")), TapPoint::Covered { .. }));
+    assert!(!tree.elements.iter().any(|e| e.label == PERMISSIONS), "a slab is not listed");
+    match tree.tap_point(only(&tree, "Under")) {
+        TapPoint::Covered { by, .. } => assert!(by.starts_with("com.google.android.p"), "{by}"),
+        tap => panic!("{tap:?}"),
+    }
     assert!(matches!(tree.tap_point(only(&tree, "Allow")), TapPoint::Center(_)), "its own button is free");
+}
+
+#[test]
+fn a_tall_alert_is_an_alert() {
+    // An AlertDialog with a long list, 87% of the screen tall: as tall as an app window, and
+    // still a dialog by its ids.
+    let xml = hierarchy(&[
+        window(
+            "com.example.app",
+            "[28,150][1052,2260]",
+            r#"<android.widget.TextView package="com.example.app" class="android.widget.TextView" text="Choose one" resource-id="com.example.app:id/alertTitle" bounds="[80,200][1000,300]" />
+               <android.widget.Button package="com.example.app" class="android.widget.Button" text="OK" resource-id="android:id/button1" bounds="[800,2120][1000,2240]" />"#,
+        ),
+        window(
+            "com.example.app",
+            "[0,0][1080,2424]",
+            r#"<android.widget.Button package="com.example.app" class="android.widget.Button" text="Under" bounds="[100,1000][980,1100]" />"#,
+        ),
+    ]);
+    let source = source_of(&xml, &emulator(), Some(IME));
+    assert_eq!(window_kinds(&source), ["Window", "Alert"]);
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    assert_eq!(tree.alert().map(|a| a.label.as_str()), Some("Choose one"));
+    assert!(matches!(tree.tap_point(only(&tree, "Under")), TapPoint::Covered { .. }));
+}
+
+#[test]
+fn a_tall_window_with_a_pane_title_at_its_root_is_an_alert() {
+    let xml = hierarchy(&[
+        window(
+            "com.example.app",
+            "[28,150][1052,2260]",
+            r#"<android.view.View package="com.example.app" class="android.view.View" text="" pane-title="Dialog" bounds="[28,150][1052,2260]"><android.widget.TextView package="com.example.app" class="android.widget.TextView" text="Pick a date" bounds="[80,200][1000,300]" /></android.view.View>"#,
+        ),
+        window("com.example.app", "[0,0][1080,2424]", ""),
+    ]);
+    assert_eq!(window_kinds(&source_of(&xml, &emulator(), Some(IME))), ["Window", "Alert"]);
+}
+
+#[test]
+fn a_full_screen_window_of_a_dialog_package_shows_no_alert() {
+    // The permission manager's own screens are full-screen windows of a dialog package.
+    let xml = hierarchy(&[window(
+        "com.google.android.permissioncontroller",
+        "[0,0][1080,2424]",
+        r#"<android.widget.TextView package="com.google.android.permissioncontroller" class="android.widget.TextView" text="App permissions" bounds="[100,300][980,400]" />"#,
+    )]);
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    assert!(tree.alert().is_none(), "{:?}", tree.alert());
+    assert!(matches!(tree.tap_point(only(&tree, "App permissions")), TapPoint::Center(_)));
+}
+
+#[test]
+fn an_apps_own_taskbar_container_is_no_bar() {
+    let xml = hierarchy(&[window(
+        "com.example.app",
+        "[0,0][1080,2424]",
+        r#"<android.widget.LinearLayout package="com.example.app" class="android.widget.LinearLayout" text="" bounds="[0,0][1080,2424]"><android.widget.FrameLayout package="com.example.app" class="android.widget.FrameLayout" text="" resource-id="com.example.app:id/taskbar_container" bounds="[0,2200][1080,2424]"><android.widget.Button package="com.example.app" class="android.widget.Button" text="Pay" bounds="[100,2250][980,2400]" /></android.widget.FrameLayout></android.widget.LinearLayout>"#,
+    )]);
+    let source = source_of(&xml, &emulator(), Some(IME));
+    assert_eq!(window_kinds(&source), ["Window"]);
+    let tree = tree_of(&xml, &emulator(), Some(IME));
+    assert!(matches!(tree.tap_point(only(&tree, "Pay")), TapPoint::Center(_)));
 }
 
 #[test]
@@ -469,6 +542,8 @@ fn landscape_keyboard_covers_what_is_under_it() {
     assert!(screen.width > screen.height, "{screen:?}");
     let source = source_of(&f.xml, &f.display, f.ime.as_deref());
     assert_eq!(window_kinds(&source), ["Window", "Toolbar", "Keyboard"]);
+    let slabs = source.roots[0].children[2].children.iter().filter(|c| c.kind == "Other" && c.children.is_empty());
+    assert!(slabs.count() >= 2, "the keyboard window is tiled with slabs");
     let keyboard = source.roots[0].children[2].frame;
     assert!(keyboard.w * keyboard.h > screen.width * screen.height * 0.5, "too big to be a blocker itself");
     let tree = tree_of(&f.xml, &f.display, f.ime.as_deref());
