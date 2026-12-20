@@ -88,7 +88,7 @@ impl Found {
 }
 
 /// The properties read of each endpoint (by serial and adb's transport id, which is new at every connection), so a
-/// device isn't asked again every round
+/// device isn't asked again every round. An endpoint adb lists without a transport id isn't kept
 pub type PropsCache = HashMap<(String, Option<u64>), BTreeMap<String, String>>;
 
 /// `request`, given up after `limit` (an I/O error of kind `TimedOut`)
@@ -118,14 +118,18 @@ async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Duration) -> 
             unusable.push(endpoint);
             continue;
         }
-        let key = (endpoint.serial.clone(), endpoint.transport_id);
-        let read = match cache.remove(&key) {
+        // without adb's transport id, the serial alone doesn't say it is the same connection (an emulator's port
+        // may now be another AVD's): read every time
+        let key = endpoint.transport_id.map(|t| (endpoint.serial.clone(), Some(t)));
+        let read = match key.as_ref().and_then(|k| cache.remove(k)) {
             Some(p) => Ok(p),
             None => within(limit, adb.getprops(&endpoint.serial)).await.map_err(|e| e.to_string()),
         };
         let id = read.as_ref().map_err(Clone::clone).and_then(|p| identity::device_id(p, &endpoint.serial));
         if let (Ok(p), Ok(id)) = (read, &id) {
-            fresh.insert(key, p.clone());
+            if let Some(key) = key {
+                fresh.insert(key, p.clone());
+            }
             props.insert(id.clone(), p);
         }
         usable.push((endpoint, id));
@@ -393,6 +397,19 @@ mod tests {
         // connected again (a new transport): read again
         adb.set(vec![emulator_endpoint("emulator-5554", "Pixel_9a", 2)]);
         discover(&adb.adb(), &mut cache).await.unwrap();
+        assert_eq!(adb.props_reads(), 2);
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_without_a_transport_id_is_read_every_time() {
+        // its serial alone doesn't say it is the same connection: the port may now be another AVD's
+        let adb = FakeAdb::start(vec![emulator_endpoint("emulator-5554", "A", 1).no_transport()]).await;
+        let mut cache = PropsCache::new();
+        discover(&adb.adb(), &mut cache).await.unwrap();
+        adb.set(vec![emulator_endpoint("emulator-5554", "B", 1).no_transport()]);
+        let found = discover(&adb.adb(), &mut cache).await.unwrap();
+        assert_eq!(found.devices.iter().map(|d| d.id.to_string()).collect::<Vec<_>>(), ["emulator:B"]);
         assert_eq!(adb.props_reads(), 2);
         adb.finish().await;
     }

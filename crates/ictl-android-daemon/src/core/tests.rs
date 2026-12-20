@@ -285,3 +285,51 @@ async fn a_round_is_skipped_while_a_request_holds_the_device() {
     round(&d).await;
     adb.finish().await;
 }
+
+#[tokio::test]
+async fn a_new_device_starts_from_waiting_for_its_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "A", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    d.inner.lock().await.state = DeviceState::Ready;
+    // nothing changed: what the agent's supervision found stays
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::Ready);
+    // A gone and B there in the same round: B's agent isn't A's
+    adb.set(vec![emulator("emulator-5556", "B", 2)]);
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!(s.device.unwrap().udid, "emulator:B");
+    assert_eq!(s.state, DeviceState::WdaStarting { last_error: None });
+    // the same after a failure on the device of before
+    d.inner.lock().await.state = DeviceState::WdaStarting { last_error: Some("A's agent".into()) };
+    adb.set(vec![emulator("emulator-5554", "A", 3)]);
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn the_same_device_on_another_connection_starts_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    assert_eq!(d.inner.lock().await.current.as_ref().unwrap().transport_id, Some(1), "its transport is kept");
+    // the emulator restarted on another port: its agent is gone
+    d.inner.lock().await.state = DeviceState::Ready;
+    adb.set(vec![emulator("emulator-5556", "Pixel_9a", 2)]);
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    // on the same port, connected again (a new transport)
+    d.inner.lock().await.state = DeviceState::Ready;
+    adb.set(vec![emulator("emulator-5556", "Pixel_9a", 3)]);
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    let g = d.inner.lock().await;
+    let current = g.current.as_ref().unwrap();
+    assert_eq!((current.serial.as_str(), current.transport_id), ("emulator-5556", Some(3)));
+    drop(g);
+    adb.finish().await;
+}

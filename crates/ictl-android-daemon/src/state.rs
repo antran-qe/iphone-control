@@ -73,20 +73,42 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// What is saved in `path`: nothing saved when there is no file. One that can't be read is left as it is, and
-    /// nothing is taken from it (said in the log)
-    pub fn load(path: &Path) -> Self {
+    /// What is saved in `path`: nothing saved when there is no file. One that can't be read, or can't be parsed, is
+    /// an error: started without it, the daemon could take another device than the one selected. A file that can't
+    /// be parsed is left as it is, and a copy of it is kept beside it (`<name>.corrupt`, never overwritten), so what
+    /// it held isn't lost when it is replaced
+    pub fn load_checked(path: &Path) -> io::Result<Self> {
         let text = match std::fs::read(path) {
             Ok(t) => t,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => {
-                tracing::warn!("reading {} failed: {e}", path.display());
-                return Self::default();
+                let shown = path.display();
+                return Err(io::Error::new(
+                    e.kind(),
+                    ictl_l10n::trf!(
+                        "读不到保存的设备选择（{shown}）：{e}；修好或删掉这个文件再启动",
+                        "The saved device selection ({shown}) can't be read: {e}; fix or remove the file, then start again"
+                    ),
+                ));
             }
         };
-        serde_json::from_slice(&text).unwrap_or_else(|e| {
-            tracing::warn!("{} can't be read, ignored: {e}", path.display());
-            Self::default()
+        serde_json::from_slice(&text).map_err(|e| {
+            let copy = keep_copy(path, &text);
+            let shown = path.display();
+            let message = match copy {
+                Ok(copy) => ictl_l10n::trf!(
+                    "保存的设备选择（{shown}）无法解析：{e}（副本在 {}）；修好或删掉这个文件再启动",
+                    "The saved device selection ({shown}) can't be parsed: {e} (a copy is in {}); fix or remove the file, \
+                     then start again",
+                    copy.display()
+                ),
+                Err(c) => ictl_l10n::trf!(
+                    "保存的设备选择（{shown}）无法解析：{e}（副本也写不了：{c}）；修好或删掉这个文件再启动",
+                    "The saved device selection ({shown}) can't be parsed: {e} (no copy could be written either: {c}); \
+                     fix or remove the file, then start again"
+                ),
+            };
+            io::Error::new(io::ErrorKind::InvalidData, message)
         })
     }
 
@@ -97,6 +119,15 @@ impl Saved {
         json.push(b'\n');
         ictl_fs::write_atomic_path(path, &json, 0o600)
     }
+}
+
+/// A copy of `text` (what `path` holds) beside it, as `<name>.corrupt`; one there already is kept
+fn keep_copy(path: &Path, text: &[u8]) -> io::Result<std::path::PathBuf> {
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| io::Error::other("no file name"))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let copy = format!("{name}.corrupt");
+    ictl_fs::write_atomic_create_new(dir, &copy, text, 0o600)?;
+    Ok(dir.join(copy))
 }
 
 #[cfg(test)]
@@ -172,25 +203,64 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("android-state.json");
-        assert_eq!(Saved::load(&path), Saved::default(), "no file: nothing selected");
+        assert_eq!(Saved::load_checked(&path).unwrap(), Saved::default(), "no file: nothing selected");
         let saved = Saved { selected: Some("emulator:Pixel_9a".into()) };
         saved.save(&path).unwrap();
-        assert_eq!(Saved::load(&path), saved);
+        assert_eq!(Saved::load_checked(&path).unwrap(), saved);
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(json, serde_json::json!({"selected": "emulator:Pixel_9a"}));
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         // nothing left beside it
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
         Saved::default().save(&path).unwrap();
-        assert_eq!(Saved::load(&path).selected, None);
+        assert_eq!(Saved::load_checked(&path).unwrap().selected, None);
     }
 
     #[test]
-    fn a_state_file_that_cannot_be_read_selects_nothing() {
+    fn an_unreadable_state_file_refuses_to_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("android-state.json");
+        Saved { selected: Some("emulator:Pixel_9a".into()) }.save(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // root reads it anyway: nothing to test here
+            return;
+        }
+        let e = en(|| Saved::load_checked(&path)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        let text = e.to_string();
+        assert!(
+            text.starts_with(&format!("The saved device selection ({}) can't be read: ", path.display())),
+            "{text}"
+        );
+        assert!(text.ends_with("; fix or remove the file, then start again"), "{text}");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1, "nothing else written");
+    }
+
+    #[test]
+    fn a_corrupt_state_file_refuses_to_start_and_is_copied() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("android-state.json");
         std::fs::write(&path, "not json").unwrap();
-        assert_eq!(Saved::load(&path), Saved::default());
+        let e = en(|| Saved::load_checked(&path)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let copy = tmp.path().join("android-state.json.corrupt");
+        let text = e.to_string();
+        assert!(
+            text.starts_with(&format!("The saved device selection ({}) can't be parsed: ", path.display())),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!(" (a copy is in {}); fix or remove the file, then start again", copy.display())),
+            "{text}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), b"not json", "left as it is");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"not json");
+        // a second refusal doesn't overwrite the first copy
+        std::fs::write(&path, "still not json").unwrap();
+        assert!(Saved::load_checked(&path).is_err());
+        assert_eq!(std::fs::read(&copy).unwrap(), b"not json");
     }
 }

@@ -49,6 +49,12 @@ impl FakeEndpoint {
         self
     }
 
+    /// Listed without `transport_id:` (an older adb)
+    pub(crate) fn no_transport(mut self) -> Self {
+        self.transport = None;
+        self
+    }
+
     /// `getprop` fails on it
     pub(crate) fn props_fail(mut self) -> Self {
         self.props_fail = true;

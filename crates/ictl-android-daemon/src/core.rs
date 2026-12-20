@@ -31,8 +31,9 @@ const LIST_ERRORS_OFFLINE: u32 = 3;
 pub(crate) struct Current {
     pub(crate) id: DeviceId,
     /// The adb serial it is reached by now (a cable first): it changes with the port or the address, the id doesn't
-    #[cfg_attr(not(test), expect(dead_code, reason = "the agent's supervision (D5) reaches the device by it"))]
     pub(crate) serial: String,
+    /// adb's transport of that serial: new at every connection (an emulator restarted on the same port gets another)
+    pub(crate) transport_id: Option<u64>,
     pub(crate) info: DeviceInfo,
     /// Its system properties, as read when it was found
     #[cfg_attr(not(test), expect(dead_code, reason = "the agent's supervision (D5) reads them"))]
@@ -72,8 +73,19 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub fn new(cfg: Config) -> Arc<Self> {
-        let saved = Saved::load(&cfg.state_file());
+    /// A daemon for `cfg`. Fails when the saved selection can't be read ([`Saved::load_checked`]): started without it,
+    /// the daemon could take another device
+    pub fn try_new(cfg: Config) -> std::io::Result<Arc<Self>> {
+        let saved = Saved::load_checked(&cfg.state_file())?;
+        Ok(Self::with_saved(cfg, saved))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(cfg: Config) -> Arc<Self> {
+        Self::try_new(cfg).expect("the saved selection")
+    }
+
+    fn with_saved(cfg: Config, saved: Saved) -> Arc<Self> {
         let first = DaemonSnapshot {
             version: Some(env!("CARGO_PKG_VERSION").into()),
             pid: Some(std::process::id()),
@@ -267,11 +279,23 @@ impl Daemon {
         if let Err(e) = lease.describe(self.holder(&info)) {
             tracing::debug!("describing the lease of {} failed: {e}", device.id);
         }
-        g.current = Some(Current { id: device.id.clone(), serial: device.endpoints[0].serial.clone(), info, props });
-        // the agent is started from here on (`WdaStarting` until it is ready)
-        if !matches!(g.state, DeviceState::WdaStarting { .. } | DeviceState::Ready) {
+        let endpoint = &device.endpoints[0];
+        // another device, or the same one on another connection (port, address, adb transport): whatever was known of
+        // the agent was another's, or is gone with the connection. The agent is started from here on (`WdaStarting`
+        // until it is ready)
+        let same = g.current.as_ref().is_some_and(|c| {
+            c.id == device.id && c.serial == endpoint.serial && c.transport_id == endpoint.transport_id
+        });
+        if !same || !matches!(g.state, DeviceState::WdaStarting { .. } | DeviceState::Ready) {
             g.state = DeviceState::WdaStarting { last_error: None };
         }
+        g.current = Some(Current {
+            id: device.id.clone(),
+            serial: endpoint.serial.clone(),
+            transport_id: endpoint.transport_id,
+            info,
+            props,
+        });
         g.state_reason = state::join_reasons(found.warnings.iter().cloned());
     }
 

@@ -274,3 +274,16 @@ async fn a_registered_named_instance_starts_and_holds_its_lifecycle_lock() {
     assert_eq!((id.name.as_str(), id.id.as_str()), ("a", "3f2a"));
     assert!(ictl_protocol::instance::try_lock(&d.cfg.root, "a").unwrap().is_none(), "the lock is held");
 }
+
+/// A saved selection that can't be read: the daemon doesn't start (in automatic mode it could take another device)
+#[tokio::test]
+async fn an_unreadable_selection_refuses_to_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path());
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    std::fs::write(cfg.state_file(), "{\"selected\": ").unwrap();
+    let run = ictl_l10n::scope(ictl_l10n::Lang::En, ictl_android_daemon::run(cfg.clone()));
+    let e = tokio::time::timeout(WAIT, run).await.expect("ends at once").unwrap_err().to_string();
+    assert!(e.starts_with("The saved device selection ("), "{e}");
+    assert!(!cfg.socket.exists(), "not served");
+}

@@ -52,7 +52,9 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     // before anything is written in them (the device leases, the state, the logs); after the registration is checked,
     // so a daemon whose instance was removed doesn't make the data directory `instance remove --purge` deleted
     cfg.prepare_dirs()?;
-    let socket = cfg.socket.clone();
+    // before the socket: a daemon that can't read its selection doesn't start (it could take another device)
+    let daemon = Daemon::try_new(cfg)?;
+    let socket = daemon.cfg.socket.clone();
     if let Some(dir) = socket.parent()
         && !dir.exists()
     {
@@ -78,7 +80,7 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     // up again: clients that waited for the restart connect now (`ictl_protocol::connect`)
     let _ = std::fs::remove_file(stopping_marker(&socket));
-    let r = serve(Daemon::new(cfg), listener).await;
+    let r = serve(daemon, listener).await;
     let _ = std::fs::remove_file(&socket);
     r
 }
