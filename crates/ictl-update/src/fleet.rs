@@ -159,7 +159,7 @@ pub(crate) trait Machine {
     /// The data root (the record, the intent, the updater's lock)
     fn root(&self) -> PathBuf;
     fn lock_registry(&self) -> Result<ictl_fs::FileLock>;
-    /// The registered instances this update goes through, and what of theirs runs now
+    /// The registered instances this update goes through (on either platform), and what of theirs runs now
     fn inventory(&self) -> Result<Vec<Member>>;
     /// The default instance's daemon and viewer services, if set up: `Ok(None)` only when not set up for sure,
     /// `Err` when that can't be told
@@ -185,6 +185,43 @@ pub(crate) trait Machine {
     }
 }
 
+/// Every named instance registered, on either platform: in the iOS registry `ios_registry` and in the Android one
+/// beside it. Their services are named after them alone, so a name registered on both is an error
+fn registered(ios_registry: &Path) -> Result<Vec<ictl_protocol::instance::Registered>> {
+    use ictl_protocol::instance::scan;
+    let android = ictl_protocol::platform::android_registry_dir(ios_registry);
+    let mut all = scan(ios_registry)?.registered;
+    for r in scan(&android)?.registered {
+        ensure!(
+            !all.iter().any(|a| a.name == r.name),
+            "{}",
+            ictl_l10n::trf!(
+                "实例 {} 登记了两次：{} 和 {}；去掉其中一个",
+                "The instance {} is registered twice: {} and {}; remove one of them",
+                r.name,
+                ios_registry.join(format!("{}.env", r.name)).display(),
+                android.join(format!("{}.env", r.name)).display()
+            )
+        );
+        all.push(r);
+    }
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(all)
+}
+
+/// The update's view of the registered instance `r`, with what of it runs now
+fn member_of(r: ictl_protocol::instance::Registered, daemon_running: bool, viewer_running: bool) -> Member {
+    Member {
+        name: r.name,
+        socket: r.managed.socket,
+        daemon_running,
+        viewer_running,
+        port: r.managed.port,
+        id: r.managed.id,
+        udid: r.managed.udid,
+    }
+}
+
 /// This machine
 pub(crate) struct Real;
 
@@ -202,9 +239,9 @@ impl Machine for Real {
     }
 
     fn inventory(&self) -> Result<Vec<Member>> {
-        let scan = ictl_protocol::instance::scan(&ictl_protocol::instance::registry_dir()?)?;
+        let registered = registered(&ictl_protocol::instance::registry_dir()?)?;
         let exe = service::stable_exe()?;
-        scan.registered
+        registered
             .into_iter()
             .map(|r| {
                 // only the services of this installation: their unit names this program, and the processes running
@@ -235,15 +272,7 @@ impl Machine for Real {
                         exe.display()
                     )
                 );
-                Ok(Member {
-                    name: r.name,
-                    socket: r.managed.socket,
-                    daemon_running: dr,
-                    viewer_running: vr,
-                    port: r.managed.port,
-                    id: r.managed.id,
-                    udid: r.managed.udid,
-                })
+                Ok(member_of(r, dr, vr))
             })
             .collect()
     }
@@ -994,6 +1023,9 @@ mod tests {
     struct Fake {
         root: PathBuf,
         members: Vec<Member>,
+        /// An iOS registry (the Android one beside it) the inventory is read from, as the real one does, instead of
+        /// `members`
+        registry: Option<PathBuf>,
         /// Services running, by their name
         running: RefCell<HashSet<String>>,
         /// Services that don't start
@@ -1040,7 +1072,15 @@ mod tests {
             Ok(ictl_fs::FileLock::try_lock_shared(&self.root.join("fake-registry.lock"))?)
         }
         fn inventory(&self) -> Result<Vec<Member>> {
-            Ok(self.members.clone())
+            let Some(dir) = &self.registry else { return Ok(self.members.clone()) };
+            Ok(registered(dir)?
+                .into_iter()
+                .map(|r| {
+                    let (d, v) = self.services(&r.name);
+                    let (dr, vr) = (self.state(&d) == Some(true), self.state(&v) == Some(true));
+                    member_of(r, dr, vr)
+                })
+                .collect())
         }
         fn default_daemon(&self) -> std::result::Result<Option<Service>, String> {
             if self.default_lookup_fails {
@@ -1434,6 +1474,77 @@ mod tests {
             .borrow_mut()
             .insert("/run/ipad.sock".into(), ("1.0.0".into(), "ipad".into(), "id-ipad".into(), Some("UDID-x".into())));
         assert!(start_daemons_with(&f, &members, "1.0.0").await.is_err(), "another device");
+    }
+
+    /// Writes the registration of `name` in `dir`, its socket `/run/<name>.sock`
+    fn register_in(dir: &Path, name: &str, port: u16) {
+        use ictl_protocol::instance::{Managed, Registered};
+        let reg = Registered {
+            name: name.into(),
+            managed: Managed {
+                socket: format!("/run/{name}.sock").into(),
+                data_dir: dir.join(name),
+                udid: format!("UDID-{name}"),
+                port,
+                id: format!("id-{name}"),
+            },
+            settings: Vec::new(),
+        };
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.env")), ictl_protocol::instance::render(&reg).unwrap()).unwrap();
+    }
+
+    /// The inventory holds the Android instances (registered in `instances-android`) beside the iOS ones: the update
+    /// stops their viewers and daemons and starts them again, checked as themselves, like the iOS ones
+    #[tokio::test]
+    async fn an_update_stops_and_restarts_android_instances_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ios = tmp.path().join("instances");
+        let android = ictl_protocol::platform::android_registry_dir(&ios);
+        register_in(&ios, "ipad", 8203);
+        register_in(&android, "pixel", 8204);
+        let f = Fake { root: tmp.path().join("data"), registry: Some(ios.clone()), ..Fake::default() };
+        for n in ["ipad", "pixel"] {
+            f.answers.borrow_mut().insert(
+                format!("/run/{n}.sock").into(),
+                ("1.0.0".into(), n.into(), format!("id-{n}"), Some(format!("UDID-{n}"))),
+            );
+            f.running.borrow_mut().insert(format!("iphone-control@{n}"));
+            f.running.borrow_mut().insert(format!("iphone-control-viewer@{n}"));
+        }
+        f.answers
+            .borrow_mut()
+            .insert("/run/default.sock".into(), ("1.0.0".into(), "default".into(), "default".into(), None));
+        f.running.borrow_mut().insert("iphone-control".into());
+        let mut fleet =
+            Fleet::begin_with(f, Path::new("/run/default.sock"), "1.1.0", false, false).await.unwrap().unwrap();
+        let names: Vec<&str> = fleet.record.members.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["ipad", "pixel"]);
+        let pixel = fleet.record.members.iter().find(|m| m.name == "pixel").unwrap().clone();
+        assert_eq!((pixel.port, pixel.id.as_str(), pixel.udid.as_str()), (8204, "id-pixel", "UDID-pixel"));
+        assert!(pixel.daemon_running && pixel.viewer_running);
+        fleet.stop_viewers().await.unwrap();
+        stop_daemons_with(&fleet.m, &fleet.members()).await.unwrap();
+        for n in ["ipad", "pixel"] {
+            fleet.m.answers.borrow_mut().insert(
+                format!("/run/{n}.sock").into(),
+                ("1.1.0".into(), n.into(), format!("id-{n}"), Some(format!("UDID-{n}"))),
+            );
+        }
+        fleet.start_daemons("1.1.0").await.unwrap();
+        let log = fleet.m.log.borrow().clone();
+        for line in [
+            "stop iphone-control-viewer@pixel",
+            "stop iphone-control@pixel",
+            "start iphone-control@pixel",
+            "stop iphone-control@ipad",
+            "start iphone-control@ipad",
+        ] {
+            assert!(log.contains(&line.to_string()), "{line}: {log:?}");
+        }
+        // one name on both sides: which services are whose can't be told, the update doesn't go on
+        register_in(&android, "ipad", 8205);
+        assert!(registered(&ios).is_err());
     }
 
     /// dpkg's lock is seen in `/proc/locks` by its file's device and inode, as a holder or a waiter
