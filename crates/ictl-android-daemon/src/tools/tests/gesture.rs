@@ -3,13 +3,15 @@
 
 use std::time::{Duration, Instant};
 
+use ictl_android::fake::{FakeDevice, stdout};
+use ictl_android::ops::ShellOutput;
 use ictl_behavior::fake::{Method, tree_of};
 use ictl_behavior::{Failure, LockCheck};
 use ictl_protocol::{ActionFailure, Delivery, FailureStage, Request, Response};
 use ictl_ui::Tree;
 
 use crate::core::CallCtx;
-use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, device, error, rig, text};
+use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, SCREEN_STATE, device, error, rig, text};
 
 const LOCKED: LockCheck = LockCheck { locked: true, uncertain: false };
 const UNLOCKED: LockCheck = LockCheck { locked: false, uncertain: false };
@@ -116,6 +118,60 @@ async fn unlocked_by_hand_taps_at_once() {
     assert!(r.d.inner.lock().await.unlock.passcode_at.is_none(), "seen unlocked: no passcode known any more");
     let status = text(call(&r, Request::Status).await);
     assert!(status.contains("\nLocked: unlocked\n"), "{status}");
+}
+
+/// The screen's states `dumpsys power` gives, one per read, the last repeating
+fn screen(mut d: FakeDevice, states: &[&str]) -> FakeDevice {
+    for state in states {
+        d = d.with_shell("dumpsys power", stdout(&format!("Power Manager State:\n  mWakefulness={state}\n")));
+    }
+    d
+}
+
+/// Review I2: no screen lock and the screen timed out: no keyguard, but a dark display drops what is injected. Woken
+/// once (`WAKEUP`, not an input of the tool), seen lit, then tapped; no unlock note, nothing was unlocked
+#[tokio::test(start_paused = true)]
+async fn dark_unlocked_screen_is_woken_before_a_tap() {
+    for dark in ["Asleep", "Dozing"] {
+        let r = rig(screen(device(), &[dark, dark, "Awake"]).with_surface(|s| s.with_locks([UNLOCKED]))).await;
+        assert_eq!(text(call(&r, tap()).await), "Tapped (10,20)", "{dark}");
+        assert_eq!(
+            r.all_ops().await,
+            [SCREEN_STATE, "key(224)", SCREEN_STATE, SCREEN_STATE, "tap_count(10,20, 1)"],
+            "{dark}: woken once, looked at until lit"
+        );
+    }
+}
+
+/// A screen that stays dark once woken: refused before anything of the tool is sent, the wake key not sent again
+#[tokio::test(start_paused = true)]
+async fn a_screen_that_stays_dark_is_refused() {
+    let r = rig(screen(device(), &["Asleep"]).with_surface(|s| s.with_locks([UNLOCKED]))).await;
+    let (message, failure) = error(call(&r, tap()).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        ("The screen is dark and didn't turn on after the wake key; nothing else was sent. Check the phone", PREFLIGHT)
+    );
+    assert_eq!(r.ops().await, ["key(224)"]);
+    assert!(r.d.inner.lock().await.unlock.unlocked_at.is_none(), "not cached as ready");
+}
+
+/// A screen whose state can't be read (the read fails, exits non-zero, or doesn't say) goes ahead as before: nothing
+/// woken
+#[tokio::test]
+async fn wakefulness_unreadable_goes_ahead() {
+    let failed = ShellOutput { stdout: Vec::new(), stderr: b"no".to_vec(), code: 1 };
+    let fakes = [
+        device().fail_op("shell", Failure::msg("adb went away")),
+        device().with_shell("dumpsys power", failed),
+        screen(device(), &["Unknown"]),
+        device(),
+    ];
+    for d in fakes {
+        let r = rig(d.with_surface(|s| s.with_locks([UNLOCKED]))).await;
+        assert_eq!(text(call(&r, tap()).await), "Tapped (10,20)");
+        assert_eq!(r.all_ops().await, [SCREEN_STATE, "tap_count(10,20, 1)"]);
+    }
 }
 
 #[tokio::test]

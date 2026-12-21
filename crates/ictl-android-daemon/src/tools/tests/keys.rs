@@ -9,7 +9,7 @@ use ictl_behavior::fake::{Method, tree_of};
 use ictl_protocol::{Delivery, FailureStage, Request, Response};
 
 use crate::core::CallCtx;
-use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, device, error, rig, text};
+use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, SCREEN_STATE, device, error, rig, text};
 
 const LOCKED: LockCheck = LockCheck { locked: true, uncertain: false };
 const UNLOCKED: LockCheck = LockCheck { locked: false, uncertain: false };
@@ -120,17 +120,12 @@ fn screen(mut d: FakeDevice, states: &[&str]) -> FakeDevice {
     d
 }
 
-/// What was sent, but the reads of the screen's state
-async fn sent(r: &Rig) -> Vec<String> {
-    r.ops().await.into_iter().filter(|o| o != "shell(dumpsys power)").collect()
-}
-
 /// Power on a dark screen would turn it on: a phone already locked isn't pressed, nor unlocked
 #[tokio::test]
 async fn lock_when_already_locked_presses_nothing() {
     let r = rig(screen(device(), &["Awake"]).with_surface(|s| s.with_locks([LOCKED]))).await;
     assert_eq!(text(call(&r, press("lock")).await), "Locked");
-    assert!(sent(&r).await.is_empty(), "{:?}", r.ops().await);
+    assert!(r.ops().await.is_empty(), "{:?}", r.all_ops().await);
 }
 
 /// A dark screen with no lock screen yet (it comes a while after, or never without a screen lock): done already,
@@ -140,7 +135,7 @@ async fn dark_unlocked_screen_presses_nothing() {
     for state in ["Asleep", "Dozing"] {
         let r = rig(screen(device(), &[state]).with_surface(|s| s.with_locks([UNLOCKED]))).await;
         assert_eq!(text(call(&r, press("lock")).await), "Locked");
-        assert_eq!(r.ops().await, ["shell(dumpsys power)"], "{state}");
+        assert_eq!(r.all_ops().await, [SCREEN_STATE], "{state}");
     }
 }
 
@@ -151,7 +146,7 @@ async fn lock_presses_power_and_waits_for_the_lock() {
         rig(screen(device(), &["Awake"]).with_surface(|s| s.with_locks([UNLOCKED, UNLOCKED, UNLOCKED, LOCKED]))).await;
     r.d.inner.lock().await.unlock.unlocked_at = Some(std::time::Instant::now());
     assert_eq!(text(call(&r, press("lock")).await), "Locked");
-    assert_eq!(sent(&r).await, ["key(26)"], "not unlocked first, pressed once");
+    assert_eq!(r.ops().await, ["key(26)"], "not unlocked first, pressed once");
     assert!(r.d.inner.lock().await.unlock.unlocked_at.is_none(), "no longer known unlocked");
 }
 
@@ -160,10 +155,10 @@ async fn lock_presses_power_and_waits_for_the_lock() {
 async fn lock_without_keyguard_succeeds_when_screen_goes_dark() {
     let r = rig(screen(device(), &["Awake", "Awake", "Asleep"]).with_surface(|s| s.with_locks([UNLOCKED]))).await;
     assert_eq!(text(call(&r, press("lock")).await), "Locked");
-    assert_eq!(sent(&r).await, ["key(26)"]);
+    assert_eq!(r.ops().await, ["key(26)"]);
     // and locking again presses nothing: that would turn the screen back on
     assert_eq!(text(call(&r, press("lock")).await), "Locked");
-    assert_eq!(sent(&r).await, ["key(26)"]);
+    assert_eq!(r.ops().await, ["key(26)"]);
 }
 
 /// Neither dark nor locked within 3 s: said so, the key known delivered; never pressed again
@@ -177,7 +172,7 @@ async fn lock_that_doesnt_lock_says_so() {
          to see the screen as it is now"
     );
     assert_eq!(failure.map(|f| (f.delivery, f.stage)), Some((Delivery::Sent, FailureStage::Readback)));
-    assert_eq!(sent(&r).await, ["key(26)"]);
+    assert_eq!(r.ops().await, ["key(26)"]);
 }
 
 /// A screen whose state can't be read may be dark, so nothing is pressed
@@ -192,6 +187,6 @@ async fn lock_with_an_unknown_screen_presses_nothing() {
              on); take a screenshot first"
         );
         assert_eq!(failure, PREFLIGHT);
-        assert!(sent(&r).await.is_empty());
+        assert!(r.ops().await.is_empty());
     }
 }

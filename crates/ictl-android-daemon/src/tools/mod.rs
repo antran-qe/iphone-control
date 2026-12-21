@@ -145,7 +145,8 @@ pub(crate) fn platform_line(props: &BTreeMap<String, String>) -> String {
 /// A screenshot, the whole screen in points or `region` zoomed. A picture of this connection no older than
 /// `max_age` is used again, unless the phone was unlocked for this request; a new one is kept for the next.
 /// The iOS daemon's `screenshot` (`ictl-daemon/src/tools/mod.rs`); a screen that keeps itself out of screenshots
-/// (`FLAG_SECURE`) shows black, and the caption says so
+/// (`FLAG_SECURE`) shows black, and the caption says so, unless the screen was woken for this request (it may still be
+/// coming on)
 pub(crate) async fn screenshot(
     g: &mut Inner,
     region: Option<(f64, f64, f64, f64)>,
@@ -153,6 +154,9 @@ pub(crate) async fn screenshot(
 ) -> Result<Response, Failure> {
     ensure_unlocked(g).await?;
     let unlocked_now = g.unlock.took.is_some();
+    // a screen woken just now may still be black as it comes on: not said to be protected
+    let woke = g.unlock.woke;
+    let note = |thumb: &[u8]| if woke { "" } else { secure_note(thumb) };
     let (dev, cache) = parts(g)?;
     // the picture is taken in the rotation this reads ([`Surface::screenshot_png`])
     let screen = dev.screen().await?;
@@ -160,7 +164,7 @@ pub(crate) async fn screenshot(
         let (img, thumb, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.via);
         let (jpeg, caption, geometry) =
             on_blocking_thread(move || imaging::answer_decoded(&img, screen, region, via)).await?;
-        let caption = caption + secure_note(&thumb);
+        let caption = caption + note(&thumb);
         cache.seen.saw_thumb(thumb);
         return Ok(Response::image(encode(&jpeg), caption, Some(geometry)));
     }
@@ -174,7 +178,7 @@ pub(crate) async fn screenshot(
         Ok((img, jpeg, caption, geometry, thumb))
     })
     .await?;
-    let caption = caption + secure_note(&thumb);
+    let caption = caption + note(&thumb);
     // a region is the whole screen's picture too: the next action is compared with all of it
     cache.seen.saw_thumb(thumb.clone());
     cache.screenshot = Some(CachedShot { at, img: Arc::new(img), thumb, png_len, via: SHOT_VIA });

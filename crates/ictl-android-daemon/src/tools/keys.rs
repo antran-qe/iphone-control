@@ -99,7 +99,7 @@ fn screen_dark(dumpsys_power: &str) -> Option<bool> {
 }
 
 /// Whether the screen of `dev` is dark ([`screen_dark`]); `None` when that can't be read
-async fn read_screen_dark<D: AndroidOps>(dev: &mut D) -> Option<bool> {
+pub(crate) async fn read_screen_dark<D: AndroidOps>(dev: &mut D) -> Option<bool> {
     let out = dev.shell(POWER_STATE, POWER_STATE_TIMEOUT).await.ok()?;
     if out.code != 0 {
         return None;

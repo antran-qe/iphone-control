@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ictl_android::display::Display;
+use ictl_android::fake::stdout;
 use ictl_android::{oem, tree};
 use ictl_behavior::LockCheck;
 use ictl_behavior::fake::Method;
@@ -158,6 +159,19 @@ async fn a_black_screenshot_says_the_screen_is_protected() {
     assert!(c.ends_with(" (via UiAutomator2) (the screen is protected and shows black)"), "{c}");
     // the picture kept says it too
     assert!(caption(call(&r, shot(1000)).await).ends_with(" (the screen is protected and shows black)"));
+}
+
+/// Review I2: a screen woken for the screenshot may still show black as it comes on: not said to be protected
+#[tokio::test(start_paused = true)]
+async fn dark_screen_gets_no_protected_caption() {
+    let black = ictl_imaging::solid_png_for_test(400, 800, [0, 0, 0, 255]);
+    let dark = device()
+        .with_shell("dumpsys power", stdout("Power Manager State:\n  mWakefulness=Asleep\n"))
+        .with_shell("dumpsys power", stdout("Power Manager State:\n  mWakefulness=Awake\n"));
+    let r = rig(dark.with_surface(|s| s.with_locks([UNLOCKED]).with_pngs([black]))).await;
+    let c = caption(call(&r, shot(0)).await);
+    assert_eq!(c, "400x800 points, image pixels are point coordinates (via UiAutomator2)");
+    assert_eq!(r.ops().await, ["key(224)"], "woken first");
 }
 
 #[tokio::test]

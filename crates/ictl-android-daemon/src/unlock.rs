@@ -1,6 +1,8 @@
 //! The lock screen before a tool looks or acts: a phone without a passcode is woken and its keyguard dismissed, one
 //! with a passcode is left alone and the tool refused before anything is sent (unlocking with the passcode is phase
-//! 4). The iOS daemon's `ensure_unlocked` (`ictl-daemon/src/tools/mod.rs`), its cache and its note in the answer.
+//! 4). A dark screen with no keyguard (no screen lock, the screen timed out) is woken too: a dark display drops what
+//! is injected. The iOS daemon's `ensure_unlocked` (`ictl-daemon/src/tools/mod.rs`), its cache and its note in the
+//! answer.
 
 use std::time::{Duration, Instant};
 
@@ -10,6 +12,7 @@ use ictl_protocol::Response;
 
 use crate::core::Inner;
 use crate::dispatch::agent_unavailable;
+use crate::tools::keys::read_screen_dark;
 
 /// How long the phone seen unlocked counts as unlocked without asking again (the iOS daemon's `UNLOCK_CACHE_TTL`)
 pub(crate) const UNLOCK_CACHE_TTL: Duration = Duration::from_millis(1500);
@@ -35,14 +38,18 @@ pub(crate) struct Unlock {
     /// The phone was unlocked for the request being answered, which took this long (the answer says so,
     /// [`with_unlock_note`])
     pub(crate) took: Option<Duration>,
+    /// The last [`ensure_unlocked`] woke a dark screen with no keyguard: a picture taken now may still be black as it
+    /// comes on
+    pub(crate) woke: bool,
 }
 
 /// The phone unlocked before a tool looks or acts. Not locked: `None`. Locked: woken (`WAKEUP`), its keyguard
 /// dismissed, and asked again until it is surely gone: `Some(took)`. A keyguard that stays (or can't be told gone)
 /// has a passcode: refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] a phone still locked is
 /// refused without being woken again. A lock state that can't be told for sure (`uncertain`) before anything was
-/// sent goes ahead, as on iOS
+/// sent goes ahead, as on iOS. Not locked but dark: woken ([`wake_dark`])
 pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, Failure> {
+    g.unlock.woke = false;
     if g.unlock.unlocked_at.is_some_and(|t| t.elapsed() < UNLOCK_CACHE_TTL) {
         return Ok(None);
     }
@@ -52,9 +59,16 @@ pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, F
     let Some(dev) = g.surface() else { return Err(Failure::preflight(why)) };
     let check = dev.lock_state().await.map_err(not_sent)?;
     if !check.locked {
+        let woke = wake_dark(dev).await?;
         if !check.uncertain {
             g.unlock.unlocked_at = Some(Instant::now());
             g.unlock.passcode_at = None;
+        }
+        if woke {
+            g.unlock.woke = true;
+            // what was read was a dark screen
+            g.cache.elements = None;
+            g.cache.screenshot = None;
         }
         return Ok(None);
     }
@@ -74,7 +88,7 @@ pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, F
         "{}",
         ictl_l10n::log_trf!("已自动解锁(用时 {:.1} 秒)", "Unlocked automatically ({:.1} s)", took.as_secs_f64())
     );
-    g.unlock = Unlock { unlocked_at: Some(Instant::now()), passcode_at: None, took: Some(took) };
+    g.unlock = Unlock { unlocked_at: Some(Instant::now()), passcode_at: None, took: Some(took), woke: false };
     // what was read was the lock screen
     g.cache.elements = None;
     g.cache.screenshot = None;
@@ -96,6 +110,31 @@ async fn dismiss<D: Surface + AndroidOps>(dev: &mut D) -> Result<bool, Failure> 
             return Ok(false);
         }
         tokio::time::sleep(UNLOCK_POLL).await;
+    }
+}
+
+/// A screen that is dark ([`read_screen_dark`]: asleep, or the always-on display) with no keyguard woken with
+/// `WAKEUP`, sent once, then looked at until it is lit, for [`UNLOCK_WAIT`] at most. Whether it was woken. A screen
+/// whose state can't be read is left as it is (as before this look existed); one that stays dark is a refusal before
+/// anything of the tool is sent. `WAKEUP` is no input of the tool, and does nothing on a lit screen
+async fn wake_dark<D: AndroidOps>(dev: &mut D) -> Result<bool, Failure> {
+    if read_screen_dark(dev).await != Some(true) {
+        return Ok(false);
+    }
+    dev.key(WAKEUP).await.map_err(not_sent)?;
+    let t1 = tokio::time::Instant::now();
+    loop {
+        match read_screen_dark(dev).await {
+            Some(true) if t1.elapsed() >= UNLOCK_WAIT => {
+                return Err(Failure::preflight(ictl_l10n::tr!(
+                    "屏幕是黑的,按了唤醒键也没亮,别的什么都没发;请看一下手机",
+                    "The screen is dark and didn't turn on after the wake key; nothing else was sent. Check the phone"
+                )));
+            }
+            Some(true) => tokio::time::sleep(UNLOCK_POLL).await,
+            // lit, or no longer readable: on as before
+            _ => return Ok(true),
+        }
     }
 }
 

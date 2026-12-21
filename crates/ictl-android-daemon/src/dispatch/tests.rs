@@ -21,6 +21,8 @@ pub(crate) const SCREEN: ScreenSize = ScreenSize { width: 400.0, height: 800.0 }
 pub(crate) const EMULATOR: &str = "emulator:Pixel_9a";
 const LAUNCHER: &str = "com.google.android.apps.nexuslauncher";
 const WAIT: Duration = Duration::from_secs(5);
+/// A read of the screen's state (`mWakefulness`), as [`FakeDevice::ops`] records it
+pub(crate) const SCREEN_STATE: &str = "shell(dumpsys power)";
 pub(crate) const PREFLIGHT: Option<ActionFailure> =
     Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Preflight });
 
@@ -97,8 +99,14 @@ impl Rig {
         tokio::time::timeout(WAIT, handling).await.expect("answered")
     }
 
-    /// What the device was sent
+    /// What the device was sent, without the reads of the screen's state ([`SCREEN_STATE`]) that every look at the
+    /// lock screen makes
     pub(crate) async fn ops(&self) -> Vec<String> {
+        self.all_ops().await.into_iter().filter(|o| o != SCREEN_STATE).collect()
+    }
+
+    /// Every operation of the device, the reads of the screen's state included
+    pub(crate) async fn all_ops(&self) -> Vec<String> {
         self.d.inner.lock().await.surface().expect("a device").fake().ops()
     }
 
