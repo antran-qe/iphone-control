@@ -296,13 +296,15 @@ impl McpServer {
             return p;
         }
         match protocol::snapshot(&self.socket, Some(PLATFORM_QUERY_TIMEOUT)).await {
-            Ok(Ok(snapshot)) => {
-                let p = snapshot.platform();
-                *self.platform.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
-                p
-            }
+            Ok(Ok(snapshot)) => self.remember_platform(&snapshot),
             _ => self.hint.unwrap_or_default(),
         }
+    }
+
+    /// The platform `snapshot` tells, kept for the session unless one is kept already (the tools listed don't
+    /// change within a session): the platform kept
+    fn remember_platform(&self, snapshot: &ictl_protocol::DaemonSnapshot) -> Platform {
+        *self.platform.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(snapshot.platform())
     }
 
     /// `back` or `recents` for a daemon known to be iOS, alone or as a batch's step: refused before anything is sent
@@ -928,6 +930,10 @@ impl McpServer {
         } else {
             None
         };
+        // the platform may have become known from the target's snapshot just now: an iOS daemon never gets back/recents
+        if let Some(e) = self.android_only_button(&request.name, &args) {
+            return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into());
+        }
         let target = target.as_ref();
         let mut resp = self.call_on(&req, target).await;
         if matches!(req, Request::SelectDevice { .. }) && !matches!(resp, Response::Error { .. }) {
@@ -1128,7 +1134,12 @@ impl McpServer {
     async fn controlled_target(&self) -> Result<Target, (String, FailureStage)> {
         match self.call(&Request::Daemon).await {
             Response::Text { text, .. } => {
-                if let Ok(snapshot) = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text)
+                let snapshot = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text).ok();
+                // the snapshot taken anyway before an action also tells the platform, when `initialize` couldn't
+                if let Some(snapshot) = &snapshot {
+                    self.remember_platform(snapshot);
+                }
+                if let Some(snapshot) = snapshot
                     && let Some(cur) = snapshot_session_device(&snapshot)
                 {
                     self.check_session_device(&cur)?;
@@ -1265,6 +1276,10 @@ impl McpServer {
             }
             Err((message, _)) => return to_result(Response::error(message)),
         };
+        // the platform may have become known from that snapshot: an iOS daemon never gets back/recents
+        if let Some(e) = self.android_only_button("iphone_batch", args) {
+            return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight));
+        }
         let mut lines = Vec::new();
         // 最后一步是不是需要查弹窗的操作
         let mut check = false;

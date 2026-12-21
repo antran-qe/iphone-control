@@ -20,13 +20,13 @@ pub(crate) fn instructions() -> &'static str {
         "控制一台通过 adb 连接的真实 Android 手机或 Android 模拟器(USB,或本机上的模拟器)。坐标单位是点(dp),与 iphone_screenshot 图像像素一致。\
 操作前先用 iphone_screenshot 或 iphone_list_elements 看清屏幕;能按名字点就优先用 iphone_tap_element。\
 游戏、地图等界面没有元素树,只能看截图按坐标操作;小图标、小字看不清时用 iphone_screenshot 的区域放大。\
-App 用包名(如 com.android.settings)或显示名指定。iphone_press_button 还能按 back 和 recents。\
+App 用包名(如 com.android.settings)或包名里唯一的一段指定。iphone_press_button 还能按 back 和 recents。\
 没设锁屏方式的手机锁着时,操作前会先解锁;设了 PIN、图案或密码时,请用户自己解锁。每次操作后再截图确认结果。\
 涉及付款、删除、发送消息、修改账号或隐私设置的操作,先向用户确认。\
 省时间:操作类工具可带 then=elements 或 then=screenshot,等界面稳定后顺带返回操作后的界面,不用再单独调一次;\
 几步确定的连续操作(按键、逐级点菜单、填表)用 iphone_batch 一次发完;等页面加载用 iphone_wait_for,不要反复截图。\
 接着多台设备时同一时间只控制一台:用 iphone_list_devices 查看,iphone_select_device 切换。",
-        "Controls a real Android phone or an Android emulator connected through adb (USB, or an emulator on this computer). Coordinates are in points (dp), the same as the pixels of an iphone_screenshot image. Before acting, look at the screen with iphone_screenshot or iphone_list_elements; prefer iphone_tap_element whenever the target has text. Games, maps and similar screens have no element tree: work from screenshots and coordinates, and zoom into small icons or text with an iphone_screenshot region. Apps are named by package id (e.g. com.android.settings) or by display name. iphone_press_button also takes back and recents. A locked phone without a screen lock is unlocked before an action; with a PIN, pattern or password, ask the user to unlock it. Check the result with a screenshot after each action. Ask the user before anything that pays, deletes, sends a message, or changes account or privacy settings. Save time: action tools accept then=elements or then=screenshot to return the screen once it has settled, without a separate call; send a few predictable steps in a row (keys, menu levels, forms) as one iphone_batch; wait for a page with iphone_wait_for instead of repeated screenshots. With several devices connected only one is controlled at a time: see them with iphone_list_devices, switch with iphone_select_device."
+        "Controls a real Android phone or an Android emulator connected through adb (USB, or an emulator on this computer). Coordinates are in points (dp), the same as the pixels of an iphone_screenshot image. Before acting, look at the screen with iphone_screenshot or iphone_list_elements; prefer iphone_tap_element whenever the target has text. Games, maps and similar screens have no element tree: work from screenshots and coordinates, and zoom into small icons or text with an iphone_screenshot region. Apps are named by package id (e.g. com.android.settings) or a unique part of one. iphone_press_button also takes back and recents. A locked phone without a screen lock is unlocked before an action; with a PIN, pattern or password, ask the user to unlock it. Check the result with a screenshot after each action. Ask the user before anything that pays, deletes, sends a message, or changes account or privacy settings. Save time: action tools accept then=elements or then=screenshot to return the screen once it has settled, without a separate call; send a few predictable steps in a row (keys, menu levels, forms) as one iphone_batch; wait for a page with iphone_wait_for instead of repeated screenshots. With several devices connected only one is controlled at a time: see them with iphone_list_devices, switch with iphone_select_device."
     )
 }
 
@@ -84,8 +84,8 @@ fn app_param() -> (&'static str, &'static str) {
     (
         "app",
         ictl_l10n::tr!(
-            "包名(如 com.android.settings)或显示名(如「设置」「微信」)",
-            "package id (e.g. com.android.settings) or display name (e.g. “Settings”)"
+            "包名(如 com.android.settings),或包名里只有一个 App 含有的一段(如 chrome)",
+            "package id (e.g. com.android.settings), or a part of one that only one app's package id contains (e.g. chrome)"
         ),
     )
 }
@@ -191,20 +191,20 @@ fn reword(t: &mut Tool) {
         "iphone_type_text" => set(
             t,
             action_desc(
-                ictl_l10n::tr!("在当前获得焦点的输入框里输入文字(支持中文),默认接在框里已有文字后面。replace=true 替换当前聚焦的普通输入框的全文(text 为空时清空),读回全文一致才按回车。submit=true 时末尾按回车。\n\n\
+                ictl_l10n::tr!("在当前获得焦点的输入框里输入文字(支持中文),默认接在框里已有文字后面。replace=true 替换当前聚焦输入框的全文(text 为空时清空),读回全文一致才按回车;密码框也能替换,但读不回,写完直接按回车。submit=true 时末尾按回车。\n\n\
 何时用:搜索框、表单、聊天框等。要先点中输入框让键盘弹出;屏幕上没有键盘时报错,什么都不输。\
 回车可能会发送消息或提交表单,发送前先向用户确认。\n\n\
 行为:控制代理用 setText 把文字写进输入框(任何语言),输完会读回输入框核对;对不上就报错,也不按回车。\
 输入框不接受 setText 时(游戏、自绘控件、部分网页)改用 adb 的 input text 在光标处输入,只限 ASCII,其他文字报错、什么都不输。\
-密码框从不读回,也从不经 input text 输入。", "Type text into the focused text field (any language, including Chinese), after the text already in it by default. replace=true replaces the contents of a readable focused field (empty text empties it), and presses Return only once the field reads back as exactly the text. With submit=true it presses Return at the end.\n\nWhen to use: search boxes, forms, chat fields. Tap the field first so the keyboard comes up; with no keyboard on screen it fails and types nothing. Return may send a message or submit a form, so ask the user before sending.\n\nBehavior: the control agent writes the text into the field with setText (any language) and reads the field back afterwards; if it doesn't match, it reports an error and doesn't press Return. A field that doesn't take setText (games, custom views, some web pages) gets adb's input text instead, at the cursor and for ASCII only: other text is refused and nothing is typed. Password fields are never read back and never typed through input text."),
+密码框从不读回,也从不经 input text 输入;已有内容的密码框不能接着输入,要重输用 replace。", "Type text into the focused text field (any language, including Chinese), after the text already in it by default. replace=true replaces the contents of the focused field (empty text empties it), and presses Return only once the field reads back as exactly the text; a password field can be replaced too, but can't be read back, so Return follows the write without a check. With submit=true it presses Return at the end.\n\nWhen to use: search boxes, forms, chat fields. Tap the field first so the keyboard comes up; with no keyboard on screen it fails and types nothing. Return may send a message or submit a form, so ask the user before sending.\n\nBehavior: the control agent writes the text into the field with setText (any language) and reads the field back afterwards; if it doesn't match, it reports an error and doesn't press Return. A field that doesn't take setText (games, custom views, some web pages) gets adb's input text instead, at the cursor and for ASCII only: other text is refused and nothing is typed. Password fields are never read back and never typed through input text; a password field that already holds text can't be added to: retype it with replace."),
                 ictl_l10n::tr!("已输入 4 个字符,并按了回车", "Typed 4 characters and pressed Return"),
                 true,
             ),
             &[(
                 "replace",
                 ictl_l10n::tr!(
-                    "替换当前聚焦输入框的全文,text 为空时清空输入框。仅普通可读输入框(不含密码框);经控制代理一次写入新的全文;默认接在已有文字后面输入",
-                    "replace all text in the focused field; with empty text, empty it. Readable fields only (not password fields); the control agent writes the new text in one go; defaults to typing after the text already there"
+                    "替换当前聚焦输入框的全文,text 为空时清空输入框。经控制代理一次写入新的全文,读回一致才按回车;密码框也整段写入,但读不回,写完直接按回车;默认接在已有文字后面输入",
+                    "replace all text in the focused field; with empty text, empty it. The control agent writes the new text in one go and Return waits until the field reads back as it; a password field is written whole too, but can't be read back, so Return follows right away; defaults to typing after the text already there"
                 ),
             )],
         ),
@@ -216,7 +216,7 @@ fn reword(t: &mut Tool) {
 何时用:离开当前 App 回主屏幕用 home(App 留在后台,要彻底关掉用 iphone_terminate_app);回上一页或收起键盘、菜单用 back;\
 打开最近任务切换 App 用 recents;调音量;锁屏。\
 锁屏后设了 PIN、图案或密码的话,要请用户自己解锁;没设锁屏方式的话,下一个操作会先解锁。\n\n\
-行为:系统弹窗挡着时按 home 不会生效,这时不按,并提示先点弹窗上的按钮。按 home 会等主屏真的到前台再返回。", "Press a button: home (go to the home screen), back (go back), recents (recent apps), volume_up, volume_down, lock (lock the screen).\n\nWhen to use: leave the current app with home (the app stays in the background; use iphone_terminate_app to quit it); go back a screen or close the keyboard or a menu with back; open the recent apps to switch apps with recents; change the volume; lock the phone. After locking, with a PIN, pattern or password the user has to unlock it; without a screen lock, the next action unlocks first.\n\nBehavior: while a system alert covers the screen home has no effect, so it isn't pressed and the result says to tap a button on the alert first. home waits until the home screen is really in front before returning."),
+行为:home 只按一次,会等主屏真的到前台再返回;系统弹窗挡着时这一下不会生效,不会再按,结果里提示先点弹窗上的按钮;前台还是别的 App 时结果里会说明。", "Press a button: home (go to the home screen), back (go back), recents (recent apps), volume_up, volume_down, lock (lock the screen).\n\nWhen to use: leave the current app with home (the app stays in the background; use iphone_terminate_app to quit it); go back a screen or close the keyboard or a menu with back; open the recent apps to switch apps with recents; change the volume; lock the phone. After locking, with a PIN, pattern or password the user has to unlock it; without a screen lock, the next action unlocks first.\n\nBehavior: home is pressed once and waits until the home screen is really in front before returning; while a system alert covers the screen that press has no effect, so it isn't pressed again and the result says to tap a button on the alert first; if another app is still in front, the result says so."),
                     ictl_l10n::tr!("已按 home", "Pressed home"),
                     false,
                 ),
@@ -236,20 +236,20 @@ fn reword(t: &mut Tool) {
         }
         "iphone_list_apps" => set(
             t,
-            ictl_l10n::tr!("列出已安装的 App,每行一个:名字和包名。\n\n\
-何时用:iphone_launch_app、iphone_terminate_app 报「找不到名为…的 App」时,查准确的名字或包名。\
-默认只列用户装的 App;设置、相机等系统 App 要 include_system=true(要多花几秒)。结果有缓存。只读。", "List installed apps, one per line: name and package id.\n\nWhen to use: when iphone_launch_app or iphone_terminate_app report “No app named …”, to look up the exact name or package id. By default only user-installed apps; system apps such as Settings or Camera need include_system=true (takes a few seconds longer). Results are cached. Read-only.")
+            ictl_l10n::tr!("列出已安装的 App,每行一个,按包名列出(名字一栏也是包名)。\n\n\
+何时用:iphone_launch_app、iphone_terminate_app 报「找不到名为…的 App」或有多个 App 匹配时,查准确的包名。\
+默认只列用户装的 App;设置、相机等系统 App 要 include_system=true(要多花几秒)。结果有缓存。只读。", "List installed apps, one per line, by package id (the name column is the package id too).\n\nWhen to use: when iphone_launch_app or iphone_terminate_app report “No app named …” or that several apps match, to look up the exact package id. By default only user-installed apps; system apps such as Settings or Camera need include_system=true (takes a few seconds longer). Results are cached. Read-only.")
                 .into(),
             &[],
         ),
         "iphone_launch_app" => set(
             t,
             action_desc(
-                ictl_l10n::tr!("启动 App 并切到前台。app 是显示名时按已安装的 App 查找,找不到会报错,提示用 iphone_list_apps 查看。\n\n\
+                ictl_l10n::tr!("启动 App 并切到前台。app 不是完整包名时在已安装 App 的包名里找含有它的,正好一个才启动;没有或有多个会报错,提示用 iphone_list_apps 查看。\n\n\
 何时用:打开某个 App。要直接进网页或 App 里的某个页面用 iphone_open_url。\
-想从首页重新开始(而不是回到上次的页面),先用 iphone_terminate_app 结束它再启动。\n\n\
-行为:App 已在后台运行时只切回前台,停在上次的页面;没在运行就冷启动。等 App 真的到前台才返回(最多约 8 秒);\
-被系统弹窗(如权限请求)挡住或启动慢时,结果里会说明。", "Launch an app and bring it to the foreground. A display name is looked up among the installed apps; if not found it fails and suggests iphone_list_apps.\n\nWhen to use: to open an app. To go straight to a web page or a screen inside an app, use iphone_open_url. To start from the app's first screen (instead of where it was), quit it with iphone_terminate_app first.\n\nBehavior: an app already running in the background is only brought back to the front, on the screen it was on; otherwise it cold-starts. It returns once the app is really in front (up to about 8 s); if a system alert (such as a permission prompt) blocks it or it starts slowly, the result says so."),
+要确保从首页开始,先用 iphone_terminate_app 结束它再启动。\n\n\
+行为:等 App 真的到前台才返回(最多约 8 秒);\
+被系统弹窗(如权限请求)挡住或启动慢时,结果里会说明。", "Launch an app and bring it to the foreground. An app that isn't a full package id is looked up among the installed apps' package ids: exactly one must contain it; with none or several it fails and suggests iphone_list_apps.\n\nWhen to use: to open an app. To go straight to a web page or a screen inside an app, use iphone_open_url. To be sure it starts from its first screen, quit it with iphone_terminate_app first.\n\nBehavior: it returns once the app is really in front (up to about 8 s); if a system alert (such as a permission prompt) blocks it or it starts slowly, the result says so."),
                 ictl_l10n::tr!("已启动 com.android.settings", "Launched com.android.settings"),
                 true,
             ),
@@ -258,9 +258,9 @@ fn reword(t: &mut Tool) {
         "iphone_terminate_app" => set(
             t,
             action_desc(
-                ictl_l10n::tr!("强制停止 App(force-stop),相当于在最近任务里把它划掉。app 是显示名时按已安装的 App 查找,找不到会报错。\n\n\
+                ictl_l10n::tr!("强制停止 App(force-stop),相当于在最近任务里把它划掉。app 不是完整包名时在已安装 App 的包名里找含有它的,没有或有多个会报错。\n\n\
 何时用:App 卡住或状态不对,或者想让下次 iphone_launch_app 从首页冷启动。只想离开 App 用 iphone_press_button 按 home,App 留在后台。\n\n\
-行为:App 里没保存的输入、正在播放的内容会丢失。App 本来没在运行也不报错。结束的是前台 App 时会回到主屏幕。", "Force-stop an app, like swiping it away in the recent apps. A display name is looked up among the installed apps; if not found it fails.\n\nWhen to use: the app is stuck or in a wrong state, or the next iphone_launch_app should cold-start it on its first screen. To just leave the app, press home with iphone_press_button; the app stays in the background.\n\nBehavior: unsaved input and anything playing is lost. No error if the app wasn't running. Stopping the foreground app returns to the home screen."),
+行为:App 里没保存的输入、正在播放的内容会丢失。App 本来没在运行也不报错。结束的是前台 App 时会回到主屏幕。", "Force-stop an app, like swiping it away in the recent apps. An app that isn't a full package id is looked up among the installed apps' package ids; with none or several matching it fails.\n\nWhen to use: the app is stuck or in a wrong state, or the next iphone_launch_app should cold-start it on its first screen. To just leave the app, press home with iphone_press_button; the app stays in the background.\n\nBehavior: unsaved input and anything playing is lost. No error if the app wasn't running. Stopping the foreground app returns to the home screen."),
                 ictl_l10n::tr!("已结束 com.android.settings", "Terminated com.android.settings"),
                 false,
             ),

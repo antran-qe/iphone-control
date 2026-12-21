@@ -1297,11 +1297,22 @@ fn android_text_names_android_and_none_of_the_ios_words() {
     with_lang(Lang::En, || {
         let words = android_words(true);
         assert!(words.contains("package"));
+        // the Android daemon finds apps by package id alone: no display names, no “Settings” to launch by
+        for name in ["display name", "“Settings”", "by name"] {
+            assert!(!words.contains(name), "{name}: {words}");
+        }
+        assert!(
+            instructions_for(Platform::Android)
+                .contains("Apps are named by package id (e.g. com.android.settings) or a unique part of one.")
+        );
         assert!(
             instructions_for(Platform::Android).starts_with("Controls a real Android phone or an Android emulator")
         );
     });
-    with_lang(Lang::Zh, || assert!(has_cjk(instructions_for(Platform::Android))));
+    with_lang(Lang::Zh, || {
+        assert!(has_cjk(instructions_for(Platform::Android)));
+        assert!(!android_words(true).contains("显示名"));
+    });
     // every tool reads differently from the iOS one but the scroll collector (only its x changes)
     with_lang(Lang::En, || {
         let ios = tools_with(true);
@@ -1371,7 +1382,7 @@ fn english_android_definitions_have_no_chinese() {
 fn snapshot_reading(registry: &str) -> Response {
     let instance = json!({"name":"default","id":"default","data_dir":"/d","root":"/d","registry":registry,
         "socket":"/d/ctl.sock","boot_id":"b","selection_generation":0});
-    Response::text(json!({"device":{"udid":"A"},"instance":instance}).to_string())
+    Response::text(json!({"device":{"udid":"A"},"endpoint_id":"e","instance":instance}).to_string())
 }
 
 /// Answers the next connection with `reply`, checking that it asks for `op`
@@ -1504,7 +1515,9 @@ async fn back_on_a_known_ios_daemon_is_refused_before_sending() {
     let socket = dir.path().join("s.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let server = McpServer::new(socket, false, None);
-    let (platform, ()) = tokio::join!(server.platform(), answer(&listener, "daemon", snapshot_reading("/x/instances")));
+    let learn =
+        async { tokio::join!(server.platform(), answer(&listener, "daemon", snapshot_reading("/x/instances"))) };
+    let (platform, ()) = tokio::time::timeout(Duration::from_secs(5), learn).await.expect("the platform is learned");
     assert_eq!(platform, Platform::Ios);
     for (name, arguments, button) in [
         ("iphone_press_button", json!({"button": "back"}), "back"),
@@ -1518,7 +1531,9 @@ async fn back_on_a_known_ios_daemon_is_refused_before_sending() {
     ] {
         let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
         let r = ictl_l10n::with_lang(ictl_l10n::Lang::En, || server.call_tool_inner(req));
-        let CallToolResponse::Complete(r) = r.await.unwrap() else { panic!() };
+        // a refusal answers at once; anything sent would wait for a daemon that never answers
+        let r = tokio::time::timeout(Duration::from_secs(2), r).await.expect("refused without asking the daemon");
+        let CallToolResponse::Complete(r) = r.unwrap() else { panic!() };
         assert_eq!(r.is_error, Some(true), "{name}");
         let text = serde_json::to_string(&r.content).unwrap();
         assert!(text.contains(&format!("This button exists only on Android: {button}")), "{text}");
@@ -1526,7 +1541,38 @@ async fn back_on_a_known_ios_daemon_is_refused_before_sending() {
     nothing_reaches(&listener).await;
 }
 
-/// With the platform unknown, back goes to the daemon, which answers for itself
+/// The platform unknown when the call starts (`initialize` missed the daemon): the snapshot the action takes anyway
+/// says iOS, so back/recents is refused before it is sent, alone or in a batch, and no other request is made
+#[tokio::test]
+async fn back_is_refused_when_the_call_s_own_snapshot_says_ios() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = dir.path().join("s.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    for (name, arguments, button) in [
+        ("iphone_press_button", json!({"button": "back"}), "back"),
+        (
+            "iphone_batch",
+            json!({"steps": [{"tool": "iphone_press_button", "button": "home"},
+                {"tool": "iphone_press_button", "button": "recents"}]}),
+            "recents",
+        ),
+    ] {
+        let server = McpServer::new(socket.clone(), false, None);
+        let req = CallToolRequestParams::new(name).with_arguments(args(arguments));
+        let call = ictl_l10n::with_lang(ictl_l10n::Lang::En, || server.call_tool_inner(req));
+        let daemon = answer(&listener, "daemon", snapshot_reading("/x/instances"));
+        let (r, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(call, daemon) })
+            .await
+            .expect("refused after the snapshot");
+        let CallToolResponse::Complete(r) = r.unwrap() else { panic!() };
+        assert_eq!(r.is_error, Some(true), "{name}");
+        let text = serde_json::to_string(&r.content).unwrap();
+        assert!(text.contains(&format!("This button exists only on Android: {button}")), "{text}");
+        nothing_reaches(&listener).await;
+    }
+}
+
+/// With the platform unknown when the call starts, the call's own snapshot (an Android daemon's) lets back through
 #[tokio::test]
 async fn back_with_an_unknown_platform_is_passed_on() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
@@ -1537,7 +1583,7 @@ async fn back_with_an_unknown_platform_is_passed_on() {
     let daemon = async {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         // the button is pinned to the attachment controlled (it takes then): the snapshot first, then the press
-        answer(&listener, "daemon", Response::text(json!({"device":{"udid":"A"},"endpoint_id":"e"}).to_string())).await;
+        answer(&listener, "daemon", snapshot_reading("/x/instances-android")).await;
         let (mut peer, _) = listener.accept().await.unwrap();
         let mut line = String::new();
         BufReader::new(&mut peer).read_line(&mut line).await.unwrap();
@@ -1579,11 +1625,12 @@ async fn list_devices_on_android_adds_the_platform_to_structured_content() {
     };
     for (registry, platform) in [("/x/instances-android", Some("android")), ("/x/instances", None)] {
         let server = McpServer::new(socket.clone(), false, None);
-        tokio::join!(server.platform(), answer(&listener, "daemon", snapshot_reading(registry)));
+        let learn = async { tokio::join!(server.platform(), answer(&listener, "daemon", snapshot_reading(registry))) };
+        tokio::time::timeout(Duration::from_secs(5), learn).await.expect("the platform is learned");
         for links in [true, false] {
-            let (r, ()) = tokio::join!(call(server.clone(), links), async {
-                answer(&listener, "list_devices", if links { devices() } else { plain() }).await
-            });
+            let reply = if links { devices() } else { plain() };
+            let both = async { tokio::join!(call(server.clone(), links), answer(&listener, "list_devices", reply)) };
+            let (r, ()) = tokio::time::timeout(Duration::from_secs(5), both).await.expect("the device list answers");
             assert_eq!(serde_json::to_value(&r.content).unwrap(), json!([{"type":"text","text":text}]), "{registry}");
             let data = r.structured_content.clone().unwrap_or_default();
             match platform {
