@@ -189,6 +189,10 @@ pub(crate) async fn login(data_dir: &Path, email: Option<String>) -> anyhow::Res
 }
 
 pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
+    // `main` has refused it already; this keeps any other caller from writing a passcode file for an Android phone
+    if crate::cli_platform() == ictl_daemon::protocol::platform::Platform::Android {
+        anyhow::bail!("{}", crate::android_refusal("passcode"));
+    }
     let cfg = ictl_daemon::Config::from_env(data_dir);
     match action {
         PasscodeAction::Clear { all: true, .. } => {

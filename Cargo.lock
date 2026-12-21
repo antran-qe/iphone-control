@@ -2199,6 +2199,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "console",
+ "ictl-android",
  "ictl-android-daemon",
  "ictl-ax",
  "ictl-daemon",

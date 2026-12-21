@@ -23,6 +23,7 @@ use status::{notify_test, status};
 use viewer_cmd::{ViewerAt, viewer_token};
 
 mod account;
+mod android_setup;
 mod bridge;
 mod client;
 mod completions;
@@ -439,6 +440,39 @@ fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
     )
 }
 
+/// The platform this command is for, from `ICTL_PLATFORM` in the process environment: the settings file or the shell for
+/// the default instance, the registration for a named one (both are read into the environment at start,
+/// [`envfile::load_into_process`]). A value that is neither `ios` nor `android` is read as iOS here, as before the
+/// setting existed; `daemon` refuses it
+pub(crate) fn cli_platform() -> Platform {
+    Platform::from_setting(env_nonempty(protocol::env::PLATFORM).as_deref()).unwrap_or_default()
+}
+
+/// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, the auto-unlock passcode,
+/// WDA, Wi-Fi pairing, the iOS checks), by the name they are typed with
+fn ios_only_name(command: Option<&Command>) -> Option<&'static str> {
+    Some(match command? {
+        Command::Doctor => "doctor",
+        Command::Login { .. } => "login",
+        Command::Sign => "sign",
+        Command::Resign { .. } => "resign",
+        Command::Passcode { .. } => "passcode",
+        Command::UnlockReset { .. } => "unlock-reset",
+        Command::Wifi { .. } => "wifi",
+        Command::WdaBridge { .. } => "wda-bridge",
+        _ => return None,
+    })
+}
+
+/// What an iOS-only command says on Android
+pub(crate) fn android_refusal(command: &str) -> String {
+    format!(
+        "{}\n{}",
+        ictl_l10n::trf!("这条命令只用于 iPhone/iPad：{command}", "This command is for iPhone/iPad only: {command}"),
+        ictl_l10n::tr!("Android 的对应功能会在以后的版本提供。", "Android support for it comes in a later version.")
+    )
+}
+
 /// Commands that ask once, print the result and end; see [`restore_sigpipe`]
 fn prints_and_exits(command: Option<&Command>) -> bool {
     matches!(
@@ -505,6 +539,13 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     // takes it for each tool call instead (`ictl_mcp::serve_stdio`); over --url it talks to another machine.
     // `instance add/remove` must acquire `registry.lock` before `maintenance::shared()` (same order as `fleet`
     // takes `registry.lock` -> `maintenance::exclusive()`), so `Command::Instance` handles maintenance locking itself.
+    // before anything is done: not even the maintenance lease is taken
+    if cli_platform() == Platform::Android
+        && let Some(name) = ios_only_name(cli.command.as_ref())
+    {
+        eprintln!("{}", android_refusal(name));
+        std::process::exit(2);
+    }
     let _client = if takes_startup_maintenance_lock(cli.command.as_ref()) {
         Some(ictl_daemon::maintenance::shared()?)
     } else {
@@ -557,10 +598,13 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
-        Command::Setup { .. } if named.is_some() => {
-            let udid = setup::device_setup(&cli).await?;
-            guide::offer_wifi(&cli, udid).await
-        }
+        Command::Setup { .. } if named.is_some() => match cli_platform() {
+            Platform::Android => android_setup::phone(&cli).await,
+            Platform::Ios => {
+                let udid = setup::device_setup(&cli).await?;
+                guide::offer_wifi(&cli, udid).await
+            }
+        },
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;

@@ -241,6 +241,9 @@ def main():
             try:
                 session.expect("What do you want to set up again?")
                 session.send(b"1\r")
+                # "All of it" starts with the platform question; Enter keeps iOS (the default)
+                session.expect("This machine controls:")
+                session.send(b"\r")
                 session.expect("界面语言 / Language")
                 session.send(b"2\r")
                 session.expect("Use a proxy?")
@@ -250,6 +253,19 @@ def main():
                 session.close()
             assert settings.read_bytes() == before
             assert marker.read_bytes() == b"previously completed\n"
+            # Android picked, then cancelled before the proxy: ICTL_PLATFORM is not written either
+            session = Session(command, env)
+            try:
+                session.expect("What do you want to set up again?")
+                session.send(b"1\r")
+                session.expect("This machine controls:")
+                session.send(b"2\r")
+                session.expect("界面语言 / Language")
+                session.send(b"\x1b")
+                session.finish("Saved settings and completed steps are kept")
+            finally:
+                session.close()
+            assert settings.read_bytes() == before
             exercise(command, env, b"\x1b", "Saved settings and completed steps are kept")
             assert settings.read_bytes() == before
             completed = subprocess.run(command, input=b"2\n", capture_output=True, env=env, timeout=8)
