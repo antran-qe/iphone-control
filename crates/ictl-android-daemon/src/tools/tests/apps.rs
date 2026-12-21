@@ -103,6 +103,7 @@ async fn launch_waits_for_the_app_to_draw_something() {
     let r = rig(launchable(device()).with_surface(|s| s.with_foregrounds([Some(APP)]).with_trees(trees))).await;
     assert_eq!(text(handle(&r, Request::LaunchApp { app: APP.into() }).await), "Launched com.example.app");
     assert_eq!(calls(&r, Method::Tree).await, 6, "read until drawn, then until two drawn reads agree");
+    assert_eq!(r.ops().await, [format!("shell({RESOLVE})"), format!("shell({AM_START})")], "am start sent once");
 }
 
 /// An app that never shows an element (a game drawn on a canvas) is waited for no longer than a launch may take
@@ -113,6 +114,7 @@ async fn launch_of_an_app_that_draws_nothing_ends_within_8s() {
     assert_eq!(text(handle(&r, Request::LaunchApp { app: APP.into() }).await), "Launched com.example.app");
     let took = t0.elapsed();
     assert!(took >= Duration::from_secs(7) && took <= Duration::from_millis(8200), "{took:?}");
+    assert_eq!(r.ops().await, [format!("shell({RESOLVE})"), format!("shell({AM_START})")], "am start sent once");
 }
 
 /// A name is a part of exactly one installed package id

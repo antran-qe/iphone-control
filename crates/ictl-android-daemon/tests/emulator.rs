@@ -307,28 +307,68 @@ async fn stop_settings(adb: &Adb, serial: &str) {
 
 /// Settings opened afresh, at its first page, once it shows something
 async fn fresh_settings(e: &OnEmulator) {
-    stop_settings(&e.real, &e.serial).await;
-    let req = Request::LaunchApp { app: "com.android.settings".into() };
-    expect(&e.socket, "launch Settings", req, "Launched com.android.settings").await;
-    drawn(&e.socket).await;
+    launch_settings(e, "launch Settings").await;
 }
 
-/// The screen's elements once there are some, read every 500 ms for up to 20 s. A launch waits 8 s at most for the
-/// app to draw; on a loaded emulator Settings itself takes longer (`am start -W` said 8.4 s once)
-async fn drawn(socket: &Path) -> Response {
+/// Settings ended and launched again at `step`: the screen right after "Launched" ([`drawn`])
+async fn launch_settings(e: &OnEmulator, step: &str) -> Response {
+    stop_settings(&e.real, &e.serial).await;
+    let req = Request::LaunchApp { app: "com.android.settings".into() };
     let t0 = Instant::now();
+    expect(&e.socket, step, req, "Launched com.android.settings").await;
+    drawn(&e.socket, t0.elapsed()).await
+}
+
+/// A launch that answered after this took about the 8 s it may wait for the app to draw (`LAUNCH_WAIT`): the host is
+/// slow, and the app may still be drawing
+const SLOW_LAUNCH: Duration = Duration::from_millis(7500);
+
+/// The screen right after a launch answered "Launched" in `launch_took`. The launch waits for the app to draw
+/// something, so the first read shows elements; one more read is allowed. Only after a launch that took about its
+/// 8 s ([`SLOW_LAUNCH`]: a loaded host; `am start -W` said 8.4 s for Settings once) is the screen read every 500 ms
+/// for up to 20 s
+async fn drawn(socket: &Path, launch_took: Duration) -> Response {
+    let slow = launch_took >= SLOW_LAUNCH;
+    let t0 = Instant::now();
+    let mut reads = 0;
     loop {
         let (r, _) = ask(socket, &list(200)).await;
+        reads += 1;
         if !elements_of(&r).is_empty() {
-            if t0.elapsed() > Duration::from_secs(1) {
-                eprintln!("[drawn] {:.2} s after the launch's answer", t0.elapsed().as_secs_f64());
+            if reads > 1 {
+                let after = t0.elapsed().as_secs_f64();
+                eprintln!("[drawn] read {reads}, {after:.2} s after the launch's answer (launch {launch_took:.2?})");
             }
             return r;
         }
-        assert!(t0.elapsed() < Duration::from_secs(20), "nothing on screen 20 s after the launch");
+        assert!(
+            slow || reads < 2,
+            "nothing on screen {reads} reads after “Launched” (answered in {launch_took:.2?}): the launch didn't wait \
+             for the app to draw"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "nothing on screen 20 s after a slow launch ({launch_took:.2?})"
+        );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
+
+/// Rows of Settings' first page, in English or Spanish (lower case)
+const SETTINGS_ROWS: [&str; 12] = [
+    "network & internet",
+    "connected devices",
+    "apps",
+    "battery",
+    "display",
+    "sound",
+    "redes e internet",
+    "dispositivos conectados",
+    "aplicaciones",
+    "batería",
+    "pantalla",
+    "sonido",
+];
 
 /// Times `n` reads of the whole screen
 async fn time_lists(socket: &Path, n: usize) -> Vec<Duration> {
@@ -408,13 +448,15 @@ async fn eighteen_tools_on_emulator() {
     assert!(matches!(&r, Response::Image { jpeg_base64, .. } if !jpeg_base64.is_empty()), "{r:?}");
 
     // 4-5: Settings, and what it shows
-    stop_settings(&e.real, &e.serial).await;
-    let launch = Request::LaunchApp { app: "com.android.settings".into() };
-    expect(s, "4 launch_app", launch, "Launched com.android.settings").await;
-    let r = drawn(s).await;
+    let r = launch_settings(&e, "4 launch_app").await;
     eprintln!("[5 list_elements] {}", first_lines(&r, 4));
     let elements = elements_of(&r);
-    assert!(elements.len() >= 5, "{elements:?}");
+    let own = elements.iter().any(|el| {
+        let l = el.label.to_lowercase();
+        SETTINGS_ROWS.iter().any(|row| l.contains(row))
+    });
+    let labels: Vec<&String> = elements.iter().map(|el| &el.label).collect();
+    assert!(own, "Settings' own rows aren't on screen right after “Launched”: {labels:?}");
     let reads = time_lists(s, 5).await;
     eprintln!("TIMING list_elements (5 reads): {} s", secs(&reads));
 
@@ -438,7 +480,7 @@ async fn eighteen_tools_on_emulator() {
         "not read back: {r:?}"
     );
     let wait = Request::WaitFor { text: "bluetooth".into(), timeout_ms: 5000, selector: Default::default() };
-    expect(s, "9 wait_for", wait, "").await;
+    expect(s, "9 wait_for", wait, "Appeared: ").await;
 
     // 10-14: back to Settings' first page; a swipe, a scan, a long press, a tap
     for n in 1..=2 {
@@ -450,7 +492,7 @@ async fn eighteen_tools_on_emulator() {
     expect(s, "11 swipe", swipe, "Swiped (").await;
     let scan =
         ScrollCollect { down: true, max_scrolls: 3, filter: String::new(), until: String::new(), limit: 60, x: None };
-    let r = expect(s, "12 scroll_collect", Request::ScrollCollect(scan), "").await;
+    let r = expect(s, "12 scroll_collect", Request::ScrollCollect(scan), "Scrolled ").await;
     assert!(matches!(&r, Response::Text { data: Some(Data::ScrollCollection { .. }), .. }), "{r:?}");
     // a row's label, pressed long: Settings' rows have no menu of their own
     let rows = elements_of(&ask(s, &list(200)).await.0);
@@ -661,9 +703,14 @@ async fn held_swipe_on_home(s: &Path, w: f64, h: f64) {
         }
     }
     eprintln!("CARRY held swipe: “{}” was at {from:?}, now at {moved:?}", icon.label);
-    if let Some(now) = moved
-        && (now.1 - from.1).abs() > 20.0
-    {
+    let Some(now) = moved else {
+        panic!(
+            "“{}” isn't on the home screen after the held swipe from {from:?} to {to:?}: the home layout may have \
+             changed; look at the emulator and put the icon back by hand",
+            icon.label
+        );
+    };
+    if (now.1 - from.1).abs() > 20.0 {
         let back = Request::Swipe { from: now, to: from, seconds: 0.8, hold: 1.0 };
         let (r, _) = ask(s, &back).await;
         let last = elements_of(&then_elements(s).await);
@@ -679,6 +726,9 @@ async fn tap_sequence_on_timer(e: &OnEmulator, s: &Path) {
     let launch = Request::LaunchApp { app: "com.google.android.deskclock".into() };
     let (r, _) = ask(s, &launch).await;
     eprintln!("CARRY launch Clock: {}", first_lines(&r, 3));
+    // nothing is tapped unless Clock is the app in front
+    let in_front = in_front(e, "com.google.android.deskclock", Duration::from_secs(15)).await;
+    assert!(in_front, "Clock isn't in front 15 s after its launch: nothing tapped");
     let (r, _) = ask(s, &Request::AlertCheck).await;
     eprintln!("CARRY alert_check in Clock: {r:?}");
     let tabs = elements_of(&ask(s, &list(200)).await.0);
@@ -706,6 +756,23 @@ async fn tap_sequence_on_timer(e: &OnEmulator, s: &Path) {
         after.iter().map(|e| &e.label).filter(|l| l.chars().any(|c| c.is_ascii_digit())).collect();
     eprintln!("CARRY the timer shows: {shown:?}");
     force_stop(&e.real, &e.serial, "com.google.android.deskclock").await;
+}
+
+/// `package` is the activity in front (`topResumedActivity`) within `max`, looked at every 500 ms
+async fn in_front(e: &OnEmulator, package: &str, max: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        let dump = e.shell("dumpsys activity activities").await;
+        let top = dump.lines().map(str::trim).find(|l| l.starts_with("topResumedActivity="));
+        if top.is_some_and(|l| l.contains(&format!(" {package}/"))) {
+            return true;
+        }
+        if t0.elapsed() >= max {
+            eprintln!("[in front] {}", top.unwrap_or("topResumedActivity=?"));
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 // ------------------------------------------------------------------ the MCP server, on the daemon

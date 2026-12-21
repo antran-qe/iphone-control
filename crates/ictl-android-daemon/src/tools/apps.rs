@@ -232,11 +232,12 @@ async fn wait_launched(dev: &mut Dev, pkg: &str, dialogs: &[String], started: In
     Launch::Foreground
 }
 
-/// An app just in front is still drawing, and a tap right away is lost (regression case #13): waits for two reads of
-/// its screen that agree, at most [`SETTLE_LAUNCHED`], and for [`LAUNCH_MIN`] since `started` (the launch). The iOS
-/// daemon's `settle_launched`, but for a screen with no element: a cold start shows an empty window first (seconds on
-/// a slow device), and two reads of it agree though nothing is drawn yet. It isn't settled: waited for up to
-/// [`LAUNCH_WAIT`] since the launch (WDA's own reads wait for the app to be idle, the agent's don't)
+/// An app just in front is still drawing, and a tap right away is lost (regression case #13): waits until its screen
+/// shows something, at most [`LAUNCH_WAIT`] (8 s) since `started` (the launch), then for two reads that agree, at most
+/// [`SETTLE_LAUNCHED`] more within those 8 s, and for [`LAUNCH_MIN`] since the launch. The iOS daemon's
+/// `settle_launched`, but for a screen with no element: a cold start shows an empty window first (seconds on a slow
+/// device), and two reads of it agree though nothing is drawn yet; it isn't settled (WDA's own reads wait for the app
+/// to be idle, the agent's don't). The cost: an app that never shows an element answers about 8 s after the launch
 async fn settle_launched(dev: &mut Dev, started: Instant) {
     let drawn_by = started + LAUNCH_WAIT;
     let mut deadline = Instant::now() + SETTLE_LAUNCHED;

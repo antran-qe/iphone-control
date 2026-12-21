@@ -334,7 +334,7 @@
 
 ## D30：Android 守护进程（阶段 3a）：独立 crate、协议不加字段、做不到的请求直接拒绝（2026-12-21）
 
-- **背景**：D29 定了 Android 用独立守护进程、不改 iOS 代码。阶段 3a（[计划](superpowers/plans/2026-12-20-android-phase3a-daemon.md)）把它做出来：18 个以上的工具在模拟器上跑通（`crates/ictl-android-daemon/tests/emulator.rs`）。MCP 和控制台还是 iOS 的那一份，所以协议的类型一个都不能改。
+- **背景**：D29 定了 Android 用独立守护进程、不改 iOS 代码。阶段 3a（[计划](superpowers/plans/2026-12-20-android-phase3a-daemon.md)）把它做出来，模拟器上的端到端测试在 `crates/ictl-android-daemon/tests/emulator.rs`：`eighteen_tools_on_emulator`（22 步，18 个以上的工具）、`mcp_on_emulator`、`daemon_gets_ready_on_emulator` 各在主机不忙时通过过一次，`carries_on_emulator` 跑到最后一次读屏前的每一步都通过过；四个测试放在一起完整重跑一遍还没做，是开 PR 前的关卡（之前几次失败都是主机太忙时 adb 超时，不是行为错）。MCP 和控制台还是 iOS 的那一份，所以协议的类型一个都不能改。
 - **决定**：
   - **独立 crate，用 `ICTL_PLATFORM` 选**：守护进程在 `crates/ictl-android-daemon`。`iphone-control daemon` 读 `ICTL_PLATFORM`：不设、空或 `ios` 跑 iOS 守护进程，`android` 跑 Android 的，别的值报错退出（不会悄悄当成 iOS）。`IPHONE_UDID` 的值是 Android 的设备 id：真机是 `ro.serialno`，模拟器是 `emulator:<AVD 名>`（不是 `emulator-5554`，这个端口名换个启动顺序就变）。UiAutomator2 代理的两个 APK 从 `<数据根>/android-agent/v10.6.6/` 或 `ICTL_U2_SERVER_APK`、`ICTL_U2_TEST_APK` 读；设备上已经装好、哈希对的就不用文件。
   - **登记目录 `instances-android/`**：命名实例的登记放在 iOS 登记目录旁边的 `instances-android/`（`Config.registry.with_file_name("instances-android")`），两个平台的实例互不相见。默认实例的选定设备存在 `<数据目录>/android-state.json`。
@@ -343,5 +343,5 @@
   - **App 按包名找**：`list_apps` 的名字就是包名；`launch_app` 等收包名或包名的唯一一段。按显示名（「设置」「Chrome」）找要读每个 App 的标签，adb 不装别的东西读不便宜，放到阶段 4。
   - **和 iOS 不同的几处**（照 iOS 的规则做不到的地方）：没设锁屏密码的才自动解锁（`WAKEUP` + `wm dismiss-keyguard`），有密码的什么都不发、直接报错，按密码解锁是阶段 4；密码框能用 `replace_text` 重打，但读不回来，`field_verified` 是 `false`（规则 R22）；密码框里已经有字时 `type_text` 拒绝，不追加；密码框出错时的报错不带代理或 shell 的原话（里面可能有密码）。`launch_app` 等到 App 画出了东西才算稳定：冷启动先显示一个空窗口，两次读到的都是空的也不算（最多等到启动后 8 秒），因为 UiAutomator2 读元素树不像 WDA 那样等 App 空闲。
 - **理由**：协议和 MCP 不动，iOS 守护进程、MCP、控制台都不用改，3a 可以单独合并；拒绝比假装做了好，agent 看到「Not available on Android」不会以为成功了。
-- **代价**：几个字段和状态名字是 iOS 的（`wda_ready`、`WdaStarting`、「Phone not connected」），MCP 说明也还是 iPhone 的，靠 3b 改 MCP 那一层的文字；没有密码解锁、没有实时画面、没有按显示名找 App。
+- **代价**：几个字段和状态名字是 iOS 的（`wda_ready`、`WdaStarting`、「Phone not connected」），MCP 说明也还是 iPhone 的，靠 3b 改 MCP 那一层的文字；没有密码解锁、没有实时画面、没有按显示名找 App。等 App 画出东西（d135fbc）的代价：一直不显示元素的 App（画在画布上的游戏、没有无障碍树的界面）要在启动后约 8 秒才答「Launched」。3a 已知的缺口：命名实例不查锚点（`check_anchor`/`at_home` 读的是主机真实的锚点，3a 没做，挪了锚点的 Android 命名实例发现不了，3b 加实例时补，裁定 R10）；任务范围里打开链接的文字还说「在 Safari 里打开链接」（`ictl-tasks` 是共享 crate，3a 不改，3b 改，裁定 R16）。
 - **重新评估**：3b 改 MCP 文字时；阶段 4 加密码解锁和显示名时；协议哪天允许加 `Platform` 字段时，把这些「换个意思用」的名字换掉。
