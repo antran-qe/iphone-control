@@ -400,21 +400,27 @@ async fn an_unchanged_field_is_not_verified() {
 }
 
 /// Typing "\n" presses Return, as on iOS (`ictl-daemon/src/tools/input/text.rs`): the text is cut at its newlines,
-/// each piece typed as any text is, Return pressed between two
+/// each piece typed into the field that has the focus then and read back there, Return pressed between two
 #[tokio::test(start_paused = true)]
 async fn newline_in_text_presses_enter_between_parts() {
-    let r = rig(device().with_focused([field("TextView", ""), field("TextView", "a\nb")])).await;
+    let r = rig(device().with_focused([
+        field("TextView", ""),
+        field("TextView", "a"),
+        field("TextView", "a\n"),
+        field("TextView", "a\nb"),
+    ]))
+    .await;
     let (text, outcome) = done(call(&r, type_text("a\nb", false)).await);
     assert_eq!((text.as_str(), outcome.field_verified), ("Typed 3 characters", Some(true)));
     assert_eq!(r.ops().await, [r#"set_text(f1, "a", false)"#, ENTER, r#"set_text(f1, "b", false)"#]);
 }
 
-/// A single-line field keeps the text without the newline: unverified, not a mismatch
+/// The piece before the newline is read back before Return: a single-line field is verified
 #[tokio::test(start_paused = true)]
 async fn trailing_newline_presses_return() {
     let r = rig(device().with_focused([field("TextField", ""), field("TextField", "hello")])).await;
     let (text, outcome) = done(call(&r, type_text("hello\n", false)).await);
-    assert_eq!((text, outcome.field_verified), (format!("Typed 6 characters{UNVERIFIED}"), Some(false)));
+    assert_eq!((text.as_str(), outcome.field_verified), ("Typed 6 characters", Some(true)));
     assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#, ENTER]);
 
     // nothing but a newline: Return alone, nothing to read back
@@ -428,39 +434,46 @@ async fn trailing_newline_presses_return() {
 async fn submit_and_a_trailing_newline_press_return_twice() {
     let r = rig(device().with_focused([field("TextField", ""), field("TextField", "hello")])).await;
     let (text, _) = done(call(&r, type_text("hello\n", true)).await);
-    assert_eq!(text, format!("Typed 6 characters{UNVERIFIED} and pressed Return"));
+    assert_eq!(text, "Typed 6 characters and pressed Return");
     assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#, ENTER, ENTER]);
 }
 
 /// Never resend: the first piece that fails stops the rest, and none is sent twice. From the second piece on, what
-/// went before was sent; the first keeps its own delivery
+/// went before was sent, and what failed is said; the first keeps its own delivery
 #[tokio::test(start_paused = true)]
 async fn a_failed_part_stops_the_rest_and_is_never_resent() {
-    const CUT_SHORT: &str = "Typed 1 part(s) and pressed Return 1 time(s); the rest was not sent. Check with a \
-                             screenshot and don't repeat";
     // the first piece goes through `input text` (the agent took nothing), the second's `setText` may have landed
     let refused = Failure::action(Delivery::NotSent, FailureStage::Connect, "the agent is gone");
     let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "HTTP 500");
-    let r = rig(device().with_focused([field("TextView", "")]).fail_op("set_text", refused).fail_op("set_text", lost))
-        .await;
+    let r = rig(device()
+        .with_focused([field("TextView", ""), field("TextView", "a"), field("TextView", "a\n")])
+        .fail_op("set_text", refused)
+        .fail_op("set_text", lost))
+    .await;
     let (message, failure) = error(call(&r, type_text("a\nb\nc", true)).await);
-    assert_eq!((message.as_str(), failure), (CUT_SHORT, SENT));
-    let ops = r.ops().await;
     assert_eq!(
-        ops,
+        (message.as_str(), failure),
+        (
+            "Typed 1 part(s) and pressed Return 1 time(s); the rest was not sent. Check with a screenshot and don't \
+             repeat: HTTP 500",
+            SENT
+        )
+    );
+    assert_eq!(
+        r.ops().await,
         [r#"set_text(f1, "a", false)"#, r#"input_text_ascii("a")"#, ENTER, r#"set_text(f1, "b", false)"#],
         "nothing after the failure, nothing again"
     );
 
     // the Return between the pieces fails: what was typed is said, nothing more is sent
     let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "agent went away");
-    let r = rig(device().with_focused([field("TextView", "")]).fail_op("key", lost)).await;
+    let r = rig(device().with_focused([field("TextView", ""), field("TextView", "a")]).fail_op("key", lost)).await;
     let (message, failure) = error(call(&r, type_text("a\nb", true)).await);
     assert_eq!(
         (message.as_str(), failure),
         (
             "Typed 1 part(s) and pressed Return 0 time(s); the rest was not sent. Check with a screenshot and don't \
-             repeat",
+             repeat: agent went away",
             SENT
         )
     );
@@ -473,6 +486,86 @@ async fn a_failed_part_stops_the_rest_and_is_never_resent() {
     assert_eq!(failure, Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Reply }));
     assert!(message.starts_with("Typing the text failed (HTTP 500)"), "{message}");
     assert_eq!(r.ops().await, [r#"set_text(f1, "a", false)"#]);
+}
+
+/// A leading newline: Return is the first thing sent, and its failure is said as it is, with its own delivery
+#[tokio::test]
+async fn a_leading_newline_whose_return_fails_keeps_its_own_failure() {
+    let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "agent went away");
+    let r = rig(device().with_focused([field("TextField", "")]).fail_op("key", lost)).await;
+    let (message, failure) = error(call(&r, type_text("\nabc", false)).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        ("agent went away", Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Reply }))
+    );
+    assert_eq!(r.ops().await, [ENTER]);
+}
+
+fn password_field(id: &str) -> Option<FocusedField> {
+    Some(FocusedField { id: id.into(), kind: "SecureTextField".into(), text: String::new(), password: true })
+}
+
+/// Review 1: Return moved the focus (a username's "next" to the password): the piece after it goes to the field that
+/// has the focus now, through the agent, never `input text` (R25); a password field isn't read back
+#[tokio::test(start_paused = true)]
+async fn a_part_after_return_goes_to_the_field_focused_then() {
+    let r =
+        rig(device().with_focused([field("TextField", ""), field("TextField", "alice"), password_field("f2")])).await;
+    let (text, outcome) = done(call(&r, type_text("alice\nhunter2", false)).await);
+    assert_eq!((text, outcome.field_verified), (format!("Typed 13 characters{UNVERIFIED}"), Some(false)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "alice", false)"#, ENTER, r#"set_text(f2, "hunter2", true)"#]);
+}
+
+/// Review 1: no text field has the focus after Return: the rest isn't sent, and never through `input text`
+#[tokio::test(start_paused = true)]
+async fn no_field_after_return_stops_without_input_text() {
+    for after in [None, field("Button", "OK")] {
+        let r = rig(device().with_focused([field("TextField", ""), field("TextField", "a"), after.clone()])).await;
+        let (message, failure) = error(call(&r, type_text("a\nb", true)).await);
+        assert_eq!(
+            (message.as_str(), failure),
+            (
+                "Typed 1 part(s) and pressed Return 1 time(s); the rest was not sent. Check with a screenshot and \
+                 don't repeat: no text field has the focus after Return",
+                SENT
+            ),
+            "{after:?}"
+        );
+        assert_eq!(r.ops().await, [r#"set_text(f1, "a", false)"#, ENTER], "{after:?}");
+    }
+
+    // nothing focused from the start: the first piece through `input text`, the next one has nowhere to go
+    let r = rig(device().with_focused([None]).with_ime([true])).await;
+    let (message, failure) = error(call(&r, type_text("a\nb", false)).await);
+    assert!(message.ends_with("no text field has the focus after Return"), "{message}");
+    assert_eq!(failure, SENT);
+    assert_eq!(r.ops().await, [r#"input_text_ascii("a")"#, ENTER]);
+}
+
+/// Review 1: a piece after Return the agent refuses (a stale element) isn't typed another way
+#[tokio::test(start_paused = true)]
+async fn a_refused_part_after_return_is_not_typed_through_input_text() {
+    let refused = Failure::action(Delivery::NotSent, FailureStage::Connect, "the agent is gone");
+    let stale = Failure::preflight("Cannot read what the field holds, nothing was typed: no such element");
+    let r = rig(device()
+        .with_focused([field("TextField", ""), field("TextField", "a"), field("TextField", "a")])
+        .fail_op("set_text", refused)
+        .fail_op("set_text", stale))
+    .await;
+    let (message, failure) = error(call(&r, type_text("a\nb", false)).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        (
+            "Typed 1 part(s) and pressed Return 1 time(s); the rest was not sent. Check with a screenshot and don't \
+             repeat: Cannot read what the field holds, nothing was typed: no such element",
+            SENT
+        )
+    );
+    assert_eq!(
+        r.ops().await,
+        [r#"set_text(f1, "a", false)"#, r#"input_text_ascii("a")"#, ENTER, r#"set_text(f1, "b", false)"#],
+        "the second piece never through input text"
+    );
 }
 
 #[tokio::test]
@@ -490,11 +583,25 @@ async fn newline_in_a_password_is_refused_before_anything_is_sent() {
     }
 }
 
+/// Only the first piece can go through `input text` (the ones after a Return go to a field, or nowhere): it is
+/// checked before anything is sent
 #[tokio::test]
-async fn a_non_ascii_later_part_on_the_input_text_path_refuses_everything_first() {
+async fn a_non_ascii_first_part_on_the_input_text_path_refuses_everything_first() {
     let r = rig(device().with_focused([None]).with_ime([true])).await;
-    let (message, failure) = error(call(&r, type_text("abc\nchào", true)).await);
+    let (message, failure) = error(call(&r, type_text("chào\nabc", true)).await);
     assert_eq!((message.as_str(), failure), (NOT_ASCII, PREFLIGHT));
+    assert!(r.ops().await.is_empty(), "nothing typed, no Return");
+}
+
+/// Review 3: `input text` types `%s` as a space: refused before anything is sent (`ictl_android::ops` words)
+#[tokio::test]
+async fn percent_s_on_the_input_text_path_refuses_everything_first() {
+    let r = rig(device().with_focused([None]).with_ime([true])).await;
+    let (message, failure) = error(call(&r, type_text("50%sale\nabc", true)).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        ("`input text` would type the %s in the text as a space; nothing was typed", PREFLIGHT)
+    );
     assert!(r.ops().await.is_empty(), "nothing typed, no Return");
 }
 

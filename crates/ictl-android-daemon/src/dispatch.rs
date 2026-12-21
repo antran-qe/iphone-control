@@ -45,6 +45,38 @@ pub(crate) fn logged_request(req: &Request) -> Cow<'_, Request> {
     }
 }
 
+/// The texts of `req` a task's log never keeps: the text typed or put in a field, and each piece of it between its
+/// newlines, longest first (so the whole is hidden before its pieces)
+fn secrets(req: &Request) -> Vec<String> {
+    let (Request::TypeText { text, .. } | Request::ReplaceText { text, .. }) = req else { return Vec::new() };
+    let mut all: Vec<String> =
+        std::iter::once(text.as_str()).chain(text.split('\n')).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    all.dedup();
+    all
+}
+
+/// What a task's log keeps of the answer to a step of its own: `resp` with every one of `secrets` hidden (the
+/// answer may quote the text typed: a field that reads otherwise). The caller's answer is `resp` as it is
+fn logged_response<'a>(resp: &'a Response, secrets: &[String]) -> Cow<'a, Response> {
+    let hide = |s: &str| secrets.iter().fold(s.to_owned(), |s, secret| s.replace(secret.as_str(), HIDDEN));
+    let said = match resp {
+        Response::Text { text, .. } => text,
+        Response::Image { caption, .. } => caption,
+        Response::Error { message, .. } => message,
+    };
+    if !secrets.iter().any(|secret| said.contains(secret.as_str())) {
+        return Cow::Borrowed(resp);
+    }
+    let mut logged = resp.clone();
+    match &mut logged {
+        Response::Text { text: said, .. }
+        | Response::Image { caption: said, .. }
+        | Response::Error { message: said, .. } => *said = hide(said),
+    }
+    Cow::Owned(logged)
+}
+
 impl Daemon {
     /// Answers one request. `queued_at`: when it arrived, to drop an action that waited too long
     pub async fn handle(self: &Arc<Self>, req: Request, queued_at: Instant, mut ctx: CallCtx) -> Response {
@@ -97,7 +129,7 @@ impl Daemon {
         // an action of the task that no announced step covers is a step of its own
         let auto = match &admission {
             ictl_tasks::Admission::Actor(t) if ctx.task_step.is_none() && req.is_device_action() => {
-                Some((t.clone(), self.tasks.auto_step(t, &logged_request(&req))))
+                Some((t.clone(), self.tasks.auto_step(t, &logged_request(&req)), secrets(&req)))
             }
             _ => None,
         };
@@ -105,8 +137,8 @@ impl Daemon {
         // boxed: a connection's task shouldn't carry the request's state machine on its stack
         let resp =
             Box::pin(self.handle_admitted(req, queued_at, received, ctx, &admission, gated.unknown_approved)).await;
-        if let Some((t, step)) = auto {
-            self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
+        if let Some((t, step, secrets)) = auto {
+            self.tasks.auto_step_done(&t, step, &logged_response(&resp, &secrets), t0.elapsed().as_millis() as u64);
         }
         resp
     }

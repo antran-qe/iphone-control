@@ -489,3 +489,17 @@ async fn announced_steps_are_unaffected() {
     assert_eq!(steps.len(), 1, "no step of its own: {steps:?}");
     assert!(steps[0].contains(&format!(r#""args":{args}"#)), "as announced: {}", steps[0]);
 }
+
+/// Review 2: the answer to a step of its own can quote the text typed (a field that reads otherwise): the task's log
+/// hides it, the caller's answer keeps it
+#[tokio::test(start_paused = true)]
+async fn a_mismatch_on_an_auto_step_keeps_typed_text_out_of_the_log() {
+    let r = rig(device().with_focused([holding(""), holding("hel")])).await;
+    let (task, token) = r.open(&[]).await;
+    let req = Request::TypeText { text: "hello\nworld".into(), submit: false };
+    let (message, _) = error(r.call(req, with_token(&token)).await);
+    assert!(message.contains("“hello”"), "the caller's answer quotes it: {message}");
+    let all = events(&task).await;
+    assert!(!all.iter().any(|e| e.contains("hello") || e.contains("world")), "{all:?}");
+    assert!(all.iter().any(|e| e.contains("“••••••”")), "{all:?}");
+}
