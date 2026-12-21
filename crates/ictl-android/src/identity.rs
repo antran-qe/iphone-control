@@ -266,6 +266,14 @@ mod tests {
         assert_eq!(a.len(), "emulator-Pixel-9a-".len() + 12);
     }
 
+    /// The lock files of phase 3 are named by this: a change to the function renames them, and an
+    /// old daemon and a new one would then not see each other's lock. Carried from phase 2 (C4).
+    #[test]
+    fn lease_file_name_golden() {
+        assert_eq!(lease_file_name(&DeviceId::Emulator("Pixel_9a".into())), "emulator-Pixel-9a-9b887635b291");
+        assert_eq!(lease_file_name(&DeviceId::Real("0A1B2C3D4E5F".into())), "0A1B2C3D4E5F-cae45027f41f");
+    }
+
     #[test]
     fn missing_serialno_is_an_error() {
         let err = device_id(&props(&[]), "0A1B2C3D4E5F").unwrap_err();

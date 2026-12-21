@@ -1,0 +1,436 @@
+//! Finding the Android devices adb reaches, choosing the one this daemon controls, and describing them.
+//!
+//! Every adb request made here is bounded ([`ADB_TIMEOUT`]): an adb server that accepts and then says nothing must
+//! not hold up the supervision round.
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::time::Duration;
+
+use ictl_android::adb::{Adb, AdbError, Endpoint, EndpointState};
+use ictl_android::identity::{self, Device, DeviceId};
+use ictl_protocol::{DeviceInfo, Link, ListedDevice};
+
+/// The longest one adb request may take here (the device list, one device's properties, starting to watch)
+pub const ADB_TIMEOUT: Duration = Duration::from_secs(5);
+
+const MODEL_PROP: &str = "ro.product.model";
+const RELEASE_PROP: &str = "ro.build.version.release";
+
+/// The device this round controls, as [`pick`] chooses it
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Device(DeviceId),
+    /// No device to control
+    Waiting,
+    /// The default instance beside named ones, with no device selected and none controlled
+    NeedsSelection,
+    /// The device pinned or selected isn't there
+    Offline(DeviceId),
+}
+
+/// The device to control among those `found`.
+///
+/// - `pinned` (`IPHONE_UDID`): that one and no other; not there, [`Pick::Offline`].
+/// - Else `selected` (saved), the same way.
+/// - Else `restricted` (the default instance beside named ones, [`crate::registry::restricted`]): only the one
+///   controlled now (`current`) while it is there, else [`Pick::NeedsSelection`].
+/// - Else the one controlled now while it is there, else the first one found.
+pub fn pick(
+    found: &[Device],
+    pinned: Option<&str>,
+    selected: Option<&str>,
+    current: Option<&DeviceId>,
+    restricted: bool,
+) -> Pick {
+    let present = |id: &DeviceId| found.iter().any(|d| &d.id == id);
+    if let Some(fixed) = pinned.or(selected) {
+        return match DeviceId::parse(fixed.trim()) {
+            Some(id) if present(&id) => Pick::Device(id),
+            Some(id) => Pick::Offline(id),
+            // nothing that names a device: none other is taken in its place
+            None => Pick::Waiting,
+        };
+    }
+    let kept = current.filter(|c| present(c)).cloned();
+    if restricted {
+        return kept.map_or(Pick::NeedsSelection, Pick::Device);
+    }
+    match kept.or_else(|| found.first().map(|d| d.id.clone())) {
+        Some(id) => Pick::Device(id),
+        None => Pick::Waiting,
+    }
+}
+
+/// What adb reaches now
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    /// The devices that can be used, in the order adb lists them ([`identity::group`])
+    pub devices: Vec<Device>,
+    /// Each device's system properties
+    pub props: BTreeMap<DeviceId, BTreeMap<String, String>>,
+    /// What adb lists that can't be used now (not authorized, offline, ...)
+    pub unusable: Vec<Endpoint>,
+    /// What could not be told apart or read ([`identity::group`])
+    pub warnings: Vec<String>,
+}
+
+impl Found {
+    /// The device `id`, as found
+    pub fn device(&self, id: &DeviceId) -> Option<&Device> {
+        self.devices.iter().find(|d| &d.id == id)
+    }
+
+    /// The device `id` described ([`device_info`])
+    pub fn info(&self, id: &DeviceId) -> DeviceInfo {
+        device_info(id, self.props.get(id).unwrap_or(&BTreeMap::new()))
+    }
+}
+
+/// The properties read of each endpoint (by serial and adb's transport id, which is new at every connection), so a
+/// device isn't asked again every round. An endpoint adb lists without a transport id isn't kept
+pub type PropsCache = HashMap<(String, Option<u64>), BTreeMap<String, String>>;
+
+/// `request`, given up after `limit` (an I/O error of kind `TimedOut`)
+pub(crate) async fn within<T>(
+    limit: Duration,
+    request: impl Future<Output = Result<T, AdbError>>,
+) -> Result<T, AdbError> {
+    tokio::time::timeout(limit, request)
+        .await
+        .unwrap_or_else(|_| Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()))
+}
+
+/// Every device adb reaches now, its properties read (once per connection, `cache`). Fails only when the list itself
+/// can't be had; a device whose properties can't be read is left out with a warning
+pub async fn discover(adb: &Adb, cache: &mut PropsCache) -> Result<Found, AdbError> {
+    discover_within(adb, cache, ADB_TIMEOUT).await
+}
+
+async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Duration) -> Result<Found, AdbError> {
+    let endpoints = within(limit, adb.devices()).await?;
+    let mut fresh = PropsCache::new();
+    let mut usable = Vec::new();
+    let mut unusable = Vec::new();
+    let mut props = BTreeMap::new();
+    for endpoint in endpoints {
+        if endpoint.state != EndpointState::Device {
+            unusable.push(endpoint);
+            continue;
+        }
+        // without adb's transport id, the serial alone doesn't say it is the same connection (an emulator's port
+        // may now be another AVD's): read every time
+        let key = endpoint.transport_id.map(|t| (endpoint.serial.clone(), Some(t)));
+        let read = match key.as_ref().and_then(|k| cache.remove(k)) {
+            Some(p) => Ok(p),
+            None => within(limit, adb.getprops(&endpoint.serial)).await.map_err(|e| e.to_string()),
+        };
+        let id = read.as_ref().map_err(Clone::clone).and_then(|p| identity::device_id(p, &endpoint.serial));
+        if let (Ok(p), Ok(id)) = (read, &id) {
+            if let Some(key) = key {
+                fresh.insert(key, p.clone());
+            }
+            props.insert(id.clone(), p);
+        }
+        usable.push((endpoint, id));
+    }
+    // what is no longer connected is forgotten
+    *cache = fresh;
+    let (devices, warnings) = identity::group(usable);
+    props.retain(|id, _| devices.iter().any(|d| &d.id == id));
+    Ok(Found { devices, props, unusable, warnings })
+}
+
+fn prop(props: &BTreeMap<String, String>, key: &str) -> String {
+    props.get(key).map(|v| v.trim().to_owned()).unwrap_or_default()
+}
+
+/// The device `id` as the protocol describes a device: its name is the AVD's for an emulator, else the model
+pub fn device_info(id: &DeviceId, props: &BTreeMap<String, String>) -> DeviceInfo {
+    let model = prop(props, MODEL_PROP);
+    let name = match id {
+        DeviceId::Emulator(avd) => avd.clone(),
+        DeviceId::Real(_) => model.clone(),
+    };
+    DeviceInfo { udid: id.to_string(), name, product_type: model, product_version: prop(props, RELEASE_PROP) }
+}
+
+/// A device for people: `Pixel_9a (sdk_gphone64_arm64 Android 16, emulator:Pixel_9a)`, the same as the iOS daemon's
+/// (`ictl-daemon/src/core.rs` `device_label`) with Android in place of iOS
+pub fn device_label(i: &DeviceInfo) -> String {
+    if i.name.is_empty() && i.product_type.is_empty() {
+        i.udid.clone()
+    } else {
+        let (name, model, version, udid) = (&i.name, &i.product_type, &i.product_version, &i.udid);
+        ictl_l10n::trf!("{name}({model} Android {version},{udid})", "{name} ({model} Android {version}, {udid})")
+    }
+}
+
+/// How the device is reached through `endpoint`: `emulator`, `wifi` (a network address, `ip:port` or a paired
+/// wireless debugging service) or `usb`
+fn link_name(id: &DeviceId, endpoint: &Endpoint) -> &'static str {
+    let network = endpoint.serial.contains(':') || endpoint.serial.contains("._adb-tls-");
+    match id {
+        DeviceId::Emulator(_) => "emulator",
+        DeviceId::Real(_) if endpoint.usb || !network => "usb",
+        DeviceId::Real(_) => "wifi",
+    }
+}
+
+/// Every way the device is reached, a cable first, each once (`ListedDevice::links`)
+pub fn links(device: &Device) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in &device.endpoints {
+        let name = link_name(&device.id, e);
+        if !out.iter().any(|l| l == name) {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
+/// The links the snapshot can carry ([`Link`] has no emulator: an emulator has none)
+pub fn wire_links(device: &Device) -> Vec<Link> {
+    links(device)
+        .iter()
+        .filter_map(|l| match l.as_str() {
+            "usb" => Some(Link::Usb),
+            "wifi" => Some(Link::Wifi),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The device as `ListDevices` lists it
+pub fn listed_device(device: &Device, info: &DeviceInfo) -> ListedDevice {
+    ListedDevice { udid: info.udid.clone(), name: info.name.clone(), links: links(device) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake_adb::{FakeAdb, FakeEndpoint};
+
+    fn emulator(avd: &str, serial: &str) -> Device {
+        Device {
+            id: DeviceId::Emulator(avd.into()),
+            endpoints: vec![Endpoint {
+                serial: serial.into(),
+                state: EndpointState::Device,
+                transport_id: Some(1),
+                model: None,
+                usb: false,
+            }],
+        }
+    }
+
+    fn real(serial: &str, endpoints: &[(&str, bool)]) -> Device {
+        Device {
+            id: DeviceId::Real(serial.into()),
+            endpoints: endpoints
+                .iter()
+                .map(|&(s, usb)| Endpoint {
+                    serial: s.into(),
+                    state: EndpointState::Device,
+                    transport_id: None,
+                    model: None,
+                    usb,
+                })
+                .collect(),
+        }
+    }
+
+    fn id(text: &str) -> DeviceId {
+        DeviceId::parse(text).unwrap()
+    }
+
+    #[test]
+    fn pick_pinned_never_falls_back() {
+        let found = [emulator("B", "emulator-5554")];
+        assert_eq!(pick(&found, Some("emulator:A"), None, None, false), Pick::Offline(id("emulator:A")));
+        // nor to the device held, nor when the instance is restricted
+        let b = id("emulator:B");
+        assert_eq!(pick(&found, Some("emulator:A"), None, Some(&b), true), Pick::Offline(id("emulator:A")));
+        // an adb serial is never an id: the emulator on that port isn't taken for it
+        assert_eq!(pick(&found, Some("emulator-5554"), None, None, false), Pick::Offline(id("emulator-5554")));
+        // the AVD name as written, not another case of it
+        assert_eq!(pick(&found, Some("emulator:b"), None, None, false), Pick::Offline(id("emulator:b")));
+        assert_eq!(pick(&found, Some("emulator:B"), None, None, false), Pick::Device(b));
+        // nothing named, nothing taken
+        assert_eq!(pick(&found, Some(""), None, None, false), Pick::Waiting);
+    }
+
+    #[test]
+    fn pick_selected_like_pinned_and_pinned_first() {
+        let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, false), Pick::Device(id("emulator:B")));
+        assert_eq!(pick(&found, None, Some("emulator:C"), None, false), Pick::Offline(id("emulator:C")));
+        assert_eq!(pick(&found, Some("emulator:A"), Some("emulator:B"), None, false), Pick::Device(id("emulator:A")));
+        // a selection is what lets the restricted default instance control a device
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, true), Pick::Device(id("emulator:B")));
+    }
+
+    #[test]
+    fn pick_keeps_current_while_connected() {
+        let b = id("emulator:B");
+        let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
+        assert_eq!(pick(&found, None, None, Some(&b), false), Pick::Device(b.clone()));
+        // gone: the first one found
+        let found = [emulator("A", "emulator-5554")];
+        assert_eq!(pick(&found, None, None, Some(&b), false), Pick::Device(id("emulator:A")));
+        assert_eq!(pick(&[], None, None, Some(&b), false), Pick::Waiting);
+        assert_eq!(pick(&[], None, None, None, false), Pick::Waiting);
+    }
+
+    #[test]
+    fn restricted_default_needs_selection() {
+        let a = id("emulator:A");
+        let found = [emulator("A", "emulator-5554")];
+        assert_eq!(pick(&found, None, None, None, true), Pick::NeedsSelection);
+        assert_eq!(pick(&[], None, None, None, true), Pick::NeedsSelection);
+        // the one controlled now is kept while it is there
+        assert_eq!(pick(&found, None, None, Some(&a), true), Pick::Device(a.clone()));
+        assert_eq!(pick(&[], None, None, Some(&a), true), Pick::NeedsSelection);
+    }
+
+    #[test]
+    fn two_emulators_same_avd_is_not_picked() {
+        let same = |serial: &str| {
+            let props = [("ro.boot.qemu.avd_name".to_owned(), "Pixel_9a".to_owned())].into();
+            let e = Endpoint {
+                serial: serial.into(),
+                state: EndpointState::Device,
+                transport_id: None,
+                model: None,
+                usb: false,
+            };
+            (e, identity::device_id(&props, serial))
+        };
+        let (devices, warnings) = identity::group(vec![same("emulator-5554"), same("emulator-5556")]);
+        assert!(devices.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(pick(&devices, None, None, None, false), Pick::Waiting);
+        assert_eq!(
+            pick(&devices, Some("emulator:Pixel_9a"), None, None, false),
+            Pick::Offline(id("emulator:Pixel_9a"))
+        );
+        // the warning in the state's reason: `crate::state` (`warnings_are_in_the_reason`) and the round
+        // (`core::tests::two_emulators_of_one_avd_are_neither_controlled`)
+    }
+
+    #[test]
+    fn label_says_android() {
+        let props: BTreeMap<String, String> = [
+            ("ro.product.model", "sdk_gphone64_arm64"),
+            ("ro.build.version.release", "16"),
+            ("ro.boot.qemu.avd_name", "Pixel_9a"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let info = device_info(&id("emulator:Pixel_9a"), &props);
+        assert_eq!(
+            info,
+            DeviceInfo {
+                udid: "emulator:Pixel_9a".into(),
+                name: "Pixel_9a".into(),
+                product_type: "sdk_gphone64_arm64".into(),
+                product_version: "16".into(),
+            }
+        );
+        let label = ictl_l10n::with_lang(ictl_l10n::Lang::En, || device_label(&info));
+        assert_eq!(label, "Pixel_9a (sdk_gphone64_arm64 Android 16, emulator:Pixel_9a)");
+        // a phone is named by its model
+        let phone = device_info(&id("0A1B2C3D4E5F"), &props);
+        assert_eq!((phone.name.as_str(), phone.udid.as_str()), ("sdk_gphone64_arm64", "0A1B2C3D4E5F"));
+        // nothing read: the id alone
+        assert_eq!(device_label(&device_info(&id("0A1B2C3D4E5F"), &BTreeMap::new())), "0A1B2C3D4E5F");
+    }
+
+    #[test]
+    fn emulator_listed_with_emulator_link() {
+        let device = emulator("Pixel_9a", "emulator-5554");
+        let info = DeviceInfo { udid: "emulator:Pixel_9a".into(), name: "Pixel_9a".into(), ..DeviceInfo::default() };
+        assert_eq!(
+            listed_device(&device, &info),
+            ListedDevice { udid: "emulator:Pixel_9a".into(), name: "Pixel_9a".into(), links: vec!["emulator".into()] }
+        );
+        assert!(wire_links(&device).is_empty(), "the snapshot's links have no emulator");
+    }
+
+    #[test]
+    fn phone_links_cable_first_then_network() {
+        let phone =
+            real("0A1B2C3D4E5F", &[("0A1B2C3D4E5F", true), ("192.0.2.10:5555", false), ("192.0.2.10:5556", false)]);
+        assert_eq!(links(&phone), ["usb", "wifi"]);
+        assert_eq!(wire_links(&phone), [Link::Usb, Link::Wifi]);
+        let paired = real("0A1B2C3D4E5F", &[("adb-0A1B2C3D4E5F-AbCdEf._adb-tls-connect._tcp", false)]);
+        assert_eq!(links(&paired), ["wifi"]);
+        // a serial that isn't a network address is a cable, whatever adb printed
+        assert_eq!(links(&real("0A1B2C3D4E5F", &[("0A1B2C3D4E5F", false)])), ["usb"]);
+    }
+
+    fn emulator_endpoint(serial: &str, avd: &str, transport: u64) -> FakeEndpoint {
+        FakeEndpoint::device(serial, transport)
+            .prop("ro.boot.qemu.avd_name", avd)
+            .prop("ro.product.model", "sdk_gphone64_arm64")
+            .prop("ro.build.version.release", "16")
+    }
+
+    #[tokio::test]
+    async fn discover_reads_each_device_once_per_connection() {
+        let adb = FakeAdb::start(vec![
+            emulator_endpoint("emulator-5554", "Pixel_9a", 1),
+            FakeEndpoint::unauthorized("0A1B2C3D4E5F"),
+        ])
+        .await;
+        let mut cache = PropsCache::new();
+        let found = discover(&adb.adb(), &mut cache).await.unwrap();
+        assert_eq!(found.devices.iter().map(|d| d.id.to_string()).collect::<Vec<_>>(), ["emulator:Pixel_9a"]);
+        assert_eq!(found.info(&id("emulator:Pixel_9a")).product_version, "16");
+        assert_eq!(found.unusable.len(), 1);
+        assert_eq!(found.unusable[0].state, EndpointState::Unauthorized);
+        assert!(found.warnings.is_empty(), "{:?}", found.warnings);
+        assert_eq!(adb.props_reads(), 1);
+        discover(&adb.adb(), &mut cache).await.unwrap();
+        assert_eq!(adb.props_reads(), 1, "read once while the connection lasts");
+        // connected again (a new transport): read again
+        adb.set(vec![emulator_endpoint("emulator-5554", "Pixel_9a", 2)]);
+        discover(&adb.adb(), &mut cache).await.unwrap();
+        assert_eq!(adb.props_reads(), 2);
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_without_a_transport_id_is_read_every_time() {
+        // its serial alone doesn't say it is the same connection: the port may now be another AVD's
+        let adb = FakeAdb::start(vec![emulator_endpoint("emulator-5554", "A", 1).no_transport()]).await;
+        let mut cache = PropsCache::new();
+        discover(&adb.adb(), &mut cache).await.unwrap();
+        adb.set(vec![emulator_endpoint("emulator-5554", "B", 1).no_transport()]);
+        let found = discover(&adb.adb(), &mut cache).await.unwrap();
+        assert_eq!(found.devices.iter().map(|d| d.id.to_string()).collect::<Vec<_>>(), ["emulator:B"]);
+        assert_eq!(adb.props_reads(), 2);
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_device_whose_properties_cannot_be_read_is_left_out_with_a_warning() {
+        let adb = FakeAdb::start(vec![FakeEndpoint::device("emulator-5554", 1).props_fail()]).await;
+        let found = discover(&adb.adb(), &mut PropsCache::new()).await.unwrap();
+        assert!(found.devices.is_empty());
+        assert_eq!(found.warnings.len(), 1);
+        assert!(found.warnings[0].contains("emulator-5554"), "{:?}", found.warnings);
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_adb_server_is_given_up_on() {
+        let adb = FakeAdb::silent().await;
+        let started = std::time::Instant::now();
+        let err = discover_within(&adb.adb(), &mut PropsCache::new(), Duration::from_millis(200)).await.unwrap_err();
+        assert!(matches!(&err, AdbError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        adb.finish().await;
+    }
+}

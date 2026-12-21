@@ -1,0 +1,38 @@
+--------- beginning of crash
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: FATAL EXCEPTION: main
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: Process: com.example.crashy, PID: 4321
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: java.lang.RuntimeException: Unable to start activity ComponentInfo{com.example.crashy/com.example.crashy.MainActivity}: java.lang.IllegalStateException: boom
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: 	at android.app.ActivityThread.performLaunchActivity(ActivityThread.java:4280)
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: 	at android.app.ActivityThread.handleLaunchActivity(ActivityThread.java:4467)
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: 	at android.os.Looper.loop(Looper.java:317)
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: 	at android.app.ActivityThread.main(ActivityThread.java:8934)
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: 	at java.lang.reflect.Method.invoke(Native Method)
+12-21 10:15:02.345  4321  4321 E AndroidRuntime: 	at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:911)
+12-21 10:15:02.346  4321  4321 E AndroidRuntime: Caused by: java.lang.IllegalStateException: boom
+12-21 10:15:02.346  4321  4321 E AndroidRuntime: 	at com.example.crashy.MainActivity.onCreate(MainActivity.kt:14)
+12-21 10:15:02.346  4321  4321 E AndroidRuntime: 	at android.app.Activity.performCreate(Activity.java:9079)
+12-21 10:15:02.346  4321  4321 E AndroidRuntime: 	... 12 more
+12-21 10:17:45.120  4790  4815 E AndroidRuntime: FATAL EXCEPTION: DefaultDispatcher-worker-2
+12-21 10:17:45.120  4790  4815 E AndroidRuntime: Process: com.example.worker, PID: 4790
+12-21 10:17:45.120  4790  4815 E AndroidRuntime: java.lang.NullPointerException: Attempt to invoke virtual method 'int java.lang.String.length()' on a null object reference
+12-21 10:17:45.120  4790  4815 E AndroidRuntime: 	at com.example.worker.Sync.run(Sync.kt:42)
+12-21 10:17:45.120  4790  4815 E AndroidRuntime: 	at kotlinx.coroutines.DispatchedTask.run(DispatchedTask.kt:108)
+12-21 10:17:45.120  4790  4815 E AndroidRuntime: 	at kotlinx.coroutines.scheduling.CoroutineScheduler$Worker.run(CoroutineScheduler.kt:793)
+12-21 10:20:11.512  5602  5602 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+12-21 10:20:11.512  5602  5602 F DEBUG   : Build fingerprint: 'google/sdk_gphone64_arm64/emu64a:16/BP22.250325.006/13344233:userdebug/dev-keys'
+12-21 10:20:11.512  5602  5602 F DEBUG   : Revision: '0'
+12-21 10:20:11.512  5602  5602 F DEBUG   : ABI: 'arm64'
+12-21 10:20:11.512  5602  5602 F DEBUG   : Timestamp: 2026-12-21 10:20:11.498172345+0000
+12-21 10:20:11.512  5602  5602 F DEBUG   : Process uptime: 4s
+12-21 10:20:11.512  5602  5602 F DEBUG   : Cmdline: com.example.nativecrash
+12-21 10:20:11.512  5602  5602 F DEBUG   : pid: 5580, tid: 5580, name: ple.nativecrash  >>> com.example.nativecrash <<<
+12-21 10:20:11.512  5602  5602 F DEBUG   : uid: 10201
+12-21 10:20:11.512  5602  5602 F DEBUG   : tagged_addr_ctrl: 0000000000000001 (PR_TAGGED_ADDR_ENABLE)
+12-21 10:20:11.512  5602  5602 F DEBUG   : signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0000000000000000
+12-21 10:20:11.512  5602  5602 F DEBUG   : Cause: null pointer dereference
+12-21 10:20:11.512  5602  5602 F DEBUG   :     x0  0000000000000000  x1  0000007fd2a3c4b0  x2  0000000000000001  x3  0000000000000000
+12-21 10:20:11.512  5602  5602 F DEBUG   :     lr  00000072a1b01a24  sp  0000007fd2a3c3f0  pc  00000072a1b01a2c  pst 0000000060001000
+12-21 10:20:11.513  5602  5602 F DEBUG   : backtrace:
+12-21 10:20:11.513  5602  5602 F DEBUG   :       #00 pc 0000000000001a2c  /data/app/~~Zm9vYmFyYmF6==/com.example.nativecrash-cXV4cXV1eA==/lib/arm64/libcrashy.so (Java_com_example_nativecrash_MainActivity_crash+20) (BuildId: 0123456789abcdef0123456789abcdef01234567)
+12-21 10:20:11.513  5602  5602 F DEBUG   :       #01 pc 0000000000355c30  /apex/com.android.art/lib64/libart.so (art_quick_generic_jni_trampoline+144) (BuildId: 89abcdef0123456789abcdef0123456789abcdef)
+12-21 10:20:11.513  5602  5602 F DEBUG   :       #02 pc 000000000033f4a4  /apex/com.android.art/lib64/libart.so (art_quick_invoke_stub+612) (BuildId: 89abcdef0123456789abcdef0123456789abcdef)

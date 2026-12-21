@@ -74,6 +74,12 @@ const SLAB_FROM: f64 = 0.4;
 /// The most of the screen one slab covers: below the half that `Tree::of` ignores.
 const SLAB_MAX: f64 = 0.4;
 
+/// The kind the tree gives an element of class `class` (full name) that has no text, by its class
+/// and `password` flag alone: `TextField` or `SecureTextField` for an input field.
+pub(crate) fn field_kind(class: &str, password: bool) -> &'static str {
+    kind::of(&AndroidNode { class: class.to_string(), password, ..AndroidNode::default() })
+}
+
 /// What the mapping needs to know about the device beyond the XML.
 #[derive(Debug, Clone, Copy)]
 pub struct MapCtx<'a> {

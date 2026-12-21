@@ -58,6 +58,12 @@ pub const FFMPEG: &str = "ICTL_FFMPEG";
 pub const WDA_UNSIGNED: &str = "ICTL_WDA_UNSIGNED";
 /// How iOS 27 and later are driven: `auto` (the default: natively, without WDA), `native`, `wda`
 pub const IOS_BACKEND: &str = "ICTL_IOS_BACKEND";
+/// Which daemon `iphone-control daemon` runs: `ios` (the default) or `android`
+pub const PLATFORM: &str = "ICTL_PLATFORM";
+/// The Android agent's server APK (appium-uiautomator2-server); default `<data root>/android-agent/v<version>/server.apk`
+pub const U2_SERVER_APK: &str = "ICTL_U2_SERVER_APK";
+/// The Android agent's test APK, which runs the server; default `<data root>/android-agent/v<version>/test.apk`
+pub const U2_TEST_APK: &str = "ICTL_U2_TEST_APK";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = ictl_l10n::ENV;
 pub const DEV_TOOLS: &str = "IPHONE_CONTROL_DEV_TOOLS";
@@ -128,6 +134,9 @@ pub const ALL: &[Var] = &[
     var(FFMPEG, Kind::Setting, false),
     var(WDA_UNSIGNED, Kind::Setting, true),
     var(IOS_BACKEND, Kind::Setting, true),
+    var(PLATFORM, Kind::Setting, true),
+    var(U2_SERVER_APK, Kind::Setting, false),
+    var(U2_TEST_APK, Kind::Setting, false),
     var(LANG, Kind::Setting, true),
     var(DEV_TOOLS, Kind::Setting, true),
     var(TG_BOT_TOKEN, Kind::Notify, true),

@@ -1632,6 +1632,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-android-daemon"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "ictl-android",
+ "ictl-behavior",
+ "ictl-fs",
+ "ictl-imaging",
+ "ictl-l10n",
+ "ictl-protocol",
+ "ictl-tasks",
+ "ictl-types",
+ "ictl-ui",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ictl-ax"
 version = "0.5.1"
 dependencies = [
@@ -2174,6 +2199,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "console",
+ "ictl-android-daemon",
  "ictl-ax",
  "ictl-daemon",
  "ictl-device",

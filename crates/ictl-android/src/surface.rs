@@ -8,16 +8,25 @@
 //!
 //! Inputs are sent once. A failed one keeps what the agent's client knows of its delivery
 //! ([`U2Error::delivery`]) and is never sent again.
+//!
+//! A turn of the phone from 90° to 270° (or back) keeps the screen's size, so the shared loops'
+//! size check does not see it. The surface remembers the rotation of its latest view of the
+//! screen (a tree or a screenshot), and a gesture after a read of the screen in another rotation
+//! is refused, nothing sent, until the screen is looked at again.
 
-use crate::adb::Adb;
+use crate::adb::{Adb, AdbError, ShellOutput, sh_quote};
 use crate::display::{self, Display};
 use crate::oem::{self, OemProfile};
+use crate::ops::{self, AndroidOps, FocusedField};
 use crate::system::{self, LockState};
 use crate::tree::{self, MapCtx};
 use crate::u2::{U2Client, U2Error};
 use ictl_behavior::{Failure, LockCheck, Surface};
 use ictl_protocol::{Delivery, FailureStage};
+use ictl_types::DisplayGeometry;
 use ictl_ui::{ScreenSize, Tree};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Duration;
 
 /// Size, density and the rotation of display 0, in one shell: `wm size` and `wm density` (`wm`
@@ -27,8 +36,12 @@ use std::time::Duration;
 const GEOMETRY_CMD: &str = "cmd window size; cmd window density; dumpsys display | grep -F 'mOverrideDisplayInfo='";
 const WINDOW_CMD: &str = "dumpsys window";
 const IME_CMD: &str = "settings get secure default_input_method";
+const IME_SHOWN_CMD: &str = "dumpsys input_method";
 /// `dumpsys` and `settings` are quick; this only stops a frozen device from holding a call.
 const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
+/// What `input text` may take per character on top of [`SHELL_TIMEOUT`]: it sends a key event
+/// or two for each.
+const INPUT_TEXT_PER_CHAR: Duration = Duration::from_millis(20);
 /// How long one read of the UI tree may take.
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -40,9 +53,15 @@ pub struct AndroidSurface {
     client: U2Client,
     /// The display of the latest read: what a tap or swipe is converted to px with.
     display: Display,
+    /// The rotation of the latest view of the screen, a tree or a screenshot, which is what a
+    /// point is measured on; `None` before the first. A gesture after a read of the screen in
+    /// another rotation is refused.
+    view_rotation: Option<u16>,
     /// The package of the input method: its window is the keyboard.
     ime: Option<String>,
     profile: &'static OemProfile,
+    /// The system properties read by [`AndroidSurface::connect`].
+    props: BTreeMap<String, String>,
 }
 
 impl AndroidSurface {
@@ -61,7 +80,29 @@ impl AndroidSurface {
             .new_session()
             .await
             .map_err(|e| ictl_l10n::trf!("打不开 UiAutomator2 会话：{e}", "Cannot open a UiAutomator2 session: {e}"))?;
-        Ok(AndroidSurface { adb, serial, client, display, ime, profile })
+        Ok(AndroidSurface { adb, serial, client, display, view_rotation: None, ime, profile, props })
+    }
+
+    /// Whether the agent works ([`crate::agent::alive`]), checked through this surface's own
+    /// session. A health check must use this, never a client of its own: the agent keeps one
+    /// session at a time, and one opened by another client makes this one's id unknown to it
+    /// (`invalid session id`, seen on the emulator), so every call of this surface would fail.
+    pub async fn alive(&self) -> bool {
+        crate::agent::alive(&self.client).await
+    }
+
+    /// Refuse a gesture when the screen was read in another rotation than the latest tree or
+    /// screenshot: a point measured on it would land elsewhere. A turn by half (90° to 270°) keeps the
+    /// size, so nothing else catches it.
+    fn check_turn(&self) -> Result<(), Failure> {
+        let now = self.display.geometry().rotation;
+        match self.view_rotation {
+            Some(then) if then != now => Err(Failure::preflight(ictl_l10n::trf!(
+                "屏幕转了方向（{then}° → {now}°），没有点按；请重新读取界面",
+                "The display turned ({then}° → {now}°), nothing was tapped; read the screen again"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// The output of `dumpsys window`.
@@ -116,17 +157,31 @@ pub async fn read_display(adb: &Adb, serial: &str) -> Result<Display, String> {
         .map_err(|e| ictl_l10n::trf!("读不懂屏幕尺寸或密度：{e}", "Cannot read the screen size or density: {e}"))
 }
 
-/// The package of the current input method; `None` when none is set.
+/// The package of the current input method; `None` when none is set. A `settings` that fails is
+/// an error, not "no input method": the keyboard would then be taken for an overlay.
 async fn read_ime(adb: &Adb, serial: &str) -> Result<Option<String>, String> {
-    let out = adb
-        .shell(serial, IME_CMD, SHELL_TIMEOUT)
-        .await
-        .map_err(|e| ictl_l10n::trf!("读不到当前输入法：{e}", "Cannot read the current input method: {e}"))?;
+    let fail = |e: &dyn std::fmt::Display| {
+        ictl_l10n::trf!("读不到当前输入法：{e}", "Cannot read the current input method: {e}")
+    };
+    let out = adb.shell(serial, IME_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
+    if out.code != 0 {
+        return Err(fail(&format!("`{IME_CMD}` exited with {}", out.code)));
+    }
     Ok(system::default_ime(&out.text()))
 }
 
-/// A failed tap or swipe: its delivery as the client knows it; nothing sent is the connection's
-/// fault, anything else is the reply's.
+/// Whether `dumpsys input_method` says the keyboard is up; `None` when it does not say. The
+/// field is on a line of its own on API 36, among others on older releases.
+fn input_shown(dumpsys: &str) -> Option<bool> {
+    dumpsys.split_whitespace().find_map(|field| match field.strip_prefix("mInputShown=")? {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    })
+}
+
+/// A failed input: its delivery as the client knows it; nothing sent is the connection's fault,
+/// anything else is the reply's.
 fn input_failure(e: U2Error) -> Failure {
     let delivery = e.delivery();
     let stage = match delivery {
@@ -134,6 +189,33 @@ fn input_failure(e: U2Error) -> Failure {
         Delivery::Sent | Delivery::Unknown => FailureStage::Reply,
     };
     Failure::action(delivery, stage, e)
+}
+
+/// A shell command that did not complete. The adb server refusing the stream (not running, no
+/// such device) is before the command started; anything later may have run it.
+fn shell_failure(cmd: &str, e: AdbError) -> Failure {
+    let message = ictl_l10n::trf!(
+        "设备上的命令 `{cmd}` 没有完成：{e}",
+        "The command `{cmd}` did not complete on the device: {e}"
+    );
+    match e {
+        AdbError::NotRunning | AdbError::Failed(_) => {
+            Failure::action(Delivery::NotSent, FailureStage::Connect, message)
+        }
+        AdbError::Io(_) | AdbError::Protocol(_) => Failure::action(Delivery::Unknown, FailureStage::Reply, message),
+    }
+}
+
+/// A duration in seconds as whole ms, refused before anything is sent when it is no number of
+/// seconds.
+fn to_ms(secs: f64) -> Result<u64, Failure> {
+    if !(secs.is_finite() && secs >= 0.0) {
+        return Err(Failure::preflight(ictl_l10n::trf!(
+            "长按时长不是有效的秒数：{secs}",
+            "The long-press duration isn't a valid number of seconds: {secs}"
+        )));
+    }
+    Ok((secs * 1000.0).round() as u64)
 }
 
 impl Surface for AndroidSurface {
@@ -152,24 +234,32 @@ impl Surface for AndroidSurface {
             ime_package: self.ime.as_deref(),
             dialog_packages: &self.profile.dialog_packages,
         };
-        tree::to_tree(&xml, &ctx).map_err(|e| {
+        let tree = tree::to_tree(&xml, &ctx).map_err(|e| {
             Failure::msg(ictl_l10n::trf!(
                 "读不懂 UiAutomator2 的界面树：{e}",
                 "Cannot read UiAutomator2's UI tree: {e}"
             ))
-        })
+        })?;
+        self.view_rotation = Some(self.display.geometry().rotation);
+        Ok(tree)
     }
 
+    /// The picture is taken in the rotation of the latest read of the screen (a caller reads
+    /// [`Surface::screen`] with it), so a point measured on it is in that rotation.
     async fn screenshot_png(&mut self) -> Result<Vec<u8>, Failure> {
-        self.client.screenshot().await.map_err(Failure::msg)
+        let png = self.client.screenshot().await.map_err(Failure::msg)?;
+        self.view_rotation = Some(self.display.geometry().rotation);
+        Ok(png)
     }
 
     async fn tap(&mut self, at: (f64, f64)) -> Result<(), Failure> {
+        self.check_turn()?;
         let (x, y) = self.to_px(at)?;
         self.client.tap(x, y).await.map_err(input_failure)
     }
 
     async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), secs: f64) -> Result<(), Failure> {
+        self.check_turn()?;
         if !(secs.is_finite() && secs >= 0.0) {
             return Err(Failure::preflight(ictl_l10n::trf!(
                 "滑动时长不是有效的秒数：{secs}",
@@ -195,6 +285,159 @@ impl Surface for AndroidSurface {
     /// an app, never unknown while a window has the focus.
     async fn foreground(&mut self) -> Result<Option<String>, Failure> {
         Ok(system::focus_owner(&self.window_dump().await?))
+    }
+}
+
+impl AndroidOps for AndroidSurface {
+    async fn long_press(&mut self, at: (f64, f64), secs: f64) -> Result<(), Failure> {
+        self.check_turn()?;
+        let ms = to_ms(secs)?;
+        let (x, y) = self.to_px(at)?;
+        self.client.long_press(x, y, ms).await.map_err(input_failure)
+    }
+
+    async fn tap_count(&mut self, at: (f64, f64), count: u32) -> Result<(), Failure> {
+        self.check_turn()?;
+        if count == 0 {
+            return Err(Failure::preflight(ictl_l10n::tr!("点按次数至少为 1", "The tap count must be at least 1")));
+        }
+        let (x, y) = self.to_px(at)?;
+        self.client.tap_count(x, y, count).await.map_err(input_failure)
+    }
+
+    async fn tap_sequence(&mut self, points: &[(f64, f64)]) -> Result<(), Failure> {
+        self.check_turn()?;
+        if points.is_empty() {
+            return Err(Failure::preflight(ictl_l10n::tr!("没有要点的点", "There are no points to tap")));
+        }
+        let px = points.iter().map(|&p| self.to_px(p)).collect::<Result<Vec<_>, _>>()?;
+        self.client.tap_sequence(&px).await.map_err(input_failure)
+    }
+
+    async fn held_swipe(&mut self, from: (f64, f64), to: (f64, f64), hold: f64, secs: f64) -> Result<(), Failure> {
+        self.check_turn()?;
+        if !(hold.is_finite() && hold >= 0.0) {
+            return Err(Failure::preflight(ictl_l10n::trf!(
+                "按住时长不是有效的秒数：{hold}",
+                "The hold duration isn't a valid number of seconds: {hold}"
+            )));
+        }
+        if !(secs.is_finite() && secs >= 0.0) {
+            return Err(Failure::preflight(ictl_l10n::trf!(
+                "滑动时长不是有效的秒数：{secs}",
+                "The swipe duration isn't a valid number of seconds: {secs}"
+            )));
+        }
+        let (from, to) = (self.to_px(from)?, self.to_px(to)?);
+        let (hold_ms, ms) = ((hold * 1000.0).round() as u64, (secs * 1000.0).round() as u64);
+        self.client.held_swipe(from, to, hold_ms, ms).await.map_err(input_failure)
+    }
+
+    async fn key(&mut self, keycode: u32) -> Result<(), Failure> {
+        self.client.press_keycode(keycode).await.map_err(input_failure)
+    }
+
+    /// The focused element and four reads of it: class, `password`, text and hint. v10.6.6
+    /// reads an empty field as its hint, and does not serve `showing-hint` as an attribute, so a
+    /// text equal to the hint is taken as empty.
+    async fn focused_field(&mut self) -> Result<Option<FocusedField>, Failure> {
+        let fail = |e: U2Error| {
+            Failure::msg(ictl_l10n::trf!("读不到有焦点的元素：{e}", "Cannot read the focused element: {e}"))
+        };
+        let Some(id) = self.client.find_focused().await.map_err(fail)? else {
+            return Ok(None);
+        };
+        let class = self.client.element_attr(&id, "className").await.map_err(fail)?;
+        let password = self.client.element_attr(&id, "password").await.map_err(fail)? == "true";
+        let mut text = self.client.element_text(&id).await.map_err(fail)?;
+        if !text.is_empty() && text == self.client.element_attr(&id, "hint").await.map_err(fail)? {
+            text.clear();
+        }
+        let kind = tree::field_kind(&class, password).to_string();
+        Ok(Some(FocusedField { id, kind, text, password }))
+    }
+
+    /// v10.6.6 replaces the text whatever `replace` says, so to add to a field its text is read
+    /// first (its hint taken as empty) and the whole sent in one `setText`. A read that fails
+    /// sends nothing. A password field is refused before anything is written: its text reads as
+    /// the mask (`•••`), which would be written back into the password.
+    async fn set_text(&mut self, field_id: &str, text: &str, replace: bool) -> Result<(), Failure> {
+        let whole = if replace {
+            text.to_string()
+        } else {
+            let fail = |e: U2Error| {
+                Failure::preflight(ictl_l10n::trf!(
+                    "读不到输入框里已有的文字，什么都没有输入：{e}",
+                    "Cannot read what the field holds, nothing was typed: {e}"
+                ))
+            };
+            if self.client.element_attr(field_id, "password").await.map_err(fail)? == "true" {
+                return Err(Failure::preflight(ictl_l10n::tr!(
+                    "密码框无法通过 agent 追加文字，没有输入任何内容",
+                    "Can't add to a password field through the agent; nothing was typed"
+                )));
+            }
+            let held = self.client.element_text(field_id).await.map_err(fail)?;
+            let hint = self.client.element_attr(field_id, "hint").await.map_err(fail)?;
+            if held == hint { text.to_string() } else { format!("{held}{text}") }
+        };
+        self.client.set_value(field_id, &whole, true).await.map_err(input_failure)
+    }
+
+    async fn input_text_ascii(&mut self, text: &str) -> Result<(), Failure> {
+        ops::check_input_text(text)?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        // `input text` types `%s` as a space; a space as it is is split off on older releases.
+        let cmd = format!("input text {}", sh_quote(&text.replace(' ', "%s")));
+        let chars = u32::try_from(text.len()).unwrap_or(u32::MAX);
+        let timeout = SHELL_TIMEOUT.saturating_add(INPUT_TEXT_PER_CHAR.saturating_mul(chars));
+        let out = self.adb.shell(&self.serial, &cmd, timeout).await.map_err(|e| shell_failure("input text", e))?;
+        if out.code != 0 {
+            return Err(Failure::action(
+                Delivery::Unknown,
+                FailureStage::Reply,
+                ictl_l10n::trf!(
+                    "`input text` 以 {0} 退出：{1}",
+                    "`input text` exited with {0}: {1}",
+                    out.code,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ime_shown(&mut self) -> Result<bool, Failure> {
+        let fail = |e: &dyn std::fmt::Display| {
+            Failure::msg(ictl_l10n::trf!("读不到键盘状态：{e}", "Cannot read the keyboard state: {e}"))
+        };
+        let out = self.adb.shell(&self.serial, IME_SHOWN_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
+        if out.code != 0 {
+            return Err(fail(&format!("`{IME_SHOWN_CMD}` exited with {}", out.code)));
+        }
+        input_shown(&out.text()).ok_or_else(|| fail(&format!("no mInputShown in `{IME_SHOWN_CMD}`")))
+    }
+
+    async fn shell(&mut self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
+        self.adb.shell(&self.serial, cmd, timeout).await.map_err(|e| shell_failure(cmd, e))
+    }
+
+    /// `pm`'s refusal is passed on in its own words ([`Adb::install`]).
+    async fn install(&mut self, apk: &Path) -> Result<(), Failure> {
+        self.adb.install(&self.serial, apk).await.map_err(|e| match e {
+            AdbError::Failed(text) => Failure::msg(text),
+            other => Failure::msg(other),
+        })
+    }
+
+    fn geometry(&self) -> DisplayGeometry {
+        self.display.geometry()
+    }
+
+    fn device_props(&self) -> &BTreeMap<String, String> {
+        &self.props
     }
 }
 
