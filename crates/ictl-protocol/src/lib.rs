@@ -8,6 +8,7 @@ pub mod envfmt;
 pub mod instance;
 pub mod maintenance;
 mod paths;
+pub mod platform;
 mod request;
 mod response;
 pub mod snapshot;

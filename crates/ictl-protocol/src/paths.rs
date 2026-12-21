@@ -81,6 +81,14 @@ impl<F: Fn(&str) -> Option<OsString>> PathEnv<F> {
             .unwrap_or_else(|| data_dir.join("ctl.sock"))
     }
 
+    /// Socket path for a named Android instance whose data directory is `data_dir`: as [`Self::named_socket`], under
+    /// [`crate::platform::ANDROID_REGISTRY`] instead of `instances`
+    pub(crate) fn android_named_socket(&self, data_dir: &Path, name: &str) -> PathBuf {
+        self.runtime_dir()
+            .map(|dir| dir.join(crate::platform::ANDROID_REGISTRY).join(name).join("ctl.sock"))
+            .unwrap_or_else(|| data_dir.join("ctl.sock"))
+    }
+
     /// Config directory: `$XDG_CONFIG_HOME/iphone-control` or `$HOME/.config/iphone-control`
     /// (falling back to `/.config/iphone-control` when `HOME` is unset or empty).
     pub fn config_dir(&self) -> PathBuf {

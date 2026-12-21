@@ -12,6 +12,7 @@ use bridge::wda_bridge;
 use clap::{Parser, Subcommand};
 use client::print_text;
 use ictl_daemon::config::env as env_nonempty;
+use ictl_daemon::protocol::platform::Platform;
 use ictl_daemon::protocol::{self, Request};
 use ictl_fs::procgroup;
 use ictl_update::{self as update, envfile, report_daemon, schedule, service, shell_quote};
@@ -484,28 +485,6 @@ fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
     Ok(t.to_owned())
 }
 
-/// Which daemon `daemon` runs ([`ictl_daemon::protocol::env::PLATFORM`])
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Platform {
-    Ios,
-    Android,
-}
-
-/// The platform from its setting (unset or empty: iOS). Any other value is an error, never taken for iOS: a daemon
-/// started for the wrong platform would leave the device alone and say nothing
-fn platform(v: Option<&str>) -> Result<Platform, String> {
-    match v {
-        None | Some("ios") => Ok(Platform::Ios),
-        Some("android") => Ok(Platform::Android),
-        Some(v) => Err(ictl_l10n::trf!(
-            "{} 的值 {:?} 不对：只能是 ios 或 android",
-            "{} is {:?}: it can only be ios or android",
-            ictl_daemon::protocol::env::PLATFORM,
-            v
-        )),
-    }
-}
-
 /// `named`: the named instance this command is for ([`envfile::load_into_process`])
 async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
@@ -548,7 +527,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         ),
         Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
-        Command::Daemon => match platform(env_nonempty(ictl_daemon::protocol::env::PLATFORM).as_deref()) {
+        Command::Daemon => match Platform::from_setting(env_nonempty(protocol::env::PLATFORM).as_deref()) {
             Ok(Platform::Android) => {
                 let mut cfg = ictl_android_daemon::Config::from_env(&cli.data_dir);
                 cfg.socket = cli.socket;
@@ -746,7 +725,8 @@ mod tests {
     /// running the iOS daemon by mistake
     #[test]
     fn daemon_platform_value_is_checked() {
-        use super::{Platform, platform};
+        use super::Platform;
+        let platform = Platform::from_setting;
         assert_eq!(platform(None), Ok(Platform::Ios));
         assert_eq!(platform(Some("ios")), Ok(Platform::Ios));
         assert_eq!(platform(Some("android")), Ok(Platform::Android));

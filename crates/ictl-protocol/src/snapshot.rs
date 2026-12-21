@@ -476,6 +476,16 @@ impl DaemonSnapshot {
             _ => AttachmentEndpoint::Unavailable,
         }
     }
+
+    /// Which platform the daemon is for: Android when the registry it reports reading is
+    /// [`crate::platform::ANDROID_REGISTRY`], else iOS (also a daemon that reports no identity)
+    pub fn platform(&self) -> crate::platform::Platform {
+        use crate::platform::{ANDROID_REGISTRY, Platform};
+        match &self.instance {
+            Some(i) if i.registry.file_name() == Some(std::ffi::OsStr::new(ANDROID_REGISTRY)) => Platform::Android,
+            _ => Platform::Ios,
+        }
+    }
 }
 
 #[cfg(test)]
