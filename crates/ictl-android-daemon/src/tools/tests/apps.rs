@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use ictl_android::fake::{FakeDevice, stdout};
 use ictl_android::ops::ShellOutput;
-use ictl_behavior::fake::tree_of;
+use ictl_behavior::fake::{Method, tree_of};
 use ictl_protocol::{ActionFailure, AppData, Data, Delivery, DeviceState, FailureStage, Request, Response};
+use ictl_ui::Tree;
 
 use crate::core::CallCtx;
 use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, device, error, rig, rig_with, text};
@@ -86,6 +87,32 @@ async fn launch_waits_for_the_app_in_front() {
     );
     assert!(t0.elapsed() >= Duration::from_millis(800), "{:?}", t0.elapsed());
     assert_eq!(r.ops().await, [format!("shell({RESOLVE})"), format!("shell({AM_START})")]);
+}
+
+/// How many times the scripted device was asked for `method`
+async fn calls(r: &Rig, method: Method) -> usize {
+    r.d.inner.lock().await.surface().expect("a device").fake().surface().calls(method)
+}
+
+/// A cold start shows an empty window first: two empty reads agree, yet nothing is drawn. The launch waits for the
+/// app's screen (on the emulator Settings showed nothing for seconds after "Launched")
+#[tokio::test(start_paused = true)]
+async fn launch_waits_for_the_app_to_draw_something() {
+    let drawn = tree_of(SCREEN, &[("StaticText", "Network & internet", (20.0, 200.0, 200.0, 30.0))]);
+    let trees = [Tree::default(), Tree::default(), Tree::default(), Tree::default(), drawn];
+    let r = rig(launchable(device()).with_surface(|s| s.with_foregrounds([Some(APP)]).with_trees(trees))).await;
+    assert_eq!(text(handle(&r, Request::LaunchApp { app: APP.into() }).await), "Launched com.example.app");
+    assert_eq!(calls(&r, Method::Tree).await, 6, "read until drawn, then until two drawn reads agree");
+}
+
+/// An app that never shows an element (a game drawn on a canvas) is waited for no longer than a launch may take
+#[tokio::test(start_paused = true)]
+async fn launch_of_an_app_that_draws_nothing_ends_within_8s() {
+    let r = rig(launchable(device()).with_surface(|s| s.with_foregrounds([Some(APP)]))).await;
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(text(handle(&r, Request::LaunchApp { app: APP.into() }).await), "Launched com.example.app");
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_secs(7) && took <= Duration::from_millis(8200), "{took:?}");
 }
 
 /// A name is a part of exactly one installed package id

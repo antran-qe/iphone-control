@@ -234,18 +234,26 @@ async fn wait_launched(dev: &mut Dev, pkg: &str, dialogs: &[String], started: In
 
 /// An app just in front is still drawing, and a tap right away is lost (regression case #13): waits for two reads of
 /// its screen that agree, at most [`SETTLE_LAUNCHED`], and for [`LAUNCH_MIN`] since `started` (the launch). The iOS
-/// daemon's `settle_launched`
+/// daemon's `settle_launched`, but for a screen with no element: a cold start shows an empty window first (seconds on
+/// a slow device), and two reads of it agree though nothing is drawn yet. It isn't settled: waited for up to
+/// [`LAUNCH_WAIT`] since the launch (WDA's own reads wait for the app to be idle, the agent's don't)
 async fn settle_launched(dev: &mut Dev, started: Instant) {
-    let deadline = Instant::now() + SETTLE_LAUNCHED;
+    let drawn_by = started + LAUNCH_WAIT;
+    let mut deadline = Instant::now() + SETTLE_LAUNCHED;
     let mut prev = None;
     while Instant::now() < deadline {
         let cur = dev.tree().await.ok();
-        if let (Some(c), Some(p)) = (&cur, &prev)
+        if cur.as_ref().is_some_and(|t| t.elements.is_empty()) {
+            // nothing drawn yet: settling starts once something is
+            deadline = deadline.max((Instant::now() + SETTLE_LAUNCHED).min(drawn_by));
+            prev = None;
+        } else if let (Some(c), Some(p)) = (&cur, &prev)
             && c.close_to(p, 0)
         {
             break;
+        } else {
+            prev = cur;
         }
-        prev = cur;
         tokio::time::sleep(SETTLE_POLL).await;
     }
     if let Some(left) = LAUNCH_MIN.checked_sub(started.elapsed()) {
