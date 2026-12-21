@@ -358,7 +358,7 @@ pub(crate) async fn uninstall_target(g: &mut Inner, remote: &Remote, app: &str) 
 }
 
 /// The device as install and uninstall reach it, without the device lock nor the agent: adb, on the serial of the
-/// device controlled. In this crate's tests, always the daemon's [`FakeRemote`]: no test reaches an adb server
+/// device controlled. In this crate's tests, always the daemon's `FakeRemote`: no test reaches an adb server
 #[derive(Clone)]
 pub(crate) enum Remote {
     #[cfg_attr(test, allow(dead_code, reason = "tests reach the fake alone"))]

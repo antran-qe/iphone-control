@@ -1,5 +1,5 @@
 //! The device the tools act through ([`Dev`]): the agent's [`AndroidSurface`] or, in this crate's tests, a scripted
-//! [`ictl_android::fake::FakeDevice`]. One type, so the tools take it whichever it is.
+//! `ictl_android::fake::FakeDevice`. One type, so the tools take it whichever it is.
 
 use std::collections::BTreeMap;
 use std::path::Path;
