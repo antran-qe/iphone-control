@@ -448,6 +448,13 @@ pub(crate) fn cli_platform() -> Platform {
     Platform::from_setting(env_nonempty(protocol::env::PLATFORM).as_deref()).unwrap_or_default()
 }
 
+/// The platform the MCP server assumes while its daemon doesn't answer ([`ictl_mcp::serve_stdio_with`]): the
+/// `ICTL_PLATFORM` set (`setting`, as [`cli_platform`] reads it); none set, or one that isn't a platform, tells it
+/// nothing, and it falls back to iOS
+fn mcp_platform_hint(setting: Option<&str>) -> Option<Platform> {
+    setting.filter(|v| !v.is_empty()).and_then(|v| Platform::from_setting(Some(v)).ok())
+}
+
 /// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, the auto-unlock passcode,
 /// WDA, Wi-Fi pairing, the iOS checks), by the name they are typed with
 fn ios_only_name(command: Option<&Command>) -> Option<&'static str> {
@@ -584,7 +591,8 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Mcp { url: Some(url), ca, .. } => mcp_bridge::run(&url, ca.as_deref()).await,
         Command::Mcp { url: None, task_token_file, .. } => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
-            ictl_mcp::serve_stdio(cli.socket, Some(ictl_daemon::maintenance::shared), token).await
+            let hint = mcp_platform_hint(env_nonempty(protocol::env::PLATFORM).as_deref());
+            ictl_mcp::serve_stdio_with(cli.socket, Some(ictl_daemon::maintenance::shared), token, hint).await
         }
         Command::McpConfig => {
             println!("{}", mcp_config(&cli.socket, named.as_deref())?);
@@ -776,6 +784,18 @@ mod tests {
         assert_eq!(platform(Some("android")), Ok(Platform::Android));
         let e = ictl_l10n::with_lang(ictl_l10n::Lang::En, || platform(Some("x"))).unwrap_err();
         assert!(e.contains(ictl_daemon::protocol::env::PLATFORM) && e.contains("\"x\""), "{e}");
+    }
+
+    /// The MCP server is told the platform set for the instance, to assume while its daemon doesn't answer; with none
+    /// set (or one it doesn't know) it is told nothing and falls back to iOS
+    #[test]
+    fn mcp_is_told_the_platform_set() {
+        use super::{Platform, mcp_platform_hint};
+        assert_eq!(mcp_platform_hint(None), None);
+        assert_eq!(mcp_platform_hint(Some("")), None);
+        assert_eq!(mcp_platform_hint(Some("x")), None);
+        assert_eq!(mcp_platform_hint(Some("ios")), Some(Platform::Ios));
+        assert_eq!(mcp_platform_hint(Some("android")), Some(Platform::Android));
     }
 
     #[test]
