@@ -121,6 +121,30 @@ cargo run -p ictl-android --example probe -- --serial <serial> --tap "Network & 
 
 `install_on_emulator` uninstalls and reinstalls the agent, so it runs only on an emulator: with a phone's serial it prints a note and passes without touching the phone. The agent test and `probe` install the agent when the device lacks it and stop it again at the end. Give `--tap` the text the device shows (it follows the device's language).
 
+### The Android daemon (`ictl-android-daemon`)
+
+`iphone-control daemon` runs the Android daemon when `ICTL_PLATFORM=android` (unset, empty or `ios`: the iPhone daemon). Pin it to one device with `IPHONE_UDID`: a real device's id is its serial (`ro.serialno`), an emulator's is `emulator:<AVD name>` (not `emulator-5554`). Use a socket and a data directory of its own, so it doesn't meet an iPhone daemon:
+
+```bash
+cargo build -p iphone-control
+export ICTL_U2_SERVER_APK=<path>/appium-uiautomator2-server-v10.6.6.apk
+export ICTL_U2_TEST_APK=<path>/appium-uiautomator2-server-debug-androidTest.apk
+ICTL_PLATFORM=android IPHONE_UDID=0A1B2C3D4E5F \
+  target/debug/iphone-control --socket /tmp/ictl-a.sock --data-dir /tmp/ictl-a daemon
+# in another terminal: the tools through MCP over stdio, or the CLI
+target/debug/iphone-control --socket /tmp/ictl-a.sock mcp --local
+target/debug/iphone-control --socket /tmp/ictl-a.sock status
+```
+
+Without `IPHONE_UDID` the daemon picks a device adb lists by itself: with a phone you don't want touched on the same adb server, always pin it. The end-to-end tests run the daemon in the test process on an emulator, behind an adb proxy that shows it the emulator alone, so they are safe with a phone connected; they never run with a phone's serial:
+
+```bash
+cargo build -p iphone-control   # mcp_on_emulator starts this binary (or set ICTL_TEST_CLI_BIN)
+ICTL_ANDROID_SERIAL=emulator-5554 cargo test -p ictl-android-daemon --test emulator -- --ignored --nocapture --test-threads=1
+```
+
+`eighteen_tools_on_emulator` sends every tool through the control socket and prints each answer with its time, then uninstalls and reinstalls the agent's test APK and waits for the agent again. `mcp_on_emulator` does `iphone_list_elements` and `iphone_tap_element` through `iphone-control mcp --local`. `carries_on_emulator` prints what a held swipe, a tap sequence and Unicode typing did; it locks the screen only with `ICTL_TEST_LOCK=1`, on an emulator without a screen lock (one with a PIN stays locked until someone types it). The tests leave the emulator at the home screen with the agent running.
+
 ## Rules of thumb
 
 - **Pin exact versions** (`=x.y.z`) and keep `Cargo.lock` committed; upgrade dependencies in separate commits ([D9](docs/decisions.md)).
