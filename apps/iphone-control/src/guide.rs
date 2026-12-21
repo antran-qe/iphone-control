@@ -257,20 +257,21 @@ fn set_platform(env: &mut EnvFile, platform: Platform) -> anyhow::Result<bool> {
 }
 
 /// Asks which platform this machine controls (the one in use is the default) and writes the answer. Returns it, and
-/// whether the file changed
-fn platform_step(env: &mut EnvFile, force: bool) -> anyhow::Result<(Platform, bool)> {
-    let current = crate::cli_platform();
-    let in_file = Platform::from_setting(env.get(ictl_daemon::protocol::env::PLATFORM).as_deref()).unwrap_or_default();
-    if in_file == Platform::Android && !force {
-        println!("{}", ictl_l10n::tr!("  Android（已设置）", "  Android (already set)"));
-        return Ok((Platform::Android, false));
-    }
-    let pick = choose(
-        ictl_l10n::tr!("这台机器控制：", "This machine controls:"),
-        &["iPhone / iPad", "Android"],
-        usize::from(current == Platform::Android),
-    )?;
-    let platform = if pick == 1 { Platform::Android } else { Platform::Ios };
+/// whether the file changed. Asked on both platforms, forced or not: the answer is what the rest of the run goes by
+fn platform_step(env: &mut EnvFile) -> anyhow::Result<(Platform, bool)> {
+    platform_step_with(env, crate::cli_platform(), |default| {
+        choose(ictl_l10n::tr!("这台机器控制：", "This machine controls:"), &["iPhone / iPad", "Android"], default)
+    })
+}
+
+/// [`platform_step`] with the question given: it is asked the index of the platform to offer first (0 iOS, 1 Android)
+/// and answers with the one chosen
+fn platform_step_with(
+    env: &mut EnvFile,
+    current: Platform,
+    ask: impl FnOnce(usize) -> anyhow::Result<usize>,
+) -> anyhow::Result<(Platform, bool)> {
+    let platform = if ask(usize::from(current == Platform::Android))? == 1 { Platform::Android } else { Platform::Ios };
     Ok((platform, set_platform(env, platform)?))
 }
 
@@ -280,7 +281,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
 
     heading("设备平台", "Platform");
     // saved with the language and the proxy below: cancelling before then leaves the settings as they were
-    let (platform, mut changed) = platform_step(&mut env, force)?;
+    let (platform, mut changed) = platform_step(&mut env)?;
 
     let mut udid = None;
     for step in full_steps(platform) {
@@ -591,9 +592,17 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
         0
     };
     match what {
-        1 => crate::passcode(&cli.data_dir, &cli.socket, crate::PasscodeAction::Set { device: None }).await,
+        1 => {
+            crate::account::passcode_for_ios(&cli.data_dir, &cli.socket, crate::PasscodeAction::Set { device: None })
+                .await
+        }
         2 => {
-            crate::passcode(&cli.data_dir, &cli.socket, crate::PasscodeAction::Clear { device: None, all: false }).await
+            crate::account::passcode_for_ios(
+                &cli.data_dir,
+                &cli.socket,
+                crate::PasscodeAction::Clear { device: None, all: false },
+            )
+            .await
         }
         _ => Ok(()),
     }
@@ -896,6 +905,47 @@ mod tests {
         let blank = tempfile::tempdir().unwrap();
         env_in(&blank).save().unwrap();
         assert_eq!(std::fs::read(other.path().join("env")).unwrap(), std::fs::read(blank.path().join("env")).unwrap());
+    }
+
+    /// Plain `setup` asks on either platform, with the one in use offered first; the answer is what the rest of the
+    /// run goes by (an Android machine that chooses iPhone gets the iOS steps, passcode included)
+    #[test]
+    fn the_platform_question_is_asked_on_both_platforms_and_its_answer_holds() {
+        const KEY: &str = ictl_daemon::protocol::env::PLATFORM;
+        for (current, offered) in [(Platform::Ios, 0), (Platform::Android, 1)] {
+            for (answer, chosen) in [(0, Platform::Ios), (1, Platform::Android)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut env = env_in(&dir);
+                set_platform(&mut env, current).unwrap();
+                let mut default = None;
+                let (platform, changed) = platform_step_with(&mut env, current, |d| {
+                    default = Some(d);
+                    Ok(answer)
+                })
+                .unwrap();
+                assert_eq!(
+                    (default, platform, changed),
+                    (Some(offered), chosen, chosen != current),
+                    "{current} {answer}"
+                );
+                assert_eq!(env.get(KEY).as_deref(), (chosen == Platform::Android).then_some("android"));
+            }
+        }
+        // Android to iPhone: the steps that follow are the iOS ones, the passcode among them, and the passcode step
+        // is not stopped by the platform the run began with
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = env_in(&dir);
+        set_platform(&mut env, Platform::Android).unwrap();
+        let (platform, _) = platform_step_with(&mut env, Platform::Android, |_| Ok(0)).unwrap();
+        assert!(full_steps(platform).contains(&Step::Passcode));
+        assert!(crate::account::refuse_on_android(Platform::Ios, "passcode").is_ok());
+        let refused = crate::account::refuse_on_android(Platform::Android, "passcode").unwrap_err();
+        assert!(refused.to_string().contains("passcode"), "{refused}");
+        // a question that is cancelled answers nothing and writes nothing
+        let before = env.get(KEY);
+        let cancelled = platform_step_with(&mut env, Platform::Ios, |_| Err(terminal::Cancelled::Escape.into()));
+        assert!(cancelled.unwrap_err().is::<terminal::Cancelled>());
+        assert_eq!(env.get(KEY), before);
     }
 
     /// The iOS setup is what it was after the platform question: the same steps in the same order with the same
