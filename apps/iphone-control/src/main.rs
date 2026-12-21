@@ -529,7 +529,7 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
         Command::Daemon => match Platform::from_setting(env_nonempty(protocol::env::PLATFORM).as_deref()) {
             Ok(Platform::Android) => {
-                let mut cfg = ictl_android_daemon::Config::from_env(&cli.data_dir);
+                let mut cfg = ictl_android_daemon::Config::from_env(&cli.data_dir)?;
                 cfg.socket = cli.socket;
                 ictl_android_daemon::run(cfg).await
             }

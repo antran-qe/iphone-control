@@ -17,6 +17,7 @@ fn config(root: &Path, adb: ictl_android::adb::Adb) -> Config {
         instance: None,
         instance_id: instance::DEFAULT_ID.into(),
         registry: root.join("instances"),
+        anchor: None,
         socket: root.join("ctl.sock"),
         device: None,
         agent_apks: (root.join("server.apk"), root.join("test.apk")),
@@ -217,6 +218,37 @@ async fn restricted_default_instance_needs_selection() {
     assert_eq!(s.device, None);
     assert_eq!(s.devices.len(), 1, "the devices found are still listed");
     assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none());
+    adb.finish().await;
+}
+
+/// R11: a device a named Android instance has (registered, or reserved while it is added) isn't the default
+/// instance's to take by itself, though it is the only one there
+#[tokio::test]
+async fn default_instance_leaves_a_device_reserved_by_a_named_android_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    let android = registry::android_registry_dir(&cfg);
+    std::fs::create_dir_all(&android).unwrap();
+    let named = instance::Registered {
+        name: "x".into(),
+        managed: instance::Managed {
+            socket: tmp.path().join("x.sock"),
+            data_dir: tmp.path().join("x"),
+            udid: "emulator:Pixel_9a".into(),
+            port: 8801,
+            id: "id-x".into(),
+        },
+        settings: vec![],
+    };
+    instance::write_file(&android, "x.env", instance::render(&named).unwrap().as_bytes()).unwrap();
+    assert_eq!(instance::scan(&android).unwrap().reserved_by("emulator:Pixel_9a"), Some("x"));
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!((s.state, s.device), (DeviceState::NeedsSelection, None));
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none(), "not taken");
     adb.finish().await;
 }
 

@@ -132,6 +132,7 @@ fn config(dir: &Path, adb: Adb, device: String) -> Config {
         instance: None,
         instance_id: ictl_protocol::instance::DEFAULT_ID.into(),
         registry: dir.join("instances"),
+        anchor: None,
         socket: dir.join("run").join("ctl.sock"),
         device: Some(device),
         agent_apks: (PathBuf::from(var("ICTL_U2_SERVER_APK")), PathBuf::from(var("ICTL_U2_TEST_APK"))),

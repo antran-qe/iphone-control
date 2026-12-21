@@ -38,6 +38,7 @@ fn config(root: &Path) -> Config {
         instance: None,
         instance_id: instance::DEFAULT_ID.into(),
         registry: root.join("instances"),
+        anchor: None,
         socket: root.join("ctl.sock"),
         device: None,
         agent_apks: (root.join("server.apk"), root.join("test.apk")),

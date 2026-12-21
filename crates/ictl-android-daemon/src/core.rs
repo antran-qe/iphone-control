@@ -207,7 +207,7 @@ impl Daemon {
             id: self.cfg.instance_id.clone(),
             data_dir: self.cfg.data_dir.clone(),
             root: self.cfg.root.clone(),
-            registry: self.cfg.registry.clone(),
+            registry: registry::android_registry_dir(&self.cfg),
             socket: self.cfg.socket.clone(),
             boot_id: self.boot_id.clone(),
             selection_generation: 0,

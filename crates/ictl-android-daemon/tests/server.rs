@@ -24,6 +24,7 @@ fn config(dir: &Path) -> Config {
         instance: None,
         instance_id: ictl_protocol::instance::DEFAULT_ID.into(),
         registry: dir.join("instances"),
+        anchor: None,
         socket: dir.join("run").join("ctl.sock"),
         device: None,
         agent_apks: (dir.join("server.apk"), dir.join("test.apk")),
@@ -91,12 +92,13 @@ async fn daemon_request_returns_snapshot() {
     assert_eq!(s.maintenance, Some(false));
     assert_eq!(s.task_opening, 0);
     assert_eq!(s.state, ictl_protocol::DeviceState::Absent);
+    assert_eq!(s.platform(), ictl_protocol::platform::Platform::Android);
     let id = s.instance.expect("instance identity");
     assert_eq!(id.name, "default");
     assert_eq!(id.id, ictl_protocol::instance::DEFAULT_ID);
     assert_eq!(id.data_dir, d.cfg.data_dir);
     assert_eq!(id.root, d.cfg.root);
-    assert_eq!(id.registry, d.cfg.registry);
+    assert_eq!(id.registry, d.cfg.registry.with_file_name("instances-android"), "the registry of this daemon");
     assert_eq!(id.socket, d.cfg.socket);
     assert!(!id.boot_id.is_empty());
 }
@@ -242,7 +244,7 @@ fn named(dir: &Path, name: &str) -> Config {
     let mut cfg = config(dir);
     cfg.instance = Some(name.into());
     cfg.instance_id = "3f2a".into();
-    cfg.data_dir = cfg.root.join("instances").join(name);
+    cfg.data_dir = cfg.root.join("instances-android").join(name);
     cfg.socket = dir.join("run").join(format!("{name}.sock"));
     cfg.device = Some("emulator:Pixel_9a_automation".into());
     cfg
@@ -320,4 +322,17 @@ async fn an_unreadable_selection_refuses_to_start() {
     let e = tokio::time::timeout(WAIT, run).await.expect("ends at once").unwrap_err().to_string();
     assert!(e.starts_with("The saved device selection ("), "{e}");
     assert!(!cfg.socket.exists(), "not served");
+}
+
+#[tokio::test]
+async fn a_daemon_started_from_another_settings_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.anchor = Some(ictl_protocol::instance::Anchor {
+        registry: dir.path().join("elsewhere/instances"),
+        root: cfg.root.clone(),
+    });
+    let e = refused(cfg.clone()).await;
+    assert!(e.starts_with("The instances are registered in "), "{e}");
+    assert!(!cfg.devices_dir().exists(), "nothing is made before the anchor is checked");
 }
