@@ -276,7 +276,7 @@ mod tests {
     const SCREEN: ScreenSize = ScreenSize { width: 400.0, height: 800.0 };
 
     fn field(text: &str) -> FocusedField {
-        FocusedField { id: "f1".into(), kind: "TextField".into(), text: text.into() }
+        FocusedField { id: "f1".into(), kind: "TextField".into(), text: text.into(), password: false }
     }
 
     #[tokio::test]

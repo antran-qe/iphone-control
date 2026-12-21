@@ -45,6 +45,9 @@ pub struct FocusedField {
     /// What the field holds; empty when it shows its hint. For a password field
     /// (`SecureTextField`) it is the mask the field shows (`•••`), not the password.
     pub text: String,
+    /// The element's `password` flag. A class the kind table doesn't know (a `TextInputEditText`,
+    /// a custom view) gets no `SecureTextField` kind, but still holds a password when it is set.
+    pub password: bool,
 }
 
 /// A device as the Android daemon's tools drive it, on top of [`Surface`].

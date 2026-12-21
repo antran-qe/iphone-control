@@ -354,7 +354,7 @@ impl AndroidOps for AndroidSurface {
             text.clear();
         }
         let kind = tree::field_kind(&class, password).to_string();
-        Ok(Some(FocusedField { id, kind, text }))
+        Ok(Some(FocusedField { id, kind, text, password }))
     }
 
     /// v10.6.6 replaces the text whatever `replace` says, so to add to a field its text is read

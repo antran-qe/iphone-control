@@ -21,7 +21,7 @@ const SENT: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sen
 const READBACK: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sent, stage: FailureStage::Readback });
 
 fn field(kind: &str, text: &str) -> Option<FocusedField> {
-    Some(FocusedField { id: "f1".into(), kind: kind.into(), text: text.into() })
+    Some(FocusedField { id: "f1".into(), kind: kind.into(), text: text.into(), password: kind == "SecureTextField" })
 }
 
 fn type_text(text: &str, submit: bool) -> Request {
@@ -241,7 +241,7 @@ async fn read_once(r: &Rig) -> bool {
 }
 
 fn marker() -> Option<FocusedField> {
-    Some(FocusedField { id: "marker".into(), kind: "TextField".into(), text: String::new() })
+    Some(FocusedField { id: "marker".into(), kind: "TextField".into(), text: String::new(), password: false })
 }
 
 /// Ruling R22: a password field (which reads as its mask) is replaced whole, and never read back
@@ -327,19 +327,13 @@ async fn a_password_is_never_echoed_from_an_agent_error() {
         )
     );
 
-    // the agent took nothing, and `input text` (whose command line holds the password) failed
-    let gone = Failure::action(Delivery::NotSent, FailureStage::Connect, "the agent is gone");
-    let shell =
-        Failure::action(Delivery::Unknown, FailureStage::Reply, "The command `input text 's3cret'` did not complete");
-    let r = rig(device()
-        .with_focused([field("SecureTextField", "")])
-        .fail_op("set_text", gone)
-        .fail_op("input_text_ascii", shell))
-    .await;
+    // the agent took nothing: said without its words, and nothing typed another way
+    let gone = Failure::action(Delivery::NotSent, FailureStage::Connect, ECHOING);
+    let r = rig(device().with_focused([field("SecureTextField", "")]).fail_op("set_text", gone)).await;
     let (message, failure) = error(call(&r, type_text("s3cret", false)).await);
     assert!(!message.contains("s3cret"), "{message}");
-    assert_eq!(failure, landed);
-    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#, r#"input_text_ascii("s3cret")"#]);
+    assert_eq!(failure, Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect }));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#]);
 
     // replacing, the agent took nothing: said without its words
     let gone = Failure::action(Delivery::NotSent, FailureStage::Connect, ECHOING);
@@ -347,6 +341,42 @@ async fn a_password_is_never_echoed_from_an_agent_error() {
     let (message, failure) = error(call(&r, replace("s3cret", false)).await);
     assert!(!message.contains("s3cret"), "{message}");
     assert_eq!(failure, Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect }));
+}
+
+/// Ruling R25: a password never goes through `input text`, whose command line any process on the device can read.
+/// The agent taking nothing is a refusal, nothing typed another way; Return isn't pressed
+#[tokio::test]
+async fn a_password_never_goes_through_input_text() {
+    let gone = || Failure::action(Delivery::NotSent, FailureStage::Connect, "the agent is gone");
+    // a password field, and a field of a class the kind table doesn't know (`TextInputEditText`) whose `password`
+    // flag is set
+    let flagged = Some(FocusedField { id: "f1".into(), kind: "Other".into(), text: String::new(), password: true });
+    for f in [field("SecureTextField", ""), flagged.clone()] {
+        let r = rig(device().with_focused([f.clone()]).fail_op("set_text", gone())).await;
+        let (message, failure) = error(call(&r, type_text("s3cret", true)).await);
+        assert_eq!(
+            (message.as_str(), failure),
+            (
+                "The text couldn't be put into the password field; nothing was typed. Check with a screenshot and try \
+                 again",
+                Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect })
+            ),
+            "{f:?}"
+        );
+        assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#], "{f:?}: no input text, no Return");
+    }
+
+    // the flagged field is a password field: written whole by the agent, not read back
+    let r = rig(device().with_focused([flagged.clone()])).await;
+    let (text, outcome) = done(call(&r, type_text("s3cret", false)).await);
+    assert_eq!(text, format!("Typed 6 characters{UNVERIFIED}"));
+    assert_eq!(outcome.field_verified, Some(false));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#]);
+    // and replaced as one (R22), not refused as "not a text field"
+    let r = rig(device().with_focused([flagged])).await;
+    let (text, _) = done(call(&r, replace("s3cret", false)).await);
+    assert_eq!(text, format!("Replaced the field with 6 characters{UNVERIFIED}"));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", true)"#]);
 }
 
 /// Review D9 #2 (R24): a field that didn't change isn't verified, even when it already ends with the text: the

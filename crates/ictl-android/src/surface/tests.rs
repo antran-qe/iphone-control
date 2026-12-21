@@ -745,13 +745,16 @@ fn field_agent(password: bool, text: &'static str) -> impl Fn(&Seen) -> Answer +
 async fn focused_field_reads_kind_and_text() {
     let dev = FakeDevice::start(upright, field_agent(false, "wi")).await;
     let field = dev.surface().focused_field().await.unwrap().unwrap();
-    assert_eq!(field, FocusedField { id: FIELD_ID.into(), kind: "TextField".into(), text: "wi".into() });
+    assert_eq!(
+        field,
+        FocusedField { id: FIELD_ID.into(), kind: "TextField".into(), text: "wi".into(), password: false }
+    );
     dev.finish().await;
 
     // A password field; an empty field holds no text, not its hint.
     let dev = FakeDevice::start(upright, field_agent(true, "")).await;
     let field = dev.surface().focused_field().await.unwrap().unwrap();
-    assert_eq!((field.kind.as_str(), field.text.as_str()), ("SecureTextField", ""));
+    assert_eq!((field.kind.as_str(), field.text.as_str(), field.password), ("SecureTextField", "", true));
     dev.finish().await;
 
     let dev = FakeDevice::start(upright, |_| {

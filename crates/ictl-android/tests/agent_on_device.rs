@@ -109,7 +109,7 @@ async fn ops_on_emulator() {
         |(first, then)| first.is_some() && first == then,
     )
     .await;
-    let FocusedField { id, kind, text } = field.expect("a focused field after tapping the search bar");
+    let FocusedField { id, kind, text, .. } = field.expect("a focused field after tapping the search bar");
     println!("focused: {kind} holding {text:?}");
     assert_eq!(kind, "TextField");
     assert_eq!(text, "", "the empty field reads as empty, not as its hint");

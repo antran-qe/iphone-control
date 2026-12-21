@@ -1,7 +1,8 @@
 //! Typing and replacing text (spec 5.7): the agent's `setText` on the focused field, which takes any text; the shell's
 //! `input text` (printable ASCII alone) only when the agent took nothing, or no text field has the focus. The field is
 //! read back before Return. The iOS daemon's `tools/input/text.rs`, its words. An input that may have landed is never
-//! sent again, not even the other way.
+//! sent again, not even the other way. A password never goes through `input text` (ruling R25): its command line is
+//! there for any process on the device to read.
 
 use std::time::Duration;
 
@@ -36,8 +37,8 @@ enum Typed {
 
 /// Types `text` into the field that has the focus, after what it holds, then presses Return when `submit`. Through
 /// the agent's `setText` ([`AndroidOps::set_text`]): any text, read back after. `input text` only when the agent
-/// took nothing (`NotSent`) or the focus is on no text field, and only for printable ASCII. An empty password field
-/// is typed into whole (ruling R21: its mask can't be added to), one that holds text is refused; neither is read
+/// took nothing (`NotSent`) or the focus is on no text field, and only for printable ASCII; never for a password
+/// field ([`is_secure`]), which the agent alone writes. An empty password field is typed into whole (ruling R21: its mask can't be added to), one that holds text is refused; neither is read
 /// back. `field_verified`: whether the field was seen to hold the text (`None` for no text). The iOS daemon's
 /// `type_text` and `finish_wda_type`, their words
 pub(crate) async fn type_text(
@@ -58,7 +59,7 @@ pub(crate) async fn type_text(
     }
     let n = text.chars().count();
     *field_verified = (!text.is_empty()).then_some(false);
-    let secure = field.as_ref().is_some_and(|f| f.kind == SECURE);
+    let secure = field.as_ref().is_some_and(is_secure);
     let by_agent = if text.is_empty() { false } else { send_text(dev, field.as_ref(), text).await? };
     let typed = match &field {
         _ if text.is_empty() => Typed::Ok,
@@ -103,11 +104,12 @@ pub(crate) async fn type_text(
 
 /// `text` into `field` (a text field, or `None`: the focus is elsewhere). Through the agent, after what the field
 /// holds; a password field only when empty, in place of it. `input text` when the agent took nothing, or there is no
-/// text field: what may have landed is never sent again. Whether the agent wrote it (`false`: `input text`, at the
-/// cursor). A password field's failure never carries what the agent or the shell said: it may quote the password
+/// text field: what may have landed is never sent again. A password field the agent took nothing for is refused,
+/// nothing typed: never `input text` (R25). Whether the agent wrote it (`false`: `input text`, at the cursor). A
+/// password field's failure never carries what the agent said: it may quote the password
 async fn send_text(dev: &mut Dev, field: Option<&FocusedField>, text: &str) -> Result<bool, Failure> {
     let Some(f) = field else { return type_ascii(dev, text).await.map(|()| false) };
-    let secure = f.kind == SECURE;
+    let secure = is_secure(f);
     if secure && !f.text.is_empty() {
         return Err(Failure::preflight(ictl_l10n::tr!(
             "密码框里已有内容，无法追加；如需重新输入请用 replace",
@@ -116,8 +118,8 @@ async fn send_text(dev: &mut Dev, field: Option<&FocusedField>, text: &str) -> R
     }
     let r = match dev.set_text(&f.id, text, secure).await {
         Ok(()) => return Ok(true),
-        Err(e) if e.action.is_some_and(|a| a.delivery == Delivery::NotSent) => type_ascii(dev, text).await,
         Err(e) if secure => Err(e),
+        Err(e) if e.action.is_some_and(|a| a.delivery == Delivery::NotSent) => type_ascii(dev, text).await,
         Err(e) => Err(may_have_landed(e, |e| {
             ictl_l10n::trf!(
                 "输入文字失败（{e}），文字可能已经输进去了；截图确认，不要直接重试",
@@ -128,9 +130,9 @@ async fn send_text(dev: &mut Dev, field: Option<&FocusedField>, text: &str) -> R
     r.map(|()| false).map_err(|e| if secure { secret_failure(e) } else { e })
 }
 
-/// A password field's failure, without what the agent or the shell said (`Cannot set the element to '…'`, the
-/// `input text` command line), which may quote the password. Its delivery is kept. A refusal before anything was
-/// sent (`Preflight`: not plain ASCII, `%s`) is this crate's own words and is kept as it is
+/// A password field's failure, without what the agent said (`Cannot set the element to '…'`), which may quote the
+/// password. Its delivery is kept. A refusal before anything was sent (`Preflight`) is this crate's own words and is
+/// kept as it is
 fn secret_failure(f: Failure) -> Failure {
     if f.action.is_some_and(|a| a.stage == FailureStage::Preflight) {
         return f;
@@ -173,7 +175,13 @@ fn may_have_landed(f: Failure, words: impl FnOnce(&str) -> String) -> Failure {
 
 /// Whether the agent can write to `f`: a text field, or a password field
 fn is_text_field(f: &FocusedField) -> bool {
-    f.kind == SECURE || REPLACEABLE.contains(&f.kind.as_str())
+    is_secure(f) || REPLACEABLE.contains(&f.kind.as_str())
+}
+
+/// Whether `f` holds a password: its kind says so, or its `password` flag does (a class the kind table doesn't know,
+/// a `TextInputEditText`, has no `SecureTextField` kind)
+fn is_secure(f: &FocusedField) -> bool {
+    f.kind == SECURE || f.password
 }
 
 /// The focused field read back after typing, [`TYPE_READS`] times at most: verified once it holds `text` as added
@@ -261,8 +269,8 @@ pub(crate) async fn replace_text(g: &mut Inner, text: &str, submit: bool) -> Res
     ensure_unlocked(g).await?;
     let dev = device(g)?;
     let field = match dev.focused_field().await.map_err(|f| Failure::preflight(f.message))? {
+        Some(f) if is_secure(&f) => return replace_secure(dev, &f, text, submit).await,
         Some(f) if REPLACEABLE.contains(&f.kind.as_str()) => f,
-        Some(f) if f.kind == SECURE => return replace_secure(dev, &f, text, submit).await,
         Some(f) => {
             return Err(Failure::preflight(ictl_l10n::trf!(
                 "获得焦点的是 {}，不是普通输入框，没有替换",
