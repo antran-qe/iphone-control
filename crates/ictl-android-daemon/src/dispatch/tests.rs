@@ -429,3 +429,63 @@ async fn task_streams_are_not_answered_here() {
     let (message, _) = error(r.call(Request::TaskEvents { id: "x".into() }, CallCtx::default()).await);
     assert_eq!(message, "task_open and task_events are streaming requests: open them with open_task / task_events");
 }
+
+/// A text field that holds `text`
+fn holding(text: &str) -> Option<ictl_android::ops::FocusedField> {
+    Some(ictl_android::ops::FocusedField {
+        id: "f1".into(),
+        kind: "TextField".into(),
+        text: text.into(),
+        password: false,
+    })
+}
+
+/// The task's steps begun, as their events' data
+async fn begun(task: &Task) -> Vec<String> {
+    events(task).await.into_iter().filter(|e| e.starts_with("step: ") && e.contains(r#""status":"running""#)).collect()
+}
+
+/// A typed text is the user's (a password, a code): a step of its own doesn't keep it in the task's log
+#[tokio::test]
+async fn auto_step_does_not_log_typed_text() {
+    let r = rig(device().with_focused([holding(""), holding("s3cret")])).await;
+    let (task, token) = r.open(&[]).await;
+    let req = Request::TypeText { text: "s3cret".into(), submit: false };
+    assert_eq!(text(r.call(req, with_token(&token)).await), "Typed 6 characters");
+    assert_eq!(r.ops().await, [r#"set_text(f1, "s3cret", false)"#], "typed as it is");
+    let all = events(&task).await;
+    assert!(!all.iter().any(|e| e.contains("s3cret")), "{all:?}");
+    let steps = begun(&task).await;
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(steps[0].contains(r#""text":"••••••""#) && steps[0].contains(r#""submit":false"#), "{}", steps[0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn replace_text_is_masked_too() {
+    let r = rig(device().with_focused([holding("old"), holding("s3cret")])).await;
+    let (task, token) = r.open(&[]).await;
+    let req = Request::ReplaceText { text: "s3cret".into(), submit: true };
+    assert_eq!(text(r.call(req, with_token(&token)).await), "Replaced the field with 6 characters and pressed Return");
+    let all = events(&task).await;
+    assert!(!all.iter().any(|e| e.contains("s3cret")), "{all:?}");
+    let steps = begun(&task).await;
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(steps[0].contains(r#""text":"••••••""#) && steps[0].contains(r#""submit":true"#), "{}", steps[0]);
+}
+
+/// A step the MCP server announced is its own (it hides a secret step's text there, #400): the daemon neither adds
+/// one nor changes it
+#[tokio::test]
+async fn announced_steps_are_unaffected() {
+    let r = rig(device().with_focused([holding(""), holding("hello")])).await;
+    let (task, token) = r.open(&[]).await;
+    let args = serde_json::json!({"text": "hello", "submit": false});
+    let announce = Request::TaskStep { tool: "iphone_type_text".into(), args: args.clone(), steer: false };
+    let step: u64 = text(r.call(announce, with_token(&token)).await).trim().parse().expect("a step number");
+    let ctx = CallCtx { task_step: Some(step), ..with_token(&token) };
+    let req = Request::TypeText { text: "hello".into(), submit: false };
+    assert_eq!(text(r.call(req, ctx).await), "Typed 5 characters");
+    let steps = begun(&task).await;
+    assert_eq!(steps.len(), 1, "no step of its own: {steps:?}");
+    assert!(steps[0].contains(&format!(r#""args":{args}"#)), "as announced: {}", steps[0]);
+}

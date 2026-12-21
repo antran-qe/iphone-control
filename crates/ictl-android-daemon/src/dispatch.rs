@@ -4,6 +4,7 @@
 //! connection, the time in the queue, and the tool, with what is remembered of the screen kept or dropped around an
 //! action.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -28,6 +29,21 @@ pub(crate) use lock::{TaskCheck, Waiting, acquire};
 
 /// The caller's going away ([`CallCtx::gone`])
 pub(crate) type Gone = Option<oneshot::Receiver<()>>;
+
+/// What a task's log shows of a text typed or put in a field: the MCP server's mask for a secret step's text
+const HIDDEN: &str = "••••••";
+
+/// What a task's log keeps of `req`, for a step of its own: the text typed or put in a field never (it may be a
+/// password or a code), the rest as it is. A step the MCP server announced is recorded as it sent it
+pub(crate) fn logged_request(req: &Request) -> Cow<'_, Request> {
+    match req {
+        Request::TypeText { submit, .. } => Cow::Owned(Request::TypeText { text: HIDDEN.into(), submit: *submit }),
+        Request::ReplaceText { submit, .. } => {
+            Cow::Owned(Request::ReplaceText { text: HIDDEN.into(), submit: *submit })
+        }
+        _ => Cow::Borrowed(req),
+    }
+}
 
 impl Daemon {
     /// Answers one request. `queued_at`: when it arrived, to drop an action that waited too long
@@ -81,7 +97,7 @@ impl Daemon {
         // an action of the task that no announced step covers is a step of its own
         let auto = match &admission {
             ictl_tasks::Admission::Actor(t) if ctx.task_step.is_none() && req.is_device_action() => {
-                Some((t.clone(), self.tasks.auto_step(t, &req)))
+                Some((t.clone(), self.tasks.auto_step(t, &logged_request(&req))))
             }
             _ => None,
         };

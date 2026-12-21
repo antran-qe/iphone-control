@@ -3,11 +3,13 @@
 //! field read back before Return
 
 use ictl_android::ops::{AndroidOps as _, FocusedField};
+use ictl_behavior::fake::{Method, tree_of};
 use ictl_behavior::{Failure, LockCheck};
 use ictl_protocol::{ActionFailure, Delivery, FailureStage, Outcome, Request, Response};
+use ictl_ui::Tree;
 
 use crate::core::CallCtx;
-use crate::dispatch::tests::{PREFLIGHT, Rig, device, error, rig};
+use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, device, error, rig};
 
 /// The iOS daemon's words (`ictl-daemon/src/tools/input/text.rs` `type_text`, #32)
 const NO_KEYBOARD: &str = "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up";
@@ -17,6 +19,7 @@ const NOT_ASCII: &str =
 const UNVERIFIED: &str = " (field contents could not be verified; inspect the screen)";
 const PASSWORD_HOLDS_TEXT: &str = "The password field already has text and can't be added to; use replace to retype it";
 const ENTER: &str = "key(66)";
+const SECURE: &str = "SecureTextField";
 const SENT: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sent, stage: FailureStage::Send });
 const READBACK: Option<ActionFailure> = Some(ActionFailure { delivery: Delivery::Sent, stage: FailureStage::Readback });
 
@@ -30,6 +33,10 @@ fn type_text(text: &str, submit: bool) -> Request {
 
 fn replace(text: &str, submit: bool) -> Request {
     Request::ReplaceText { text: text.into(), submit }
+}
+
+async fn calls(r: &Rig, method: Method) -> usize {
+    r.d.inner.lock().await.surface().expect("a device").fake().surface().calls(method)
 }
 
 async fn call(r: &Rig, req: Request) -> Response {
@@ -390,4 +397,161 @@ async fn an_unchanged_field_is_not_verified() {
         assert!(message.contains("Return not pressed"), "{message}");
         assert_eq!(r.ops().await, [format!("set_text(f1, {typed:?}, false)")], "no Return");
     }
+}
+
+/// Typing "\n" presses Return, as on iOS (`ictl-daemon/src/tools/input/text.rs`): the text is cut at its newlines,
+/// each piece typed as any text is, Return pressed between two
+#[tokio::test(start_paused = true)]
+async fn newline_in_text_presses_enter_between_parts() {
+    let r = rig(device().with_focused([field("TextView", ""), field("TextView", "a\nb")])).await;
+    let (text, outcome) = done(call(&r, type_text("a\nb", false)).await);
+    assert_eq!((text.as_str(), outcome.field_verified), ("Typed 3 characters", Some(true)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "a", false)"#, ENTER, r#"set_text(f1, "b", false)"#]);
+}
+
+/// A single-line field keeps the text without the newline: unverified, not a mismatch
+#[tokio::test(start_paused = true)]
+async fn trailing_newline_presses_return() {
+    let r = rig(device().with_focused([field("TextField", ""), field("TextField", "hello")])).await;
+    let (text, outcome) = done(call(&r, type_text("hello\n", false)).await);
+    assert_eq!((text, outcome.field_verified), (format!("Typed 6 characters{UNVERIFIED}"), Some(false)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#, ENTER]);
+
+    // nothing but a newline: Return alone, nothing to read back
+    let r = rig(device().with_focused([field("TextField", "wifi")])).await;
+    let (text, outcome) = done(call(&r, type_text("\n", false)).await);
+    assert_eq!((text.as_str(), outcome.field_verified), ("Typed 1 characters", None));
+    assert_eq!(r.ops().await, [ENTER]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn submit_and_a_trailing_newline_press_return_twice() {
+    let r = rig(device().with_focused([field("TextField", ""), field("TextField", "hello")])).await;
+    let (text, _) = done(call(&r, type_text("hello\n", true)).await);
+    assert_eq!(text, format!("Typed 6 characters{UNVERIFIED} and pressed Return"));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "hello", false)"#, ENTER, ENTER]);
+}
+
+/// Never resend: the first piece that fails stops the rest, and none is sent twice. From the second piece on, what
+/// went before was sent; the first keeps its own delivery
+#[tokio::test(start_paused = true)]
+async fn a_failed_part_stops_the_rest_and_is_never_resent() {
+    const CUT_SHORT: &str = "Typed 1 part(s) and pressed Return 1 time(s); the rest was not sent. Check with a \
+                             screenshot and don't repeat";
+    // the first piece goes through `input text` (the agent took nothing), the second's `setText` may have landed
+    let refused = Failure::action(Delivery::NotSent, FailureStage::Connect, "the agent is gone");
+    let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "HTTP 500");
+    let r = rig(device().with_focused([field("TextView", "")]).fail_op("set_text", refused).fail_op("set_text", lost))
+        .await;
+    let (message, failure) = error(call(&r, type_text("a\nb\nc", true)).await);
+    assert_eq!((message.as_str(), failure), (CUT_SHORT, SENT));
+    let ops = r.ops().await;
+    assert_eq!(
+        ops,
+        [r#"set_text(f1, "a", false)"#, r#"input_text_ascii("a")"#, ENTER, r#"set_text(f1, "b", false)"#],
+        "nothing after the failure, nothing again"
+    );
+
+    // the Return between the pieces fails: what was typed is said, nothing more is sent
+    let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "agent went away");
+    let r = rig(device().with_focused([field("TextView", "")]).fail_op("key", lost)).await;
+    let (message, failure) = error(call(&r, type_text("a\nb", true)).await);
+    assert_eq!(
+        (message.as_str(), failure),
+        (
+            "Typed 1 part(s) and pressed Return 0 time(s); the rest was not sent. Check with a screenshot and don't \
+             repeat",
+            SENT
+        )
+    );
+    assert_eq!(r.ops().await, [r#"set_text(f1, "a", false)"#, ENTER]);
+
+    // the first piece fails: its own delivery and words
+    let lost = Failure::action(Delivery::Unknown, FailureStage::Reply, "HTTP 500");
+    let r = rig(device().with_focused([field("TextView", "")]).fail_op("set_text", lost)).await;
+    let (message, failure) = error(call(&r, type_text("a\nb", false)).await);
+    assert_eq!(failure, Some(ActionFailure { delivery: Delivery::Unknown, stage: FailureStage::Reply }));
+    assert!(message.starts_with("Typing the text failed (HTTP 500)"), "{message}");
+    assert_eq!(r.ops().await, [r#"set_text(f1, "a", false)"#]);
+}
+
+#[tokio::test]
+async fn newline_in_a_password_is_refused_before_anything_is_sent() {
+    let flagged = Some(FocusedField { id: "f1".into(), kind: "Other".into(), text: String::new(), password: true });
+    for f in [field("SecureTextField", ""), flagged] {
+        let r = rig(device().with_focused([f.clone()])).await;
+        let (message, failure) = error(call(&r, type_text("s3cret\n", false)).await);
+        assert_eq!(
+            (message.as_str(), failure),
+            ("No \\n in a password field; use submit to press Return", PREFLIGHT),
+            "{f:?}"
+        );
+        assert!(r.ops().await.is_empty(), "{f:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_non_ascii_later_part_on_the_input_text_path_refuses_everything_first() {
+    let r = rig(device().with_focused([None]).with_ime([true])).await;
+    let (message, failure) = error(call(&r, type_text("abc\nchào", true)).await);
+    assert_eq!((message.as_str(), failure), (NOT_ASCII, PREFLIGHT));
+    assert!(r.ops().await.is_empty(), "nothing typed, no Return");
+}
+
+/// A newline put in a single-line field doesn't stay as it is: the field read without its whitespace holds the
+/// text, so it is unverified, not a mismatch
+#[tokio::test(start_paused = true)]
+async fn replace_with_newline_in_a_single_line_field_is_unverified_not_a_mismatch() {
+    let r = rig(device().with_focused([field("TextField", "old"), field("TextField", "a b")])).await;
+    let (text, outcome) = done(call(&r, replace("a\nb", true)).await);
+    assert_eq!(text, format!("Replaced the field with 3 characters{UNVERIFIED} and pressed Return"));
+    assert_eq!((outcome.field_verified, outcome.delivery), (Some(false), Some(Delivery::Sent)));
+    assert_eq!(r.ops().await, [r#"set_text(f1, "a\nb", true)"#, ENTER]);
+
+    // a multi-line field holds it as it is: verified
+    let r = rig(device().with_focused([field("TextView", "old"), field("TextView", "a\nb")])).await;
+    let (text, outcome) = done(call(&r, replace("a\nb", false)).await);
+    assert_eq!((text.as_str(), outcome.field_verified), ("Replaced the field with 3 characters", Some(true)));
+}
+
+/// Ruling R34: no field has the focus, but a password field is on screen: `input text` (whose command line anyone on
+/// the device can read) would put the text wherever the focus is, maybe a password nobody can see typed
+const UNFOCUSED_PASSWORD: &str = "A password field is on screen but has no focus; tap it first, then type";
+
+fn screen_with(kind: &str) -> Tree {
+    tree_of(SCREEN, &[(kind, "Password", (20.0, 300.0, 360.0, 48.0))])
+}
+
+#[tokio::test]
+async fn no_focused_field_with_a_password_field_on_screen_refuses_input_text() {
+    let r =
+        rig(device().with_focused([None]).with_ime([true]).with_surface(|s| s.with_trees([screen_with(SECURE)]))).await;
+    let (message, failure) = error(call(&r, type_text("hello", true)).await);
+    assert_eq!((message.as_str(), failure), (UNFOCUSED_PASSWORD, PREFLIGHT));
+    assert!(r.ops().await.is_empty(), "nothing typed, no Return");
+    assert_eq!(calls(&r, Method::Tree).await, 1, "the screen read once");
+}
+
+/// R23 holds: the keyboard up, no field focused, no password on screen: `input text`
+#[tokio::test]
+async fn no_focused_field_and_no_password_on_screen_still_types_through_input_text() {
+    let r =
+        rig(device().with_focused([None]).with_ime([true]).with_surface(|s| s.with_trees([screen_with("TextField")])))
+            .await;
+    let (text, _) = done(call(&r, type_text("hello", false)).await);
+    assert_eq!(text, format!("Typed 5 characters{UNVERIFIED}"));
+    assert_eq!(r.ops().await, [r#"input_text_ascii("hello")"#]);
+    assert_eq!(calls(&r, Method::Tree).await, 1);
+}
+
+#[tokio::test]
+async fn tree_unreadable_goes_ahead_with_input_text() {
+    let r = rig(device()
+        .with_focused([None])
+        .with_ime([true])
+        .with_surface(|s| s.fail_on(Method::Tree, 1, Failure::msg("UiAutomator2 is gone"))))
+    .await;
+    let (text, _) = done(call(&r, type_text("hello", false)).await);
+    assert_eq!(text, format!("Typed 5 characters{UNVERIFIED}"));
+    assert_eq!(r.ops().await, [r#"input_text_ascii("hello")"#]);
 }
