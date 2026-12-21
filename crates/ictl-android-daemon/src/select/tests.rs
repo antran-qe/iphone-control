@@ -272,6 +272,27 @@ async fn select_pinned_refused_with_ios_wording() {
     s.finish().await;
 }
 
+/// A pinned daemon whose device went away keeps its lease; selecting that device is already done, whatever is saved
+/// (nothing is: a pin isn't written), not a switch that finds its own lease taken
+#[tokio::test]
+async fn pinned_reselects_its_own_offline_device() {
+    let s = setup_with(&["A"], |c| c.device = Some("emulator:A".into())).await;
+    assert_eq!(s.controlled().await.as_deref(), Some("emulator:A"));
+    s.adb.set(vec![]);
+    assert!(s.d.clone().tick().await);
+    assert_eq!(s.controlled().await, None);
+    assert_eq!(s.holder("A").as_deref(), Some("default"), "its lease kept while it is away");
+    let t0 = Instant::now();
+    assert_eq!(
+        text(s.select("emulator:A").await),
+        "Already selected emulator:A (currently offline); it stays selected from now on and will take over once online"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(1), "no wait for its own lease: {:?}", t0.elapsed());
+    assert_eq!(s.holder("A").as_deref(), Some("default"));
+    assert_eq!(s.saved(), None, "a pin isn't written");
+    s.finish().await;
+}
+
 #[tokio::test]
 async fn select_auto_goes_back_unless_restricted() {
     let s = setup(&["A", "B"]).await;

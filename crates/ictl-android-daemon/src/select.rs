@@ -156,7 +156,10 @@ impl Daemon {
                 "Already controlling {label}; it stays selected from now on"
             ));
         }
-        let selected = g.saved.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&target.udid));
+        // the device of this instance: the one saved, or the one pinned (checked above to be the target), which isn't
+        // saved. Its lease held is this instance's own (the iOS daemon's own-holder arm), never a switch
+        let selected = self.cfg.device.is_some()
+            || g.saved.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&target.udid));
         if !online && g.current.is_none() && held && selected {
             return Ok(ictl_l10n::trf!(
                 "已经选定 {label}（当前离线），之后固定控制这台；设备上线后会自动接管",
