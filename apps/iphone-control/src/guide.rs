@@ -174,7 +174,8 @@ enum Item {
     Mcp,
 }
 
-/// The menu of `setup --reconfigure` for `platform`: an Android phone has no Apple ID and no passcode to set
+/// The menu of `setup --reconfigure` for `platform`: an Android phone has no Apple ID and no passcode to set, and
+/// no notifications yet (the Android daemon sends none)
 fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
     let all = (Item::All, ictl_l10n::tr!("全部重新走一遍", "All of it"));
     let language = (Item::Language, ictl_l10n::tr!("语言", "Language"));
@@ -206,7 +207,6 @@ fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
                 Item::Phone,
                 ictl_l10n::tr!("手机（连接、USB 调试、agent 的 APK）", "Phone (connection, USB debugging, agent APKs)"),
             ),
-            notify,
             mcp,
         ],
     }
@@ -385,14 +385,23 @@ async fn already_set_up(cli: &Cli) -> anyhow::Result<()> {
         wait_daemon(&cli.socket, Duration::from_secs(60)).await;
     }
     crate::status(&cli.socket).await?;
-    println!(
-        "\n{}",
-        ictl_l10n::tr!(
+    println!("\n{}", closing_hint(crate::cli_platform()));
+    Ok(())
+}
+
+/// What is shown under the status once set up: where to go next. `doctor` is the iOS checks, refused on Android,
+/// where the status is what there is
+fn closing_hint(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Ios => ictl_l10n::tr!(
             "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure",
             "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
-        )
-    );
-    Ok(())
+        ),
+        Platform::Android => ictl_l10n::tr!(
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure",
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
+        ),
+    }
 }
 
 /// Asks for the language and switches this run to it. Returns whether the file changed
@@ -415,19 +424,7 @@ fn proxy(env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<b
         println!("{}", ictl_l10n::trf!("  已设置：{p}", "  Already set: {p}"));
         return Ok(false);
     }
-    println!(
-        "{}",
-        match platform {
-            Platform::Ios => ictl_l10n::tr!(
-                "下载开发者镜像和 WebDriverAgent、登录 Apple ID、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。",
-                "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
-            ),
-            Platform::Android => ictl_l10n::tr!(
-                "下载 Android agent、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。",
-                "Downloading the Android agent and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
-            ),
-        }
-    );
+    println!("{}", proxy_reason(platform));
     if !ask_yes(ictl_l10n::tr!("要用代理吗？", "Use a proxy?"), current.is_some())? {
         let a = env.set("HTTP_PROXY", None)?;
         return Ok(env.set("HTTPS_PROXY", None)? | a);
@@ -447,6 +444,22 @@ fn proxy(env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<b
     }
     let a = env.set("HTTP_PROXY", Some(&url))?;
     Ok(env.set("HTTPS_PROXY", Some(&url))? | a)
+}
+
+/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android nothing is downloaded for the
+/// phone (the agent's APKs are put in place by hand, `android_setup`) and no notification is sent: what is left is
+/// the program's own update from GitHub
+fn proxy_reason(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Ios => ictl_l10n::tr!(
+            "下载开发者镜像和 WebDriverAgent、登录 Apple ID、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。",
+            "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
+        ),
+        Platform::Android => ictl_l10n::tr!(
+            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。",
+            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+        ),
+    }
 }
 
 async fn wait_daemon(socket: &Path, timeout: Duration) -> bool {
@@ -608,24 +621,12 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
     }
 }
 
-/// Asks for a notification channel. Returns whether the file changed, and the settings to test if there are any
-fn notifications(
-    env: &mut EnvFile,
-    force: bool,
-    platform: Platform,
-) -> anyhow::Result<(bool, Option<ictl_daemon::config::NotifyConfig>)> {
+/// Asks for a notification channel (iOS: the Android daemon sends none). Returns whether the file changed, and the
+/// settings to test if there are any
+fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option<ictl_daemon::config::NotifyConfig>)> {
     let bark = env.get(ictl_daemon::protocol::env::BARK_KEY);
     let tg = env.get(ictl_daemon::protocol::env::TG_BOT_TOKEN).zip(env.get(ictl_daemon::protocol::env::TG_CHAT_ID));
-    println!(
-        "{}",
-        match platform {
-            Platform::Ios => ictl_l10n::tr!(
-                "  重签失败、Apple ID 会话过期、手机离线、重启后要输密码时推送提醒。",
-                "  Alerts when re-signing fails, the Apple ID session expires, the phone goes offline or needs its passcode after a restart."
-            ),
-            Platform::Android => ictl_l10n::tr!("  手机离线时推送提醒。", "  Alerts when the phone goes offline."),
-        }
-    );
+    println!("{}", notify_intro(Platform::Ios));
     if !force && (bark.is_some() || tg.is_some()) {
         println!("{}", ictl_l10n::tr!("  已配置", "  Already configured"));
         return Ok((false, None));
@@ -706,8 +707,29 @@ fn notifications(
     ))
 }
 
+/// What the notifications are for, on `platform`. The Android daemon sends none yet (ruling R16): the step is
+/// skipped there, with this line
+fn notify_intro(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Ios => ictl_l10n::tr!(
+            "  重签失败、Apple ID 会话过期、手机离线、重启后要输密码时推送提醒。",
+            "  Alerts when re-signing fails, the Apple ID session expires, the phone goes offline or needs its passcode after a restart."
+        ),
+        Platform::Android => ictl_l10n::tr!(
+            "  Android 手机还不会推送离线提醒：这一步跳过。",
+            "  Offline alerts aren't sent for Android phones yet: this step is skipped."
+        ),
+    }
+}
+
+/// The notification step: on Android, one line saying it is skipped ([`notify_intro`]); on iOS a channel asked for
+/// ([`notifications`]), the daemon restarted when it changed, and a test sent
 async fn notify_step(cli: &Cli, env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<()> {
-    let (changed, test) = notifications(env, force, platform)?;
+    if platform == Platform::Android {
+        println!("{}", notify_intro(platform));
+        return Ok(());
+    }
+    let (changed, test) = notifications(env, force)?;
     if changed {
         env.save()?;
         daemon(cli, true, platform).await?;
@@ -1022,7 +1044,7 @@ mod tests {
         let items = reconfigure_items(Platform::Android);
         assert_eq!(
             items.iter().map(|(item, _)| *item).collect::<Vec<_>>(),
-            [Item::All, Item::Language, Item::Proxy, Item::Service, Item::Phone, Item::Notify, Item::Mcp]
+            [Item::All, Item::Language, Item::Proxy, Item::Service, Item::Phone, Item::Mcp]
         );
         for lang in [Lang::En, Lang::Zh] {
             ictl_l10n::with_lang(lang, || {
@@ -1037,6 +1059,84 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no
+    /// notification channel to pick and no Bark "iPhone app"; the proxy is for what goes out on Android (the
+    /// program's updates, nothing downloaded for the phone); and the hint once set up points to `status`, since
+    /// `doctor` is refused on Android
+    #[test]
+    fn android_setup_text_promises_only_what_android_does() {
+        for lang in [Lang::En, Lang::Zh] {
+            ictl_l10n::with_lang(lang, || {
+                let notify = notify_intro(Platform::Android);
+                let proxy = proxy_reason(Platform::Android);
+                let hint = closing_hint(Platform::Android);
+                for text in [notify, proxy, hint] {
+                    for word in ["Bark", "iPhone", "Android agent", "doctor"] {
+                        assert!(!text.contains(word), "{lang:?} {word}: {text}");
+                    }
+                }
+                assert!(!proxy.contains("notification") && !proxy.contains("通知"), "{proxy}");
+                assert!(proxy.contains("iphone-control update"), "{proxy}");
+                assert!(hint.contains("iphone-control status"), "{hint}");
+            });
+        }
+        let en = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::En, || f(Platform::Android));
+        assert_eq!(en(notify_intro), "  Offline alerts aren't sent for Android phones yet: this step is skipped.");
+        assert_eq!(
+            en(proxy_reason),
+            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+        );
+        assert_eq!(
+            en(closing_hint),
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
+        );
+        let zh = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::Zh, || f(Platform::Android));
+        assert_eq!(zh(notify_intro), "  Android 手机还不会推送离线提醒：这一步跳过。");
+        assert_eq!(
+            zh(proxy_reason),
+            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。"
+        );
+        assert_eq!(
+            zh(closing_hint),
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure"
+        );
+        // nothing to set up again either
+        assert!(!reconfigure_items(Platform::Android).iter().any(|(item, _)| *item == Item::Notify));
+        for text in [en(notify_intro), en(proxy_reason), en(closing_hint)] {
+            assert!(
+                !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || "（），：；。".contains(c)),
+                "{text}"
+            );
+        }
+    }
+
+    /// The iOS setup's words are what they were
+    #[test]
+    fn ios_setup_text_is_unchanged() {
+        let ios = |lang, f: fn(Platform) -> &'static str| ictl_l10n::with_lang(lang, || f(Platform::Ios));
+        assert_eq!(
+            ios(Lang::En, notify_intro),
+            "  Alerts when re-signing fails, the Apple ID session expires, the phone goes offline or needs its passcode after a restart."
+        );
+        assert_eq!(ios(Lang::Zh, notify_intro), "  重签失败、Apple ID 会话过期、手机离线、重启后要输密码时推送提醒。");
+        assert_eq!(
+            ios(Lang::En, proxy_reason),
+            "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
+        );
+        assert_eq!(
+            ios(Lang::Zh, proxy_reason),
+            "下载开发者镜像和 WebDriverAgent、登录 Apple ID、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。"
+        );
+        assert_eq!(
+            ios(Lang::En, closing_hint),
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
+        );
+        assert_eq!(
+            ios(Lang::Zh, closing_hint),
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure"
+        );
     }
 
     #[test]
