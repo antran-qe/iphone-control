@@ -152,6 +152,16 @@ class DeviceTests(unittest.TestCase):
         missing = "No elements with text found\nNote: system overlays (alerts/banners) could not be read in full"
         self.assertEqual(dev.spotlight_queries(missing), [])
 
+    def test_jpeg_parts_counts_the_pictures_of_a_stream(self):
+        jpeg = b"\xff\xd8\xff\xe0JFIF\xff\xd9"
+        head = b"--ictl\r\nContent-Type: image/jpeg\r\n\r\n"
+        self.assertEqual(dev.jpeg_parts(b""), 0)
+        self.assertEqual(dev.jpeg_parts(head), 0, "a part's header with nothing after it is no picture yet")
+        self.assertEqual(dev.jpeg_parts(head + jpeg + b"\r\n" + head[2:]), 1)
+        self.assertEqual(dev.jpeg_parts(head + jpeg + b"\r\n" + head + jpeg + b"\r\n" + head), 2)
+        with_length = b"--ictl\r\nContent-Type: image/jpeg\r\nContent-Length: 9\r\n\r\n" + jpeg
+        self.assertEqual(dev.jpeg_parts(with_length), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

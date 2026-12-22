@@ -29,6 +29,10 @@ Scenarios (the numbers are regression cases):
            afterwards stays in front (#157); takes about 2 minutes (it waits for the session to close)
   url      a link opened right after its app was terminated opens (#131; in Safari natively, in the default browser
            through WDA); text on the web page can be waited for (#133)
+  viewer   the control page of an Android phone (--platform android, ICTL_VIEWER and ICTL_VIEWER_TOKEN): /api/info
+           names the platform and the display and says no live touch, /stream carries the agent's pictures while the
+           screen moves, a tap through POST /api/tap on the picture's display selects the Clock tab, and one on
+           another display (or none) is refused and touches nothing
   lock     the lock button locks within seconds, again and again (#59, #102, #105), including when the native HID
            session is closed (#331); the next action unlocks first and says so (#144); a tap right after unlocking
            isn't swallowed (#127)
@@ -45,20 +49,26 @@ Spotlight (`typing`, `editing`). `menu` and `idle` are iOS only and print SKIP; 
 On Android `lock` is only for a device without a screen lock: the Android daemon doesn't type passcodes, and one
 with a PIN stays locked until someone types it. `url` opens https://example.com in the default browser.
 
-Environment: MCP_CMD, MCP_URL, SHOTS_DIR as for run.py. Exit code 1 if any check failed. Paste the output
+Environment: MCP_CMD, MCP_URL, SHOTS_DIR as for run.py; ICTL_VIEWER (the control page, e.g. http://127.0.0.1:8200) and
+ICTL_VIEWER_TOKEN (its login token) for `viewer`, which prints SKIP without ICTL_VIEWER. Exit code 1 if any check failed. Paste the output
 into the pull request (CONTRIBUTING.md, "Required tests").
 """
 
 import argparse
 import asyncio
 import base64
+import http.client
 import json
 import re
 import os
 import shlex
+import socket
 import sys
 import time
 import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from mcp.client.stdio import StdioServerParameters
 
@@ -697,9 +707,158 @@ async def lock(p: Phone):
                 check(c, f"#331 phone unlocks cleanly after cold-HID lock ({took:.1f}s of {dt:.1f}s)", not err and 0 < took < 30, text.splitlines()[0])
 
 
+# ---- viewer (Android): the control page over HTTP, as the browser and a program reach it
+
+VIEWER = os.environ.get("ICTL_VIEWER", "").rstrip("/")
+# what is said to a tap measured on a display other than the phone's now, in either language: the viewer's "Display
+# changed. Refresh the viewer…" (no `view` sent) or the daemon's "The display changed or its geometry is unavailable…"
+DISPLAY_CHANGED = ["画面已变化", "Display changed", "display changed"]
+
+
+def viewer_headers(extra: dict | None = None) -> dict:
+    headers = {"Origin": VIEWER, **(extra or {})}
+    if os.environ.get("ICTL_VIEWER_TOKEN"):
+        headers["Authorization"] = "Bearer " + os.environ["ICTL_VIEWER_TOKEN"]
+    return headers
+
+
+def viewer_http(method: str, path: str, body: dict | None = None, device: str = "") -> tuple[int, str]:
+    """One request to the control page: (status, body). The device header is what the page sends with an action"""
+    headers = viewer_headers({"X-Ictl-Device": device} if device else None)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(VIEWER + path, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+
+
+def viewer_stream(path: str, seconds: float) -> tuple[int, bytes]:
+    """Reads the control page's picture stream for `seconds`: (status, what arrived, chunking removed). The viewer
+    only sends a picture that differs from the one before, so the screen has to move while this reads"""
+    u = urllib.parse.urlsplit(VIEWER)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=10)
+    try:
+        conn.request("GET", path, headers=viewer_headers())
+        r = conn.getresponse()
+        got, end = b"", time.time() + seconds
+        while time.time() < end:
+            try:
+                chunk = r.read1(262144)
+            except (socket.timeout, TimeoutError):
+                continue
+            if not chunk:
+                break
+            got += chunk
+        return r.status, got
+    finally:
+        conn.close()
+
+
+async def viewer_picture(p: Phone, c: str, udid: str, tabs: list[dev.Element]):
+    """/stream carries the agent's pictures. The viewer drops a picture equal to the one before, so the screen has to
+    move while it is read: Clock's stopwatch started (its time changes at every frame) and stopped again; a phone
+    whose Clock has no stopwatch gets Settings scrolled instead"""
+    path = f"/stream?udid={urllib.parse.quote(udid)}"
+    reader = None
+    stopwatch = next((t for t in tabs if t.name == "tab_menu_stopwatch"), None)
+    if stopwatch:
+        await p.call("iphone_tap", {"x": stopwatch.x, "y": stopwatch.y})
+        _, text, _, _ = await p.call("iphone_list_elements")
+        button = next((e for e in dev.elements(text) if e.name == "start_stop_button"), None)
+        if button:
+            await p.call("iphone_tap", {"x": button.x, "y": button.y})
+            try:
+                reader = asyncio.create_task(asyncio.to_thread(viewer_stream, path, 3.0))
+                status, got = await reader
+            finally:
+                await p.call("iphone_tap", {"x": button.x, "y": button.y})
+                await p.call("iphone_tap_element", {"text": "Reset"})
+    if not reader:
+        # (ended first: Settings left on its search page has nothing to scroll)
+        await p.call("iphone_terminate_app", {"app": p.pf.settings})
+        await p.ok(c, "iphone_launch_app", {"app": p.pf.settings})
+        reader = asyncio.create_task(asyncio.to_thread(viewer_stream, path, 3.0))
+        down = True
+        while not reader.done():
+            a, b = (0.75, 0.3) if down else (0.3, 0.75)
+            cx = round(p.d.w / 2)
+            await p.call("iphone_swipe", {"from_x": cx, "from_y": round(p.d.h * a), "to_x": cx, "to_y": round(p.d.h * b)})
+            down = not down
+        status, got = await reader
+        await p.ok(c, "iphone_launch_app", {"app": p.pf.clock})
+    parts = dev.jpeg_parts(got)
+    check(c, f"/stream carries at least 5 JPEG parts in 3 s ({parts})", status == 200 and parts >= 5,
+          f"{status}, {len(got)} bytes: {got[:160]!r}")
+
+
+async def viewer(p: Phone):
+    """The control page of an Android phone: its info, its picture, a tap through it, a refused one"""
+    c = "viewer"
+    if p.pf.name != "android":
+        print(f"SKIP [{c}] on {p.pf.name}: the Android control page", flush=True)
+        return
+    if not VIEWER:
+        print(f"SKIP [{c}] on {p.pf.name}: set ICTL_VIEWER (and ICTL_VIEWER_TOKEN)", flush=True)
+        return
+    status, text = await asyncio.to_thread(viewer_http, "GET", "/api/info")
+    try:
+        info = json.loads(text)
+    except ValueError:
+        info = {}
+    display = (info.get("display") or {}).get("id") or ""
+    check(c, "/api/info names the Android platform and the display, and says no live touch",
+          status == 200 and info.get("platform") == "android" and bool(display) and info.get("live_touch") is False
+          and info.get("device_video") is False, f"{status} {short(text, 300)}")
+    udid = info.get("udid") or p.d.udid
+    if not display:
+        return
+
+    await p.ok(c, "iphone_launch_app", {"app": p.pf.clock})
+    tabs = await p.clock_tabs(c)
+    if not tabs:
+        return
+    was = next(t for t in tabs if t.value == "1")
+    target = next(t for t in tabs if t.value != "1")
+    try:
+        await viewer_picture(p, c, udid, tabs)
+        await p.ok(c, "iphone_tap_element", {"text": was.label})
+        # a tap through the page lands like one through MCP: on the Clock tab in the middle of its cell
+        status, text = await asyncio.to_thread(
+            viewer_http, "POST", "/api/tap", {"x": target.x, "y": target.y, "view": display}, udid)
+        ok = status == 200 and '"ok":true' in text.replace(" ", "")
+        check(c, f"POST /api/tap on the picture's display is accepted ({short(target.label)})", ok, f"{status} {text}")
+        now = []
+        for _ in range(6):
+            await asyncio.sleep(0.5)
+            now = await p.clock_tabs(c)
+            if any(t.label == target.label and t.value == "1" for t in now):
+                break
+        check(c, "…and that Clock tab is the selected one", any(t.label == target.label and t.value == "1" for t in now),
+              ", ".join(f"{t.label}={t.value}" for t in now))
+
+        # the same tap on the old tab, measured on another display (and on none): refused, and the tab stays
+        for what, body in (("another display", {"x": was.x, "y": was.y, "view": display + "x"}),
+                           ("no display", {"x": was.x, "y": was.y})):
+            status, text = await asyncio.to_thread(viewer_http, "POST", "/api/tap", body, udid)
+            check(c, f"POST /api/tap measured on {what} is refused as a changed display",
+                  '"ok":false' in text.replace(" ", "") and says(text, DISPLAY_CHANGED),
+                  f"{status} {text}")
+        now = await p.clock_tabs(c)
+        check(c, "…and touched nothing: the tab is still the selected one",
+              any(t.label == target.label and t.value == "1" for t in now), ", ".join(f"{t.label}={t.value}" for t in now))
+    finally:
+        await p.ok(c, "iphone_tap_element", {"text": was.label})
+        await p.home(c)
+
+
 SCENARIOS = {
     "tools": tools, "typing": typing, "editing": editing, "fresh": fresh, "batch": batch,
-    "delivery": delivery, "collect": collect, "menu": menu, "idle": idle, "url": url, "lock": lock
+    "delivery": delivery, "collect": collect, "menu": menu, "idle": idle, "url": url, "viewer": viewer, "lock": lock
 }
 OPT_IN = {"lock": "--lock", "url": "--url"}
 
