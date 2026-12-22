@@ -14,6 +14,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ictl_android::adb::{Adb, AdbTarget, ShellChild};
@@ -27,6 +28,7 @@ use tokio::task::JoinHandle;
 
 use crate::core::{Current, Daemon, Inner};
 use crate::dev::Dev;
+use crate::mjpeg::MjpegRoute;
 
 /// How often the supervision round runs, as the iOS daemon's (`ictl-daemon/src/core.rs` `TICK`); adb's device
 /// tracking wakes it sooner
@@ -207,12 +209,23 @@ pub(crate) fn real_launch() -> Launch {
     Arc::new(|adb, target, apks| Box::pin(bring_up(adb, target, apks)))
 }
 
+/// Numbers the agents brought up by this process ([`Agent::id`])
+static AGENTS: AtomicU64 = AtomicU64::new(0);
+
 /// The agent running on the device controlled
 pub(crate) struct Agent {
     conn: Conn,
+    /// Which agent this is: another every time one is brought up, on the same connection too
+    id: u64,
     surface: Dev,
     /// Reads the agent's shell until it ends (`am instrument` says why in its last lines)
     drain: JoinHandle<()>,
+}
+
+impl Agent {
+    fn new(conn: Conn, surface: Dev, drain: JoinHandle<()>) -> Self {
+        Self { conn, id: AGENTS.fetch_add(1, Ordering::Relaxed), surface, drain }
+    }
 }
 
 impl Drop for Agent {
@@ -254,7 +267,7 @@ impl Supervisor {
     /// For tests: `surface` as the agent running on `conn`, ready
     #[cfg(test)]
     pub(crate) fn install(&mut self, conn: Conn, surface: Dev) {
-        self.running = Some(Agent { conn, surface, drain: tokio::spawn(async {}) });
+        self.running = Some(Agent::new(conn, surface, tokio::spawn(async {})));
     }
 }
 
@@ -265,6 +278,15 @@ impl Inner {
         use ictl_android::ops::AndroidOps;
         let conn = Conn::of(self.current.as_ref()?);
         self.agent.running.as_ref().filter(|a| a.conn == conn).map(|a| a.surface.geometry())
+    }
+
+    /// Where the control page's picture comes from: the agent on the device controlled now, as [`Self::display`] has
+    /// it. Another agent (started again, on the same connection too) is another route
+    pub(crate) fn mjpeg_route(&self) -> Option<MjpegRoute> {
+        let current = self.current.as_ref()?;
+        let conn = Conn::of(current);
+        let agent = self.agent.running.as_ref().filter(|a| a.conn == conn)?;
+        Some(MjpegRoute { udid: current.info.udid.clone(), target: conn.target(), agent: agent.id })
     }
 
     /// The surface of the agent on the device controlled now. `None` without one, or when it was made for another
@@ -371,7 +393,7 @@ impl Daemon {
                     // checked now rather than at the next round
                     wake.notify_one();
                 });
-                g.agent.running = Some(Agent { conn: conn.clone(), surface: Dev::Agent(surface), drain });
+                g.agent.running = Some(Agent::new(conn.clone(), Dev::Agent(surface), drain));
                 g.agent.machine.started();
                 g.state = DeviceState::Ready;
                 true

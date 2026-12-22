@@ -16,7 +16,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::devices::{ADB_TIMEOUT, within};
-use crate::{CallCtx, Config, Daemon, core, dispatch, registry};
+use crate::{CallCtx, Config, Daemon, core, dispatch, mjpeg, registry};
 
 /// The longest request line (a normal one is under 1 KB; typed text too)
 const MAX_REQUEST_LINE: u64 = 1024 * 1024;
@@ -380,6 +380,14 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream, shutdow
                     .await;
                     return;
                 }
+                // the agent's picture, the same way: a page watching for hours doesn't keep an update waiting. Served
+                // before `handle`, as the iOS daemon serves it: no device lock, no task admission (an AI task's request
+                // is refused there)
+                (Ok((Request::MjpegStream, _, ctx, lang)), Ok(lease)) => {
+                    drop(lease);
+                    ictl_l10n::scope(lang, mjpeg::stream(&daemon, reader, w, ctx.expect_udid, ctx.task)).await;
+                    return;
+                }
                 (Ok((req, false, ctx, lang)), Ok(_lease)) => {
                     ictl_l10n::scope(lang, daemon.handle(req, queued_at, ctx)).await
                 }
@@ -704,5 +712,64 @@ mod tests {
         watcher.abort();
         let _ = watcher.await;
         silent.finish().await;
+    }
+
+    /// An adb server whose `tcp:7810` (the agent's picture) answers its `GET /` with the head of the picture and then
+    /// holds the stream (a still screen between two frames) until the daemon lets go of it
+    async fn picture_adb() -> (Adb, JoinHandle<()>) {
+        async fn request(s: &mut tokio::net::TcpStream) -> String {
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).await.unwrap();
+            let mut body = vec![0u8; usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap()];
+            s.read_exact(&mut body).await.unwrap();
+            String::from_utf8(body).unwrap()
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let adb = Adb::new(listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            assert_eq!(request(&mut s).await, "host:transport-id:1");
+            s.write_all(b"OKAY").await.unwrap();
+            assert_eq!(request(&mut s).await, "tcp:7810");
+            s.write_all(b"OKAY").await.unwrap();
+            let mut get = vec![0u8; b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".len()];
+            s.read_exact(&mut get).await.unwrap();
+            s.write_all(b"HTTP/1.0 200 OK\r\n").await.unwrap();
+            let _ = s.read_to_end(&mut Vec::new()).await;
+        });
+        (adb, task)
+    }
+
+    /// One request line on a connection of its own, served as the daemon serves one; the line answered
+    async fn ask(d: &Arc<Daemon>, line: &str) -> (BufReader<tokio::net::UnixStream>, String) {
+        let (mut ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(serve_conn(d.clone(), theirs, CancellationToken::new()));
+        ours.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+        let mut ours = BufReader::new(ours);
+        let mut answer = String::new();
+        tokio::time::timeout(Duration::from_secs(1), ours.read_line(&mut answer)).await.expect("answered").unwrap();
+        (ours, answer)
+    }
+
+    /// The picture is relayed without the device lock: a request that takes it is answered meanwhile, at once
+    #[tokio::test]
+    async fn a_stream_holds_no_device_lock() {
+        use crate::dispatch::tests as rigs;
+        let (adb, agent) = picture_adb().await;
+        let r = rigs::rig_on(Some(adb), Some(rigs::device()), ictl_protocol::DeviceState::Ready).await;
+        let (mut stream, answer) = ask(&r.d, r#"{"op":"mjpeg_stream","lang":"en"}"#).await;
+        assert_eq!(answer, "{\"kind\":\"text\",\"text\":\"streaming\"}\n");
+        let mut head = [0u8; 17];
+        tokio::time::timeout(Duration::from_secs(1), stream.read_exact(&mut head)).await.unwrap().unwrap();
+        assert_eq!(&head, b"HTTP/1.0 200 OK\r\n");
+        assert!(r.d.inner.try_lock().is_ok(), "the device lock is free while the picture streams");
+        let (_, status) = ask(&r.d, r#"{"op":"status","lang":"en"}"#).await;
+        match serde_json::from_str::<Response>(&status).unwrap() {
+            Response::Text { text, .. } => assert!(text.starts_with("Daemon: "), "{text}"),
+            other => panic!("not answered: {other:?}"),
+        }
+        // the page gone, the agent's side is let go of
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(2), agent).await.expect("the picture's stream closed").unwrap();
     }
 }

@@ -58,8 +58,17 @@ pub(crate) struct Rig {
 }
 
 pub(crate) async fn rig_with(fake: Option<FakeDevice>, state: DeviceState) -> Rig {
+    rig_on(None, fake, state).await
+}
+
+/// [`rig_with`], its adb server `adb` when given (a closed port otherwise)
+pub(crate) async fn rig_on(adb: Option<ictl_android::adb::Adb>, fake: Option<FakeDevice>, state: DeviceState) -> Rig {
     let tmp = tempfile::tempdir().unwrap();
-    let d = Daemon::new(config(tmp.path()));
+    let mut cfg = config(tmp.path());
+    if let Some(adb) = adb {
+        cfg.adb = adb;
+    }
+    let d = Daemon::new(cfg);
     {
         let mut g = d.inner.lock().await;
         let id = DeviceId::parse(EMULATOR).unwrap();
@@ -220,11 +229,15 @@ async fn ios_only_request_says_not_on_android() {
     let (message, failure) = error(r.call(Request::Resign { force: true }, CallCtx::default()).await);
     assert_eq!(message, "Not available on Android (resign)");
     assert_eq!(failure, PREFLIGHT);
-    for req in [Request::Doctor, Request::WifiList, Request::ScreenStream, Request::UnlockReset] {
+    let touch = Request::Touch { phase: ictl_protocol::TouchPhase::Down, x: 1.0, y: 2.0 };
+    for req in [Request::Doctor, Request::WifiList, Request::ScreenStream, Request::UnlockReset, touch] {
         let (message, failure) = error(r.call(req, CallCtx::default()).await);
         assert!(message.starts_with("Not available on Android ("), "{message}");
         assert_eq!(failure, PREFLIGHT);
     }
+    // the agent's picture is: the connection serves it before any request is handled (`crate::mjpeg`)
+    let (message, _) = error(r.call(Request::MjpegStream, CallCtx::default()).await);
+    assert_eq!(message, "This request isn't answered here");
 }
 
 #[tokio::test]

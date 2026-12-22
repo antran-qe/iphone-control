@@ -13,6 +13,7 @@ mod dispatch;
 #[cfg(test)]
 mod fake_adb;
 pub mod lease;
+mod mjpeg;
 pub mod registry;
 mod scope;
 mod select;
