@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ictl_android::adb::AdbTarget;
 use ictl_android::identity::DeviceId;
 use ictl_protocol::{Data, DeviceState, Link, Request, Response, StatusData, instance};
 
@@ -17,6 +18,7 @@ fn config(root: &Path, adb: ictl_android::adb::Adb) -> Config {
         instance: None,
         instance_id: instance::DEFAULT_ID.into(),
         registry: root.join("instances"),
+        anchor: None,
         socket: root.join("ctl.sock"),
         device: None,
         agent_apks: (root.join("server.apk"), root.join("test.apk")),
@@ -217,6 +219,115 @@ async fn restricted_default_instance_needs_selection() {
     assert_eq!(s.device, None);
     assert_eq!(s.devices.len(), 1, "the devices found are still listed");
     assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none());
+    adb.finish().await;
+}
+
+/// R11: a device a named Android instance has (registered, or reserved while it is added) isn't the default
+/// instance's to take by itself, though it is the only one there
+#[tokio::test]
+async fn default_instance_leaves_a_device_reserved_by_a_named_android_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    let android = registry::android_registry_dir(&cfg);
+    std::fs::create_dir_all(&android).unwrap();
+    let named = instance::Registered {
+        name: "x".into(),
+        managed: instance::Managed {
+            socket: tmp.path().join("x.sock"),
+            data_dir: tmp.path().join("x"),
+            udid: "emulator:Pixel_9a".into(),
+            port: 8801,
+            id: "id-x".into(),
+        },
+        settings: vec![],
+    };
+    instance::write_file(&android, "x.env", instance::render(&named).unwrap().as_bytes()).unwrap();
+    assert_eq!(instance::scan(&android).unwrap().reserved_by("emulator:Pixel_9a"), Some("x"));
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!((s.state, s.device), (DeviceState::NeedsSelection, None));
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none(), "not taken");
+    adb.finish().await;
+}
+
+/// The named Android instance `x`, registered for `udid` beside the default instance of `cfg`
+fn register_x(cfg: &Config, udid: &str) {
+    let android = registry::android_registry_dir(cfg);
+    std::fs::create_dir_all(&android).unwrap();
+    let root = cfg.data_dir.parent().unwrap();
+    let named = instance::Registered {
+        name: "x".into(),
+        managed: instance::Managed {
+            socket: root.join("x.sock"),
+            data_dir: root.join("x"),
+            udid: udid.into(),
+            port: 8801,
+            id: "id-x".into(),
+        },
+        settings: vec![],
+    };
+    instance::write_file(&android, "x.env", instance::render(&named).unwrap().as_bytes()).unwrap();
+}
+
+/// C1: the default instance doesn't select a device a named Android instance has, by its id or its name, with the
+/// iOS daemon's words (`may_take`); nothing is written and its lease isn't taken. A registry that can't be read
+/// refuses as well
+#[tokio::test]
+async fn default_instance_refuses_to_select_a_device_reserved_by_a_named_android_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    register_x(&cfg, "emulator:Pixel_9a");
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    let select = |device: &str| {
+        let req = Request::SelectDevice { device: device.into(), source: Some("cli".into()) };
+        ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(req, std::time::Instant::now(), CallCtx::default()))
+    };
+    for q in ["emulator:Pixel_9a", "Pixel_9a"] {
+        assert_eq!(
+            crate::dispatch::tests::error(select(q).await).0,
+            "This device is registered to the instance x; the default instance can't control it",
+            "{q}"
+        );
+    }
+    // ahead, offline, a device an instance is being added for (`instance add` under way): the same
+    let p = instance::Pending { name: "y".into(), udid: "emulator:Gone".into(), port: 8802, started: 0 };
+    let android = registry::android_registry_dir(&d.cfg);
+    instance::write_file(&android, "y.pending", serde_json::to_string(&p).unwrap().as_bytes()).unwrap();
+    assert_eq!(
+        crate::dispatch::tests::error(select("emulator:Gone").await).0,
+        "This device is registered to the instance y; the default instance can't control it"
+    );
+    assert_eq!(state::Saved::load_checked(&d.cfg.state_file()).unwrap().selected, None, "nothing written");
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none(), "not taken");
+    assert_eq!(d.snapshot().state, DeviceState::NeedsSelection);
+    // a registry that can't be read: no switch
+    std::fs::write(android.join("z.env"), "not a registration").unwrap();
+    let e = crate::dispatch::tests::error(select("emulator:Other").await).0;
+    assert!(e.starts_with("The instance registry can't be read (") && e.ends_with("; not switched"), "{e}");
+    adb.finish().await;
+}
+
+/// C1: a selection saved before the device was given to a named instance (or by an older version) doesn't make the
+/// default instance control it: it needs another selection
+#[tokio::test]
+async fn a_saved_selection_of_a_reserved_device_is_not_controlled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    Saved { selected: Some("emulator:Pixel_9a".into()) }.save(&cfg.state_file()).unwrap();
+    register_x(&cfg, "emulator:Pixel_9a");
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!((s.state, s.device), (DeviceState::NeedsSelection, None));
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none(), "not taken");
     adb.finish().await;
 }
 
@@ -431,10 +542,10 @@ async fn a_start_ended_for_a_device_gone_is_dropped() {
     let gate = Arc::new(Notify::new());
     let launch: supervise::Launch = Arc::new({
         let gate = gate.clone();
-        move |_, serial, _| {
+        move |_, target: AdbTarget, _| {
             let gate = gate.clone();
             Box::pin(async move {
-                if serial == "emulator-5554" {
+                if target.serial() == "emulator-5554" {
                     gate.notified().await;
                     return Err("A's agent".to_string());
                 }
@@ -453,6 +564,63 @@ async fn a_start_ended_for_a_device_gone_is_dropped() {
     let s = d.snapshot();
     assert_eq!(s.device.unwrap().udid, "emulator:B");
     assert_eq!(s.state, DeviceState::WdaStarting { last_error: None });
+    adb.finish().await;
+}
+
+/// The agent is started on the device's adb transport, and its properties were read there: an emulator started again
+/// on the same port has the same serial, and gets nothing meant for the one before
+#[tokio::test]
+async fn the_agent_is_started_on_the_devices_transport_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 7)]).await;
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let launch: supervise::Launch = Arc::new({
+        let targets = targets.clone();
+        move |_, target: AdbTarget, _| {
+            targets.lock().unwrap().push(target);
+            Box::pin(std::future::pending())
+        }
+    });
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [AdbTarget::Transport { id: 7, serial: "emulator-5554".into() }]);
+    assert_eq!(adb.transports(), ["host:transport-id:7"], "the properties, read on the transport");
+    adb.finish().await;
+}
+
+/// Install and uninstall reach the device controlled through adb alone ([`Remote`]), by its transport id. Once the
+/// emulator is started again on the same port (the same serial, transport 2 after 1), what is meant for the device of
+/// before is refused, nothing sent, and never sent by the serial to the device there now
+#[tokio::test]
+async fn remote_install_uses_the_transport_id() {
+    use crate::tools::apps::Remote;
+    use ictl_protocol::{ActionFailure, Delivery, FailureStage};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    let conn = Conn::of(d.inner.lock().await.current.as_ref().unwrap());
+    let remote = Remote::adb(adb.adb(), &conn);
+    let apk = tmp.path().join("app.apk");
+    std::fs::write(&apk, b"not an apk").unwrap();
+
+    // the fake refuses `sync:`, so the push fails and the clean-up after it runs; then a shell of uninstall's
+    let read = adb.transports().len();
+    remote.install(&apk).await.unwrap_err();
+    remote.shell("pm list packages", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(adb.transports()[read..], ["host:transport-id:1"; 3]);
+    assert_eq!(adb.shells(), ["rm -f '/data/local/tmp/ictl-app.apk'", "pm list packages"]);
+
+    adb.set(vec![emulator("emulator-5554", "Pixel_9a", 2)]);
+    let read = adb.transports().len();
+    let install = remote.install(&apk).await.unwrap_err();
+    assert!(install.message.contains("device 'emulator-5554' not found"), "{}", install.message);
+    let shell = remote.shell("pm uninstall com.example.app", Duration::from_secs(5)).await.unwrap_err();
+    assert!(shell.message.contains("device 'emulator-5554' not found"), "{}", shell.message);
+    assert_eq!(shell.action, Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect }));
+    assert_eq!(adb.shells().len(), 2, "nothing ran on the device there now: {:?}", adb.shells());
+    assert!(adb.transports()[read..].iter().all(|t| t == "host:transport-id:1"), "{:?}", adb.transports());
     adb.finish().await;
 }
 

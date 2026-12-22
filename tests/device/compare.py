@@ -11,6 +11,14 @@ part 2): those are marked SLOWER and need a reason in the pull request. Exit cod
 two runs didn't do the same steps. No dependencies beyond the standard library.
 
 失败步骤、空轮次、各轮步骤不一致的输入直接返回 1，不把失败的快速返回或丢弃不完整轮次当作性能提升。
+
+    python tests/device/compare.py --targets android android.json            # one run against the spec's targets
+    python tests/device/compare.py --targets android --strict android.json   # exit 1 when a step is OVER
+
+`--targets android` checks each step's median in one `run.py --json` file against the Android design's targets
+(docs/superpowers/specs/2026-12-19-android-support-design.md, section 8, on an emulator): a tap with then=elements
+1.5 s, a screenshot 0.8 s, iphone_list_elements 1.0 s. Each step with a target is printed OK or OVER; the others are
+left out. Exit code 0 unless --strict and a step is OVER (or the file can't be used).
 """
 
 import json
@@ -39,7 +47,47 @@ def slower(base: float, new: float) -> bool:
     return d > 0.5 or (d > 0.1 and new > base * 1.2)
 
 
+# the Android design's latency targets on an emulator (spec section 8): (what, seconds, does a step count)
+TARGETS = {
+    "android": [
+        ("tap + then=elements", 1.5,
+         lambda tool, args: tool in ("iphone_tap", "iphone_tap_element") and args.get("then") == "elements"),
+        ("screenshot", 0.8, lambda tool, args: tool == "iphone_screenshot"),
+        ("list_elements", 1.0, lambda tool, args: tool == "iphone_list_elements"),
+    ],
+}
+
+
+def targets(argv: list[str]) -> int:
+    """`--targets NAME [--strict] FILE`: each step of FILE that has a target, OK or OVER"""
+    strict = "--strict" in argv
+    rest = [a for a in argv if a != "--strict"]
+    if len(rest) != 3 or rest[0] != "--targets" or rest[1] not in TARGETS:
+        print(__doc__)
+        return 2
+    try:
+        device, steps, times, n, _, _ = medians(rest[2])
+    except (OSError, ValueError) as e:
+        print(f"比较不可用：{e}")
+        return 1
+    print(f"targets: {rest[1]}  {rest[2]}  {device}  ({n} runs, medians)")
+    print(f"{'step':<44} {'median':>7} {'target':>7}")
+    over = 0
+    for (tool, args), t in zip(steps, times):
+        target = next((s for what, s, counts in TARGETS[rest[1]] if counts(tool, json.loads(args))), None)
+        if target is None:
+            continue
+        mark = "OVER" if t > target else "OK"
+        over += mark == "OVER"
+        name = f"{tool} {args}"
+        print(f"{name[:43]:<44} {t:7.2f} {target:7.1f}  {mark}")
+    print(f"--- {over} over target" + (" (--strict: failed)" if strict and over else ""))
+    return 1 if strict and over else 0
+
+
 def main() -> int:
+    if "--targets" in sys.argv[1:]:
+        return targets(sys.argv[1:])
     if len(sys.argv) != 3:
         print(__doc__)
         return 2

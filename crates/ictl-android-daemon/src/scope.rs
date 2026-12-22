@@ -2,7 +2,11 @@
 //! `scope_gate`, `front_app` and `scope_recheck`, `ictl-daemon/src/core/dispatch.rs`; the rules are `ictl_tasks`').
 //!
 //! The launcher and SystemUI are in every scoped task's scope, as the iOS home screen (`SpringBoard`) is: getting
-//! back from elsewhere, the notification shade and the lock screen are no other app.
+//! back from elsewhere, the notification shade and the lock screen are no other app. A system dialog in front (a
+//! permission prompt) counts as SystemUI's, as SpringBoard's alerts on iOS ([`Daemon::front_app`]).
+//!
+//! A link is about the app that opens it on this phone (ruling R16, [`tools::apps::url_handler`]): `ictl_tasks`'
+//! own words for a link are Safari's, an iOS app.
 
 use std::sync::Arc;
 
@@ -13,8 +17,9 @@ use ictl_tasks::{Admission, Check, Target, Task, scope_check};
 use tokio::sync::MutexGuard;
 
 use crate::core::{Daemon, Inner};
-use crate::dispatch::{Gone, Waiting, acquire};
+use crate::dispatch::{Gone, Waiting, acquire, failure_response};
 use crate::tools;
+use crate::tools::alert::{dialog_owner, system_dialog_up};
 
 /// The notification shade, the lock screen and the bars
 pub(crate) const SYSTEM_UI: &str = "com.android.systemui";
@@ -93,7 +98,11 @@ impl Daemon {
             Check::Always { action, detail } => Target::Always { action, detail },
             _ if !task.scoped() => return Ok(Gated::default()),
             Check::AlwaysWhenScoped { action, detail } => Target::AlwaysWhenScoped { action, detail },
-            Check::Url(u) => Target::Url(u),
+            Check::Url(u) => {
+                let mut g = self.lock_counted(gone, endpoint).await?;
+                // the phone can't be asked: said so, nobody is asked about a link that can't be opened anyway
+                url_target(tools::apps::url_handler(&mut g, &u).await.map_err(failure_response)?, &u)
+            }
             // web pages are iOS's alone (refused before here)
             Check::Page => return Ok(Gated::default()),
             Check::Launch(app) => {
@@ -120,9 +129,13 @@ impl Daemon {
         Ok(g)
     }
 
-    /// The app in front ([`Surface::foreground`]; `""` when the device doesn't say), for a scoped task's check.
-    /// `Err`: why it can't be told, and so nothing is done
+    /// The app in front ([`Surface::foreground`]; `""` when the device doesn't say), for a scoped task's check. A
+    /// system dialog ([`system_dialog_up`]: a permission prompt) is [`SYSTEM_UI`], in every task's scope as
+    /// SpringBoard's alerts are on iOS; the permission controller's own pages (Settings › Permissions) are its app,
+    /// and so is a dialog package's window whose tree can't be read (asked about). `Err`: why it can't be told, and so
+    /// nothing is done
     async fn front_app(&self, g: &mut Inner) -> Result<String, Response> {
+        let profile = tools::profile(g);
         // can't tell which app is in front: a scoped task doesn't act blind
         let unknown = |why: String| {
             Response::error(ictl_l10n::trf!(
@@ -133,10 +146,18 @@ impl Daemon {
         let Some(dev) = g.surface() else {
             return Err(unknown(ictl_l10n::tr!("UiAutomator2 代理不可用", "UiAutomator2 agent unavailable").into()));
         };
-        match dev.foreground().await {
-            Ok(app) => Ok(app.unwrap_or_default()),
-            Err(e) => Err(unknown(e.message)),
+        let owner = match dev.foreground().await {
+            Ok(app) => app.unwrap_or_default(),
+            Err(e) => return Err(unknown(e.message)),
+        };
+        // the tree is read only when a dialog package has the focus; SystemUI is in the scope already
+        if owner != SYSTEM_UI
+            && dialog_owner(profile, &owner)
+            && dev.tree().await.is_ok_and(|t| system_dialog_up(profile, &owner, &t))
+        {
+            return Ok(SYSTEM_UI.to_owned());
         }
+        Ok(owner)
     }
 
     /// A scoped task's action on the app in front, checked again once it holds the device lock: the app may have
@@ -155,6 +176,19 @@ impl Daemon {
         }
         let app = self.front_app(g).await?;
         recheck_front(t, &app, unknown_approved)
+    }
+}
+
+/// What a scoped task's link touches (ruling R16): the app that opens it ([`tools::apps::url_handler`]), as a launch
+/// of that app (in the scope: not asked; approved: it joins the scope). Not known (no app, or the system's chooser):
+/// asked every time, and nothing joins the scope
+fn url_target(handler: Option<String>, url: &str) -> Target {
+    match handler {
+        Some(pkg) => Target::Launch(pkg),
+        None => Target::AlwaysWhenScoped {
+            action: ictl_l10n::tr!("打开链接", "Open a link").into(),
+            detail: format!("{url}\n{}", ictl_l10n::tr!("不知道会由哪个 App 打开", "Which app opens it isn't known")),
+        },
     }
 }
 

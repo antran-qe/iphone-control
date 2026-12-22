@@ -14,7 +14,7 @@
 //! screen (a tree or a screenshot), and a gesture after a read of the screen in another rotation
 //! is refused, nothing sent, until the screen is looked at again.
 
-use crate::adb::{Adb, AdbError, ShellOutput, sh_quote};
+use crate::adb::{Adb, AdbError, AdbTarget, ShellOutput, sh_quote};
 use crate::display::{self, Display};
 use crate::oem::{self, OemProfile};
 use crate::ops::{self, AndroidOps, FocusedField};
@@ -49,7 +49,9 @@ const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct AndroidSurface {
     adb: Adb,
-    serial: String,
+    /// The device, by adb's transport id when adb gave one: every connection of the surface and its
+    /// agent client goes there, so a serial reused by another device is never reached.
+    target: AdbTarget,
     client: U2Client,
     /// The display of the latest read: what a tap or swipe is converted to px with.
     display: Display,
@@ -68,19 +70,20 @@ impl AndroidSurface {
     /// Read the device (its properties, display, keyboard and maker profile) and open a session
     /// with the agent. The agent must already answer: starting it is the caller's
     /// ([`crate::agent::start`], [`crate::agent::wait_ready`]).
-    pub async fn connect(adb: Adb, serial: String) -> Result<AndroidSurface, String> {
-        let props = adb.getprops(&serial).await.map_err(|e| {
+    pub async fn connect(adb: Adb, target: AdbTarget) -> Result<AndroidSurface, String> {
+        let props = adb.getprops(&target).await.map_err(|e| {
+            let serial = target.serial();
             ictl_l10n::trf!("读不到 {serial} 的系统属性：{e}", "Cannot read the system properties of {serial}: {e}")
         })?;
         let profile = oem::detect(&props);
-        let display = read_display(&adb, &serial).await?;
-        let ime = read_ime(&adb, &serial).await?;
-        let client = U2Client::new(adb.clone(), serial.clone());
+        let display = read_display(&adb, &target).await?;
+        let ime = read_ime(&adb, &target).await?;
+        let client = U2Client::new(adb.clone(), target.clone());
         client
             .new_session()
             .await
             .map_err(|e| ictl_l10n::trf!("打不开 UiAutomator2 会话：{e}", "Cannot open a UiAutomator2 session: {e}"))?;
-        Ok(AndroidSurface { adb, serial, client, display, view_rotation: None, ime, profile, props })
+        Ok(AndroidSurface { adb, target, client, display, view_rotation: None, ime, profile, props })
     }
 
     /// Whether the agent works ([`crate::agent::alive`]), checked through this surface's own
@@ -110,7 +113,7 @@ impl AndroidSurface {
         let fail = |e: &dyn std::fmt::Display| {
             Failure::msg(ictl_l10n::trf!("读不到窗口状态：{e}", "Cannot read the window state: {e}"))
         };
-        let out = self.adb.shell(&self.serial, WINDOW_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
+        let out = self.adb.shell(&self.target, WINDOW_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
         if out.code != 0 {
             return Err(fail(&format!("`{WINDOW_CMD}` exited with {}", out.code)));
         }
@@ -136,12 +139,12 @@ impl AndroidSurface {
     }
 }
 
-/// The display of `serial` now: size, density and rotation. A rotation that cannot be read is an
+/// The display of `target` now: size, density and rotation. A rotation that cannot be read is an
 /// error, never taken as upright: display 0's logical display info is `null` for a moment before
 /// the window manager sets it, and a tap converted with a guessed rotation would land elsewhere.
-pub async fn read_display(adb: &Adb, serial: &str) -> Result<Display, String> {
+pub async fn read_display(adb: &Adb, target: impl Into<AdbTarget>) -> Result<Display, String> {
     let out = adb
-        .shell(serial, GEOMETRY_CMD, SHELL_TIMEOUT)
+        .shell(target, GEOMETRY_CMD, SHELL_TIMEOUT)
         .await
         .map_err(|e| ictl_l10n::trf!("读不到屏幕状态：{e}", "Cannot read the screen state: {e}"))?;
     let text = out.text();
@@ -159,11 +162,11 @@ pub async fn read_display(adb: &Adb, serial: &str) -> Result<Display, String> {
 
 /// The package of the current input method; `None` when none is set. A `settings` that fails is
 /// an error, not "no input method": the keyboard would then be taken for an overlay.
-async fn read_ime(adb: &Adb, serial: &str) -> Result<Option<String>, String> {
+async fn read_ime(adb: &Adb, target: &AdbTarget) -> Result<Option<String>, String> {
     let fail = |e: &dyn std::fmt::Display| {
         ictl_l10n::trf!("读不到当前输入法：{e}", "Cannot read the current input method: {e}")
     };
-    let out = adb.shell(serial, IME_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
+    let out = adb.shell(target, IME_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
     if out.code != 0 {
         return Err(fail(&format!("`{IME_CMD}` exited with {}", out.code)));
     }
@@ -220,13 +223,13 @@ fn to_ms(secs: f64) -> Result<u64, Failure> {
 
 impl Surface for AndroidSurface {
     async fn screen(&mut self) -> Result<ScreenSize, Failure> {
-        self.display = read_display(&self.adb, &self.serial).await.map_err(Failure::preflight)?;
+        self.display = read_display(&self.adb, &self.target).await.map_err(Failure::preflight)?;
         Ok(self.display.screen())
     }
 
     /// The tree and the display are read side by side, and the tree mapped with that display.
     async fn tree(&mut self) -> Result<Tree, Failure> {
-        let (xml, display) = tokio::join!(self.client.source(SOURCE_TIMEOUT), read_display(&self.adb, &self.serial));
+        let (xml, display) = tokio::join!(self.client.source(SOURCE_TIMEOUT), read_display(&self.adb, &self.target));
         let xml = xml.map_err(Failure::msg)?;
         self.display = display.map_err(Failure::msg)?;
         let ctx = MapCtx {
@@ -393,7 +396,7 @@ impl AndroidOps for AndroidSurface {
         let cmd = format!("input text {}", sh_quote(&text.replace(' ', "%s")));
         let chars = u32::try_from(text.len()).unwrap_or(u32::MAX);
         let timeout = SHELL_TIMEOUT.saturating_add(INPUT_TEXT_PER_CHAR.saturating_mul(chars));
-        let out = self.adb.shell(&self.serial, &cmd, timeout).await.map_err(|e| shell_failure("input text", e))?;
+        let out = self.adb.shell(&self.target, &cmd, timeout).await.map_err(|e| shell_failure("input text", e))?;
         if out.code != 0 {
             return Err(Failure::action(
                 Delivery::Unknown,
@@ -413,7 +416,7 @@ impl AndroidOps for AndroidSurface {
         let fail = |e: &dyn std::fmt::Display| {
             Failure::msg(ictl_l10n::trf!("读不到键盘状态：{e}", "Cannot read the keyboard state: {e}"))
         };
-        let out = self.adb.shell(&self.serial, IME_SHOWN_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
+        let out = self.adb.shell(&self.target, IME_SHOWN_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
         if out.code != 0 {
             return Err(fail(&format!("`{IME_SHOWN_CMD}` exited with {}", out.code)));
         }
@@ -421,12 +424,12 @@ impl AndroidOps for AndroidSurface {
     }
 
     async fn shell(&mut self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
-        self.adb.shell(&self.serial, cmd, timeout).await.map_err(|e| shell_failure(cmd, e))
+        self.adb.shell(&self.target, cmd, timeout).await.map_err(|e| shell_failure(cmd, e))
     }
 
     /// `pm`'s refusal is passed on in its own words ([`Adb::install`]).
     async fn install(&mut self, apk: &Path) -> Result<(), Failure> {
-        self.adb.install(&self.serial, apk).await.map_err(|e| match e {
+        self.adb.install(&self.target, apk).await.map_err(|e| match e {
             AdbError::Failed(text) => Failure::msg(text),
             other => Failure::msg(other),
         })

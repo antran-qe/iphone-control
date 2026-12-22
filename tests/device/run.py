@@ -5,6 +5,7 @@ it with its wall time, and save screenshots.
     python tests/device/run.py                      # default steps (harmless: Home, Clock tabs, Spotlight search)
     python tests/device/run.py '[["iphone_status", {}], ["sleep", 1], ["iphone_screenshot", {}]]'
     python tests/device/run.py --repeat 5 --json new.json     # timings to compare: see compare.py
+    python tests/device/run.py --platform android              # an Android device (or ICTL_PLATFORM=android)
 
 The MCP server command comes from MCP_CMD (default: `iphone-control mcp`; for a build of your branch use its
 full path, e.g. `target/release/iphone-control mcp`). With MCP_URL set it connects there over HTTP instead (the
@@ -18,6 +19,10 @@ instances run side by side, see instances.py).
 The default steps check what they get, not only that no tool failed: the tab they tap becomes the selected one, the
 screen is reported as changed, a screenshot has the screen's size, the text typed into Spotlight shows up. They
 work on any screen size and in any language of the phone or of the tools' answers (device.py).
+
+With `--platform android` (the daemon is `ICTL_PLATFORM=android iphone-control daemon`) the default steps are
+Android's: Clock's tabs, the screenshots, then Settings' own search field instead of Spotlight (the element whose
+label or id says "search"), and the launcher in front at the end. Apps are package ids (device.PLATFORMS).
 
 Your own steps are a JSON list. A step is `[tool, arguments]`, or `[tool, arguments, expect]` to check its answer
 (`has`, `lacks`, `error`, `max_s`, `image`: see `judge` in device.py); without `expect` a step only has to succeed.
@@ -58,14 +63,16 @@ async def connect(params: StdioServerParameters):
 class Runner:
     """Calls tools, prints each answer and keeps what a comparison needs"""
 
-    def __init__(self, session: ClientSession, shots: str):
+    def __init__(self, session: ClientSession, shots: str, pf: dev.Platform = dev.PLATFORMS["ios"]):
         self.session = session
+        self.pf = pf
         self.shots = shots
         self.calls = self.failed = self.images = 0
         self.records: list[dict] = []
         self.quiet = False
         self.sizes: list[tuple[int, int] | None] = []  # the pictures in the last answer
-        self.last_status = ""  # 保留准备阶段的原始状态，避免把未取得尺寸的默认值误认为设备返回了 0×0。
+        self.last_status = ""
+        self.last_error = False  # whether the last answer was an error  # 保留准备阶段的原始状态，避免把未取得尺寸的默认值误认为设备返回了 0×0。
 
     def fail(self, name: str, why: str):
         """A check the step's own expectations don't cover"""
@@ -96,6 +103,7 @@ class Runner:
                 out.append(c.text)
         text = "\n".join(o for o in out if not o.startswith("<image "))
         self.sizes = sizes
+        self.last_error = bool(res.is_error)
         wrong = dev.judge(expect, text, bool(res.is_error), dt, sizes)
         if self.quiet:
             if wrong:
@@ -118,7 +126,7 @@ class Runner:
         """Which device, without printing or counting it as steps. None of these unlock or touch the phone"""
         self.quiet = True
         try:
-            d = dev.Device()
+            d = dev.Device(platform=self.pf.name)
             status = await self.step("iphone_status")
             self.last_status = status
             d.model, d.ios, d.udid = dev.controlled(await self.step("iphone_list_devices"), status)
@@ -174,12 +182,67 @@ async def default_steps(r: Runner, d: dev.Device):
     await r.step("iphone_status", has=[dev.SPRINGBOARD])
 
 
+async def android_steps(r: Runner, d: dev.Device):
+    """Android's default steps, harmless like iOS's. Only texts read from the device are asserted, and "search" in
+    the search field's label or id: the phone's language may be any"""
+    pf = r.pf
+    await r.step("iphone_status")
+    await r.step("iphone_tap_element", {"text": "不存在的按钮xyz"}, has=[dev.NOT_FOUND])
+    await r.step("iphone_press_button", {"button": "home"})
+    await r.step("iphone_launch_app", {"app": pf.clock}, has=[pf.clock])
+    listed = await r.step("iphone_list_elements", {"limit": 40})
+    tabs = dev.clock_tabs(listed, pf)
+    if len(tabs) < 2:
+        r.fail("iphone_list_elements", "Clock's tab bar isn't among the first 40 elements")
+    else:
+        # Clock's selected tab can't be tapped and reads as a StaticText: no then_filter, the tab is found by its
+        # label and value whatever its kind
+        was = next(t for t in tabs if t.value == "1")
+        other = next(t for t in tabs if t.value != "1")
+        for tab in (other, was):
+            text = await r.step("iphone_tap_element", {"text": tab.label, "then": "elements"},
+                                lacks=[dev.NOT_FOUND, dev.UNCHANGED])
+            if not dev.is_selected(text.split("---")[-1], tab.label):
+                r.fail("iphone_tap_element", f"{tab.label!r} isn't the selected tab after the tap")
+    await r.step("iphone_screenshot", image=[d.w, d.h])
+    await r.step("iphone_screenshot", {"x": 0, "y": 0, "width": d.w, "height": 60})
+    got = r.sizes[0] if r.sizes else None
+    if not got or abs(got[0] / got[1] - d.w / 60) > 0.03 * d.w / 60 or got[0] < d.w:
+        r.fail("iphone_screenshot", f"the strip's picture is {got}: not an enlarged {d.w:g}x60")
+    await r.step("iphone_press_button", {"button": "home"})
+
+    async def call(name: str, args: dict) -> tuple[bool, str]:
+        text = await r.step(name, args)
+        return r.last_error, text
+
+    # Settings in front, then its search tapped; nothing is typed unless both held (device.open_settings_search)
+    if why := await dev.open_settings_search(call, pf):
+        r.fail("Settings' search", f"{why}: nothing typed")
+        return
+    await r.step("iphone_type_text", {"text": "wifi"}, lacks=[dev.NO_KEYBOARD])
+    field = await r.step("iphone_list_elements", {"filter": pf.search_kind})
+    if dev.spotlight_queries(field) != ["wifi"]:
+        r.fail("iphone_list_elements", f"Settings' search field doesn't hold 'wifi': {dev.spotlight_queries(field)!r}")
+    # the search's results. Not `wait_for wifi`: a field's own text never counts as shown (ictl-ui's
+    # find_shown_matching, as on iOS), and the results name Wi-Fi in the phone's language ("Wi-Fi", "WLAN"); the
+    # search page has no scroll area until they come
+    await r.step("iphone_wait_for", {"text": "", "kind": "ScrollView", "timeout": 5}, has=[dev.APPEARED])
+    await r.step("iphone_screenshot", image=[d.w, d.h])
+    # empty the field and leave the search page (Back), so that the next run starts from Settings' own page again
+    await r.step("iphone_type_text", {"text": "", "replace": True})
+    await r.step("iphone_press_button", {"button": "back"})
+    await r.step("iphone_press_button", {"button": "home"})
+    await r.step("iphone_status", has=[list(pf.home)])
+
+
 async def main() -> int:
     ap = argparse.ArgumentParser(description="Real-device regression runner (see the top of this file)")
     ap.add_argument("steps", nargs="?", help="steps as a JSON list; the default steps if left out")
     ap.add_argument("--repeat", type=int, default=1, metavar="N", help="run the steps N times (timings: the median counts)")
     ap.add_argument("--json", metavar="FILE", help="write the device and every step's time to FILE, for compare.py")
+    dev.platform_arg(ap)
     a = ap.parse_args()
+    pf = dev.platform_from(a.platform)
     steps = json.loads(a.steps) if a.steps else None
     cmd = shlex.split(os.environ.get("MCP_CMD", "iphone-control mcp"))
     shots = os.environ.get("SHOTS_DIR", "shots")
@@ -192,7 +255,7 @@ async def main() -> int:
     blocked = False
     async with connect(params) as session:
         await session.initialize()
-        r = Runner(session, shots)
+        r = Runner(session, shots, pf)
         try:
             d = await r.look()
         except Exception as e:  # noqa: BLE001 - whatever went wrong, there is no device to test
@@ -216,6 +279,8 @@ async def main() -> int:
                             await asyncio.sleep(float(args))
                         else:
                             await r.step(name, args, **(expect[0] if expect else {}))
+                elif pf.name == "android":
+                    await android_steps(r, d)
                 else:
                     await default_steps(r, d)
                 runs.append(r.records)

@@ -17,6 +17,10 @@ Install the program, plug in the phone, run `iphone-control` and follow the guid
 Don't run two copies of iphone-control, or other usbmuxd-based tools (go-ios, pymobiledevice3, …), against the same phone.
 :::
 
+::: tip Android
+A real Android phone or an emulator works too, through adb and the UiAutomator2 agent: run `iphone-control setup` and choose Android (or start the daemon with `ICTL_PLATFORM=android`). You need `adb` on the host and USB debugging on the phone; nothing is signed and no Apple ID is involved. Install is the same as below; `setup` says where the agent's two APK files go and where to download them (it doesn't download them). The rest of this page is about iPhone and iPad. More devices at once: [Instances](./instances#android).
+:::
+
 ## 1. Install {#install}
 
 Pick one method and install as your regular user (never run `iphone-control` as root or with `sudo`):

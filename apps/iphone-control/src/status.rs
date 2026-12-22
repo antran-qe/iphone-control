@@ -5,39 +5,70 @@ use std::time::Duration;
 
 use anyhow::bail;
 
+use ictl_daemon::Snapshot;
+use ictl_daemon::protocol::platform::Platform;
+
 use crate::client::snapshot;
 
 pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
-    let s = snapshot(socket).await?;
-    println!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state_describe()));
+    print!("{}", render(snapshot(socket).await?));
+    Ok(())
+}
+
+/// What `status` prints, the platform the daemon reports (`DaemonSnapshot::platform`) deciding which lines it has
+fn render(s: Snapshot) -> String {
+    let mut out = String::new();
+    macro_rules! say {
+        ($($arg:tt)*) => {{
+            out.push_str(&format!($($arg)*));
+            out.push('\n');
+        }};
+    }
+    let android = s.platform() == Platform::Android;
+    say!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state_describe()));
     if let Some(d) = &s.device {
-        println!(
+        // Android's model is in `product_type`, as an iPhone's is
+        say!(
             "{}",
-            ictl_l10n::trf!(
-                "手机      {} {} iOS {}",
-                "Phone     {} {} iOS {}",
-                d.udid,
-                d.product_type,
-                d.product_version
-            )
+            if android {
+                ictl_l10n::trf!(
+                    "手机      {} {} Android {}",
+                    "Phone     {} {} Android {}",
+                    d.udid,
+                    d.product_type,
+                    d.product_version
+                )
+            } else {
+                ictl_l10n::trf!(
+                    "手机      {} {} iOS {}",
+                    "Phone     {} {} iOS {}",
+                    d.udid,
+                    d.product_type,
+                    d.product_version
+                )
+            }
         );
     }
     let current = s.device.as_ref().map(|d| d.udid.as_str());
     if let Some(target) = s.handoff {
-        println!("{}", ictl_l10n::trf!("连接      正在换到 {target}", "Link      Switching to {target}"));
+        say!("{}", ictl_l10n::trf!("连接      正在换到 {target}", "Link      Switching to {target}"));
     } else if let Some(link) = s.link {
         let links = current.and_then(|udid| s.links.get(udid)).map(Vec::as_slice).unwrap_or_default();
-        println!("{}", ictl_l10n::trf!("连接      {}", "Link      {}", ictl_daemon::devices::link_label(link, links)));
+        say!("{}", ictl_l10n::trf!("连接      {}", "Link      {}", ictl_daemon::devices::link_label(link, links)));
     }
     if let Some(issue) = &s.connection_issue {
-        println!("{}", ictl_l10n::trf!("连接诊断  {issue}", "Link issue  {issue}"));
+        say!("{}", ictl_l10n::trf!("连接诊断  {issue}", "Link issue  {issue}"));
     }
     let others: Vec<String> = s
         .devices
         .iter()
         .filter(|d| Some(d.udid.as_str()) != current)
         .map(|d| {
-            let label = ictl_daemon::core::device_label(d);
+            let label = if android {
+                ictl_android_daemon::devices::device_label(d)
+            } else {
+                ictl_daemon::core::device_label(d)
+            };
             match s.elsewhere.get(&d.udid) {
                 Some(e) => ictl_l10n::trf!("{label}（{}）", "{label} ({})", e.describe()),
                 None => label,
@@ -62,14 +93,13 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
                 "Also on   {others} (switch with iphone-control select)"
             )
         };
-        println!("{line}");
+        say!("{line}");
     }
     match (&s.pinned, s.pinned_by_env) {
-        (Some(p), true) => println!(
-            "{}",
-            ictl_l10n::trf!("选设备    IPHONE_UDID 固定为 {p}", "Device    pinned by IPHONE_UDID to {p}")
-        ),
-        (Some(p), false) if s.no_switch => println!(
+        (Some(p), true) => {
+            say!("{}", ictl_l10n::trf!("选设备    IPHONE_UDID 固定为 {p}", "Device    pinned by IPHONE_UDID to {p}"))
+        }
+        (Some(p), false) if s.no_switch => say!(
             "{}",
             ictl_l10n::trf!(
                 "选设备    选定了 {p}（读不了实例登记，现在不能换设备）",
@@ -77,14 +107,14 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
             )
         ),
         // beside named instances the default one can't go back to automatic: select auto isn't offered
-        (Some(p), false) if s.no_auto => println!(
+        (Some(p), false) if s.no_auto => say!(
             "{}",
             ictl_l10n::trf!(
                 "选设备    选定了 {p}（有命名实例时，默认实例只控制选定的这台）",
                 "Device    {p} selected (beside named instances the default instance controls only the one selected)"
             )
         ),
-        (Some(p), false) => println!(
+        (Some(p), false) => say!(
             "{}",
             ictl_l10n::trf!(
                 "选设备    选定了 {p}（iphone-control select auto 改回自动选）",
@@ -92,21 +122,21 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
             )
         ),
         // beside named instances the default one doesn't choose by itself
-        (None, _) if s.no_auto && s.no_switch => println!(
+        (None, _) if s.no_auto && s.no_switch => say!(
             "{}",
             ictl_l10n::tr!(
                 "选设备    没选定（读不了实例登记，现在不能选设备）",
                 "Device    none selected (the instance registry can't be read: no selecting now)"
             )
         ),
-        (None, _) if s.no_auto => println!(
+        (None, _) if s.no_auto => say!(
             "{}",
             ictl_l10n::tr!(
                 "选设备    没选定（有命名实例时默认实例不自动选：iphone-control select <UDID> 选定一台）",
                 "Device    none selected (beside named instances the default instance doesn't choose one: select one with iphone-control select <UDID>)"
             )
         ),
-        (None, _) if !others.is_empty() => println!(
+        (None, _) if !others.is_empty() => say!(
             "{}",
             ictl_l10n::tr!(
                 "选设备    自动（正在控制的那台断开才换）",
@@ -116,9 +146,23 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         (None, _) => {}
     }
     let p = &s.persisted;
-    if s.native {
+    if android {
+        // an Android phone has no WDA, signing or passcode: the agent is what has to be up
+        say!(
+            "{}",
+            ictl_l10n::trf!(
+                "Agent 就绪：{}",
+                "Agent ready: {}",
+                if matches!(s.state, ictl_daemon::protocol::DeviceState::Ready) {
+                    ictl_l10n::tr!("是", "yes")
+                } else {
+                    ictl_l10n::tr!("否", "no")
+                }
+            )
+        );
+    } else if s.native {
         // 原生控制用不到 WDA 和签名：不提示装 WDA（签名详情见 doctor）
-        println!(
+        say!(
             "{}",
             ictl_l10n::tr!(
                 "控制方式  原生（iOS 27 起不用 WDA；要改回 WDA，在 ~/.config/iphone-control/env 里设 ICTL_IOS_BACKEND=wda）",
@@ -126,10 +170,10 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
             )
         );
     } else {
-        println!("WDA       {}", p.wda_bundle.as_deref().unwrap_or(ictl_l10n::tr!("未签名", "not signed")));
+        say!("WDA       {}", p.wda_bundle.as_deref().unwrap_or(ictl_l10n::tr!("未签名", "not signed")));
         match &s.device_profile {
             ictl_daemon::core::DeviceProfile::Missing => {
-                println!(
+                say!(
                     "{}",
                     ictl_l10n::tr!(
                         "描述文件  这台手机上没有装当前 Apple ID 签的 WDA（iphone-control setup）",
@@ -144,7 +188,7 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
                     } else {
                         ictl_l10n::tr!("上次签的", "last signed, ")
                     };
-                    println!(
+                    say!(
                         "{}",
                         ictl_l10n::trf!(
                             "描述文件  {whose}还剩 {} 小时",
@@ -156,19 +200,21 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
             }
         }
         if let Some(r) = p.last_resign_text() {
-            println!("{}", ictl_l10n::trf!("上次重签  {r}", "Re-signed {r}"));
+            say!("{}", ictl_l10n::trf!("上次重签  {r}", "Re-signed {r}"));
         }
     }
-    let unlock = match (s.auto_unlock, s.unlock_disabled) {
-        (_, true) => ictl_l10n::tr!(
-            "已停用（之前输错过，iphone-control unlock-reset）",
-            "disabled (a wrong passcode earlier; iphone-control unlock-reset)"
-        ),
-        (true, false) => ictl_l10n::tr!("已启用", "enabled"),
-        (false, false) => ictl_l10n::tr!("未启用", "off"),
-    };
-    println!("{}", ictl_l10n::trf!("自动解锁  {unlock}", "Unlock    {unlock}"));
-    println!(
+    if !android {
+        let unlock = match (s.auto_unlock, s.unlock_disabled) {
+            (_, true) => ictl_l10n::tr!(
+                "已停用（之前输错过，iphone-control unlock-reset）",
+                "disabled (a wrong passcode earlier; iphone-control unlock-reset)"
+            ),
+            (true, false) => ictl_l10n::tr!("已启用", "enabled"),
+            (false, false) => ictl_l10n::tr!("未启用", "off"),
+        };
+        say!("{}", ictl_l10n::trf!("自动解锁  {unlock}", "Unlock    {unlock}"));
+    }
+    say!(
         "{}",
         ictl_l10n::trf!(
             "通知      {}",
@@ -180,11 +226,11 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
             }
         )
     );
-    println!("{}", ictl_l10n::tr!("\n最近日志：", "\nRecent log:"));
+    say!("{}", ictl_l10n::tr!("\n最近日志：", "\nRecent log:"));
     for l in s.log_tail {
-        println!("  {l}");
+        say!("  {l}");
     }
-    Ok(())
+    out
 }
 
 pub(crate) async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&str>) -> anyhow::Result<()> {
@@ -240,4 +286,115 @@ pub(crate) async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&st
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ictl_l10n::{Lang, with_lang};
+
+    fn snapshot(platform_registry: &str, device: serde_json::Value, state: &str) -> Snapshot {
+        serde_json::from_value(serde_json::json!({
+            "state": {"state": state},
+            "device": device,
+            "link": "usb", "links": {}, "endpoint_id": "usb:1",
+            "devices": [device],
+            "native": false,
+            "persisted": {"wda_bundle": "com.example.wda"},
+            "auto_unlock": true, "unlock_disabled": false, "notify_configured": true,
+            "log_tail": ["started"],
+            "instance": {
+                "name": "default", "id": "default", "data_dir": "/d", "root": "/d", "registry": platform_registry,
+                "socket": "/d/ctl.sock", "boot_id": "b", "selection_generation": 0
+            }
+        }))
+        .unwrap()
+    }
+
+    fn render_en(s: Snapshot) -> String {
+        with_lang(Lang::En, || render(s))
+    }
+
+    /// What an iPhone's status has always said, line for line
+    #[test]
+    fn ios_status_text_is_unchanged() {
+        let phone = serde_json::json!({"udid": "0A1B2C3D4E5F", "name": "", "product_type": "iPhone15,2", "product_version": "26.1"});
+        let mut s = snapshot("/c/instances", phone, "ready");
+        s.device_profile = ictl_daemon::core::DeviceProfile::Missing;
+        let text = render_en(s.clone());
+        assert_eq!(
+            text,
+            "State     Ready\n\
+             Phone     0A1B2C3D4E5F iPhone15,2 iOS 26.1\n\
+             Link      USB\n\
+             WDA       com.example.wda\n\
+             Profile   no WDA signed by the current Apple ID on this phone (iphone-control setup)\n\
+             Unlock    enabled\n\
+             Notify    configured\n\
+             \n\
+             Recent log:\n  started\n"
+        );
+        s.native = true;
+        s.auto_unlock = false;
+        assert_eq!(
+            render_en(s),
+            "State     Ready\n\
+             Phone     0A1B2C3D4E5F iPhone15,2 iOS 26.1\n\
+             Link      USB\n\
+             Control   native (no WDA from iOS 27; to go back to WDA, set ICTL_IOS_BACKEND=wda in ~/.config/iphone-control/env)\n\
+             Unlock    off\n\
+             Notify    configured\n\
+             \n\
+             Recent log:\n  started\n"
+        );
+        // no registry named: an older daemon, which is iOS
+        let phone =
+            serde_json::json!({"udid": "A", "name": "", "product_type": "iPhone15,2", "product_version": "26.1"});
+        let mut older = snapshot("/c/instances", phone, "ready");
+        older.instance = None;
+        assert!(render_en(older).contains("Phone     A iPhone15,2 iOS 26.1\n"));
+    }
+
+    #[test]
+    fn android_status_says_android_and_no_wda() {
+        let pixel = serde_json::json!({"udid": "0A1B2C3D4E5F", "name": "Pixel", "product_type": "Pixel 8a", "product_version": "16"});
+        let ready = render_en(snapshot("/c/instances-android", pixel.clone(), "ready"));
+        assert_eq!(
+            ready,
+            "State     Ready\n\
+             Phone     0A1B2C3D4E5F Pixel 8a Android 16\n\
+             Link      USB\n\
+             Agent ready: yes\n\
+             Notify    configured\n\
+             \n\
+             Recent log:\n  started\n"
+        );
+        let starting = render_en(snapshot("/c/instances-android", pixel.clone(), "absent"));
+        assert!(starting.contains("Agent ready: no\n") && !starting.contains("Agent ready: yes"), "{starting}");
+        for text in [&ready, &starting] {
+            for word in ["WDA", "Profile", "Unlock", "iOS", "Re-signed", "native"] {
+                assert!(!text.contains(word), "{word}: {text}");
+            }
+        }
+        let zh = with_lang(Lang::Zh, || render(snapshot("/c/instances-android", pixel, "ready")));
+        assert!(zh.contains("手机      0A1B2C3D4E5F Pixel 8a Android 16\n") && zh.contains("Agent 就绪：是\n"), "{zh}");
+        assert!(!zh.contains("WDA") && !zh.contains("自动解锁") && !zh.contains("描述文件"), "{zh}");
+    }
+
+    /// The phones beside the one controlled are described as Android ones
+    #[test]
+    fn other_android_phones_are_named_as_android() {
+        let pixel =
+            serde_json::json!({"udid": "A", "name": "Pixel", "product_type": "Pixel 8a", "product_version": "16"});
+        let mut s = snapshot("/c/instances-android", pixel, "ready");
+        s.devices.push(ictl_daemon::protocol::DeviceInfo {
+            udid: "B".into(),
+            name: "Tab".into(),
+            product_type: "SM-X1".into(),
+            product_version: "15".into(),
+        });
+        let text = render_en(s);
+        assert!(text.contains("Tab (SM-X1 Android 15, B)"), "{text}");
+        assert!(!text.contains(" iOS "), "{text}");
+    }
 }

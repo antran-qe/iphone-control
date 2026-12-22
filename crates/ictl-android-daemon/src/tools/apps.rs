@@ -10,13 +10,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ictl_android::adb::{Adb, AdbError};
+use ictl_android::adb::{Adb, AdbError, AdbTarget};
 use ictl_android::ops::{AndroidOps, ShellOutput};
 use ictl_behavior::notes::{TAP_ALERT, TAP_ALERT_EN, blocking};
 use ictl_behavior::{Caches, Failure, Surface};
 use ictl_protocol::{AppData, Data, Delivery, FailureStage};
 use tokio::time::Instant;
 
+use super::alert::SYSTEM;
 use super::{device, profile};
 use crate::apps::{
     Installed, LIST_PACKAGES, LIST_THIRD_PARTY, is_package_id, looks_like_package, parse_packages, resolve_app,
@@ -33,6 +34,8 @@ pub(crate) const PM_TIMEOUT: Duration = Duration::from_secs(10);
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// What finds an app's activity for the home screen, before its package id
 const RESOLVE_ACTIVITY: &str = "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER";
+/// What finds the app that opens a link ([`url_handler`]), before the link
+const URL_HANDLER: &str = "cmd package resolve-activity --brief -a android.intent.action.VIEW -d";
 /// How long a launched app or a link may take to come to the front (the iOS daemon's 8 s)
 const LAUNCH_WAIT: Duration = Duration::from_secs(8);
 /// Between two looks at the app in front while an app launches (the iOS daemon's `launch_app`)
@@ -51,6 +54,10 @@ const SETTLE_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_MIN: Duration = Duration::from_millis(800);
 /// Between two looks for the maker's installer asking to confirm, while an install runs
 const CONFIRM_POLL: Duration = Duration::from_secs(1);
+/// The longest `terminate_app` waits, after `am force-stop`, for another window to have the focus
+const TERMINATE_WAIT: Duration = Duration::from_secs(2);
+/// Between two looks at the focus while `terminate_app` waits
+const TERMINATE_POLL: Duration = Duration::from_millis(100);
 
 /// The packages installed, sorted: the user's, or with `include_system` every one. Read once, then kept until an
 /// install or an uninstall ([`Installed`])
@@ -126,8 +133,8 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The component [`RESOLVE_ACTIVITY`] prints on its last line (`pkg/.Activity`); `None` when it found none (`No
-/// activity found`) or prints something a shell line can't take as it is
+/// The component [`RESOLVE_ACTIVITY`] (or [`URL_HANDLER`]) prints on its last line (`pkg/.Activity`); `None` when it
+/// found none (`No activity found`) or prints something a shell line can't take as it is
 fn launcher_activity(out: &str) -> Option<String> {
     let last = out.lines().map(str::trim).rfind(|l| !l.is_empty())?;
     let component = last.contains('/') && last.chars().all(|c| c.is_ascii_alphanumeric() || "._/$".contains(c));
@@ -262,12 +269,15 @@ async fn settle_launched(dev: &mut Dev, started: Instant) {
     }
 }
 
-/// Stops `app` ([`resolve`]) with `am force-stop`, the phone unlocked first. The iOS daemon's `terminate_app`, its
-/// words
+/// Stops `app` ([`resolve`]) with `am force-stop`, the phone unlocked first, then waits for another window to have
+/// the focus, at most [`TERMINATE_WAIT`]: right after the stop no window may have it yet (the home screen takes it a
+/// moment later), and a look then would find nothing in front. The iOS daemon's `terminate_app` (WDA answers once the
+/// app is gone), its words; the app was stopped either way
 pub(crate) async fn terminate_app(g: &mut Inner, app: &str) -> Result<String, Failure> {
     let pkg = checked(resolve(g, app).await?)?;
     ensure_unlocked(g).await?;
-    let out = device(g)?.shell(&format!("am force-stop {pkg}"), PM_TIMEOUT).await?;
+    let dev = device(g)?;
+    let out = dev.shell(&format!("am force-stop {pkg}"), PM_TIMEOUT).await?;
     if out.code != 0 {
         return Err(Failure::msg(ictl_l10n::trf!(
             "没能结束 {pkg}:`am force-stop` 以 {} 退出",
@@ -275,7 +285,30 @@ pub(crate) async fn terminate_app(g: &mut Inner, app: &str) -> Result<String, Fa
             out.code
         )));
     }
+    let deadline = Instant::now() + TERMINATE_WAIT;
+    while Instant::now() < deadline {
+        if matches!(dev.foreground().await, Ok(Some(front)) if front != pkg) {
+            break;
+        }
+        tokio::time::sleep(TERMINATE_POLL).await;
+    }
     Ok(ictl_l10n::trf!("已结束 {pkg}", "Terminated {pkg}"))
+}
+
+/// The app that opens `url` on this phone, as [`open_url`]'s `VIEW` intent would (ruling R16): the package of the
+/// component [`URL_HANDLER`] prints on its last line. `Ok(None)` when the phone says no app is known: none opens it,
+/// the system's chooser would ask which one (`android/com.android.internal.app.ResolverActivity`: the system's
+/// package, never an app that opens one), or the look-up printed nothing usable. `Err` when the phone can't be asked
+/// (no agent, the command didn't run): nothing was sent. A look only: nothing is opened
+pub(crate) async fn url_handler(g: &mut Inner, url: &str) -> Result<Option<String>, Failure> {
+    let cmd = format!("{URL_HANDLER} {}", quote(url));
+    let out = device(g)?.shell(&cmd, PM_TIMEOUT).await.map_err(|f| Failure::preflight(f.message))?;
+    if out.code != 0 {
+        return Ok(None);
+    }
+    let Some(component) = launcher_activity(&out.text()) else { return Ok(None) };
+    let pkg = component.split_once('/').map_or("", |(pkg, _)| pkg);
+    Ok((pkg != SYSTEM && is_package_id(pkg)).then(|| pkg.to_owned()))
 }
 
 /// Opens `url` (a web address or an app's link) with a `VIEW` intent, the url one quoted argument, the phone unlocked
@@ -357,30 +390,39 @@ pub(crate) async fn uninstall_target(g: &mut Inner, remote: &Remote, app: &str) 
     checked(crate::apps::uninstall_target(&all, app).map_err(Failure::preflight)?)
 }
 
-/// The device as install and uninstall reach it, without the device lock nor the agent: adb, on the serial of the
-/// device controlled. In this crate's tests, always the daemon's `FakeRemote`: no test reaches an adb server
+/// The device as install and uninstall reach it, without the device lock nor the agent: adb, on the connection of the
+/// device controlled ([`Conn::target`]: its transport id when adb gave one). In this crate's tests, the daemon's
+/// `FakeRemote`, but for the test of [`Remote::adb`] itself, which reaches the fake adb server alone
 #[derive(Clone)]
 pub(crate) enum Remote {
-    #[cfg_attr(test, allow(dead_code, reason = "tests reach the fake alone"))]
-    Adb { adb: Adb, serial: String },
+    Adb {
+        adb: Adb,
+        target: AdbTarget,
+    },
     #[cfg(test)]
     Fake(Arc<FakeRemote>),
 }
 
 impl Remote {
+    /// adb, on `conn`: by its transport id when adb gave one, so a serial reused by another device (an emulator
+    /// started again on the same port) gets nothing meant for this one
+    pub(crate) fn adb(adb: Adb, conn: &Conn) -> Self {
+        Remote::Adb { adb, target: conn.target() }
+    }
+
     /// `cmd` in the device's shell, given up after `timeout`
     pub(crate) async fn shell(&self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
         match self {
-            Remote::Adb { adb, serial } => adb.shell(serial, cmd, timeout).await.map_err(|e| shell_failure(cmd, e)),
+            Remote::Adb { adb, target } => adb.shell(target, cmd, timeout).await.map_err(|e| shell_failure(cmd, e)),
             #[cfg(test)]
             Remote::Fake(f) => Ok(f.shell(cmd)),
         }
     }
 
     /// `pm`'s refusal in its own words, as [`AndroidOps::install`]
-    async fn install(&self, apk: &Path) -> Result<(), Failure> {
+    pub(crate) async fn install(&self, apk: &Path) -> Result<(), Failure> {
         match self {
-            Remote::Adb { adb, serial } => adb.install(serial, apk).await.map_err(|e| match e {
+            Remote::Adb { adb, target } => adb.install(target, apk).await.map_err(|e| match e {
                 AdbError::Failed(text) => Failure::msg(text),
                 other => Failure::msg(other),
             }),
@@ -445,11 +487,12 @@ impl Daemon {
                 describe_state(&g.state)
             )));
         };
+        let conn = Conn::of(c);
         #[cfg(not(test))]
-        let remote = Remote::Adb { adb: self.cfg.adb.clone(), serial: c.serial.clone() };
+        let remote = Remote::adb(self.cfg.adb.clone(), &conn);
         #[cfg(test)]
         let remote = Remote::Fake(Arc::clone(&self.fake_remote));
-        Ok((remote, Conn::of(c)))
+        Ok((remote, conn))
     }
 
     /// Installs the APK at `path` (on this machine; [`missing_apk`] checked) on `conn`, without the device lock:

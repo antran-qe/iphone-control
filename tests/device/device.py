@@ -1,5 +1,5 @@
 """What run.py and scenarios.py share: reading the device out of the tools' answers, checking an answer against
-what is expected of it, and a few texts in both languages.
+what is expected of it, a few texts in both languages, and the apps each platform's scripts use (`PLATFORMS`).
 
 The tools answer in Chinese or English (IPHONE_CONTROL_LANG of the daemon and the MCP server), and the phone has
 its own language, so nothing here depends on either: an expected text is given in both languages (`T`), and app
@@ -31,6 +31,53 @@ UNAVAILABLE = T("WDA 不可用", "WDA unavailable")  # the phone can't be contro
 MANUAL_UNLOCK = T("需要人工解锁", "unlock it by hand")
 
 
+@dataclass(frozen=True)
+class Platform:
+    """The apps and texts the device scripts use on one platform. iOS: bundle IDs; Android: package ids, which the
+    Android daemon takes as apps' names too (`iphone_list_apps` prints `pkg<TAB>pkg`)"""
+
+    name: str
+    clock: str
+    settings: str
+    browser: str
+    home: tuple[str, ...]  # the app in front on the home screen: any one of them
+    search_kind: str  # the kind of the search field run.py types into
+    unavailable: tuple[str, ...]  # the device can't be controlled right now (either language)
+
+
+PLATFORMS: dict[str, Platform] = {
+    "ios": Platform("ios", CLOCK, SETTINGS, SAFARI, (SPRINGBOARD,), "SearchField", tuple(UNAVAILABLE)),
+    # The launcher: Pixel's, or AOSP's on other emulator images. The agent's state as the Android daemon words it
+    # (crates/ictl-android-daemon/src/core.rs describe_state, dispatch.rs): "Starting the UiAutomator2 agent", "The
+    # UiAutomator2 agent is unavailable", …
+    "android": Platform(
+        "android", "com.google.android.deskclock", "com.android.settings", "com.android.chrome",
+        ("com.google.android.apps.nexuslauncher", "com.android.launcher3"), "TextField",
+        tuple(T("UiAutomator2 代理", "UiAutomator2 agent")),
+    ),
+}
+
+
+# the apps Settings' search runs in on Android: Settings, and on Google's images the search page, which is another
+# package's. Typing for Settings' search is only done with one of them in front
+SETTINGS_SEARCH_APPS = ("com.android.settings", "com.google.android.settings.intelligence")
+
+
+def platform_arg(ap) -> None:
+    """The scripts' `--platform` flag (argparse); read it with `platform_from`"""
+    ap.add_argument("--platform", choices=sorted(PLATFORMS), default=None,
+                    help="the platform tested (default: ICTL_PLATFORM, else ios)")
+
+
+def platform_from(argv_value: str | None, env=os.environ) -> Platform:
+    """The platform the scripts test: `--platform` when given, else ICTL_PLATFORM (as `iphone-control daemon`
+    reads it: unset or empty is iOS), else iOS"""
+    name = (argv_value or env.get("ICTL_PLATFORM", "") or "ios").strip().lower()
+    if name not in PLATFORMS:
+        raise ValueError(f"unknown platform {name!r}: {', '.join(PLATFORMS)}")
+    return PLATFORMS[name]
+
+
 class ManualUnlockRequired(RuntimeError):
     """当前调用已结束且明确要求人工解锁；记录失败后停止后续操作。"""
 
@@ -39,12 +86,15 @@ def manual_unlock_required(text: str, is_error: bool) -> bool:
     return is_error and any(s in text for s in MANUAL_UNLOCK)
 
 
-def ready(status_text: str) -> bool:
+def ready(status_text: str, unavailable=UNAVAILABLE) -> bool:
     """Does iphone_status say the phone can be controlled (it then knows the screen's size)?"""
-    return bool(_SCREEN.search(status_text)) and not any(u in status_text for u in UNAVAILABLE)
+    return bool(_SCREEN.search(status_text)) and not any(u in status_text for u in unavailable)
 
 _UNLOCKED = re.compile(r"先自动解锁了,用时 ([\d.]+) 秒|unlocked first, which took ([\d.]+) s")
 _DEVICE = re.compile(r"\((iP[A-Za-z]+\d+,\d+) (?:iOS|iPadOS) ([\d.]+), ?([0-9A-Fa-f-]{24,40})\)")
+# the Android daemon's device_label: `Name (model Android 16, emulator:<AVD>)`, or a phone's serial; in Chinese
+# `Name(model Android 16,serial)`. A model may have spaces ("Pixel 8a")
+_ANDROID_DEVICE = re.compile(r"\(([^()]+?) Android ([\d.]+), ?((?:emulator:)?[\w.-]+)\)")
 _SCREEN = re.compile(r"(?:屏幕|Screen): (\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)")
 _ELEMENT = re.compile(r'^(\w+) "((?:[^"\\]|\\.)*)"(.*?) @\((-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)\) (\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)')
 
@@ -70,6 +120,12 @@ class Element:
         m = re.search(r'value="([^"]*)"', self.rest)
         return m.group(1) if m else None
 
+    @property
+    def name(self) -> str:
+        """Its id (`id="…"`), or empty"""
+        m = re.search(r'id="([^"]*)"', self.rest)
+        return m.group(1) if m else ""
+
 
 def elements(text: str) -> list[Element]:
     """The elements in an answer of iphone_list_elements (or after `--- the screen after the action ---`)"""
@@ -90,15 +146,18 @@ def spotlight_queries(text: str) -> list[str]:
             if e.kind in ("SearchField", "TextField")]
 
 
-def tabs(text: str) -> list[Element]:
+def tabs(text: str, any_kind_selected: bool = False) -> list[Element]:
     """找水平相邻的一组标签按钮，不按文字或顶部/底部位置判断。
 
     iPad 的工具栏按钮和标签可能在同一行，必须先按间距分组，不能把远处的编辑/添加算作标签。
     每组至少三个按钮且仅一个 value=1；原生未选中时为 0，WDA 则可能不返回 value。
+
+    `any_kind_selected` (Android): the selected tab counts whatever its kind. Clock's selected tab can't be tapped, so
+    it reads as `StaticText "Timers" … value="1"` among the other tabs' Buttons.
     """
     rows: dict[tuple[float, float], list[Element]] = {}
     for e in elements(text):
-        if e.kind == "Button":
+        if e.kind == "Button" or (any_kind_selected and e.value == "1"):
             rows.setdefault((e.y, e.h), []).append(e)
     candidates = []
     for row in rows.values():
@@ -117,18 +176,72 @@ def tabs(text: str) -> list[Element]:
     return max(candidates, key=len, default=[])
 
 
+def front_app(status_text: str) -> str:
+    """The app in front, from iphone_status (`Foreground app: …` / `前台 App: …`); empty when it doesn't say"""
+    for ln in status_text.splitlines():
+        head, sep, app = ln.partition(":")
+        if sep and head.strip() in ("Foreground app", "前台 App"):
+            return app.strip()
+    return ""
+
+
+def search_element(text: str) -> "Element | None":
+    """The first element whose label or id says "search" (any case)"""
+    return next((e for e in elements(text) if "search" in e.label.lower() or "search" in e.name.lower()), None)
+
+
+async def open_settings_search(call, pf: Platform) -> str | None:
+    """Opens Settings' search on Android and taps its field: launches Settings, checks that it is in front (Settings
+    or its search page, SETTINGS_SEARCH_APPS), then taps the element whose label or id says "search". `call(name,
+    args)` is an async MCP call returning (is_error, text). Returns None when the field was tapped; else why not,
+    after pressing Home without having tapped or typed anything: a launcher's search bar must never get the text"""
+    err, text = await call("iphone_launch_app", {"app": pf.settings})
+    if err:
+        why = f"launching Settings failed: {text}"
+    else:
+        err, status = await call("iphone_status", {})
+        front = front_app(status)
+        if err or front not in SETTINGS_SEARCH_APPS:
+            why = f"Settings isn't in front ({front or 'unknown'})"
+        else:
+            err, listed = await call("iphone_list_elements", {})
+            search = None if err else search_element(listed)
+            if search is None:
+                why = "Settings shows nothing whose label or id says search"
+            else:
+                # then=elements: the search page slides in, and its field has the focus once the screen has settled
+                await call("iphone_tap", {"x": search.x, "y": search.y, "then": "elements"})
+                return None
+    await call("iphone_press_button", {"button": "home"})
+    return why
+
+
+def clock_tabs(text: str, pf: Platform) -> list[Element]:
+    """Clock's tab bar in a list of elements, on `pf`"""
+    return tabs(text, any_kind_selected=pf.name == "android")
+
+
+def is_selected(text: str, label: str) -> bool:
+    """Is an element labelled `label` in `text` selected (`value="1"`), whatever its kind and id? On Android a tab
+    has an id between its label and its value, and Clock's selected tab is no Button"""
+    return any(e.label == label and e.value == "1" for e in elements(text))
+
+
 @dataclass
 class Device:
     model: str = "?"
-    ios: str = "?"
+    ios: str = "?"  # the system's version (Android's on Android)
     udid: str = ""
     w: float = 0
     h: float = 0
     native: bool = False
     locked: bool = False
     apps: dict[str, str] = field(default_factory=dict)  # bundle ID → the name the phone shows
+    platform: str = "ios"
 
     def line(self) -> str:
+        if self.platform == "android":
+            return f"{self.model}, Android {self.ios}, {self.w:g}x{self.h:g} pt, agent, {self.udid}"
         how = "native" if self.native else "WDA"
         return f"{self.model}, iOS {self.ios}, {self.w:g}x{self.h:g} pt, {how}, {self.udid}"
 
@@ -142,8 +255,8 @@ def controlled(devices_text: str, status_text: str = "") -> tuple[str, str, str]
     when several are connected, else the only one"""
     lines = [ln for ln in devices_text.splitlines() if "→" in ln] or devices_text.splitlines() + status_text.splitlines()
     for ln in lines:
-        if m := _DEVICE.search(ln):
-            return m[1], m[2], m[3]
+        if m := _DEVICE.search(ln) or _ANDROID_DEVICE.search(ln):
+            return m[1].strip(), m[2], m[3]
     return "?", "?", ""
 
 

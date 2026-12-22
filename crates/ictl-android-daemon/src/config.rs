@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ictl_protocol::instance::Anchor;
 use ictl_protocol::{env, instance, maintenance};
 
 /// Upper bound for `OFFLINE_ALERT_MIN` (minutes), as the iOS daemon has it
@@ -20,8 +21,12 @@ pub struct Config {
     pub instance: Option<String>,
     /// This instance's id ([`instance::DEFAULT_ID`] for the default one)
     pub instance_id: String,
-    /// The instance registry (`Layout::registry`), as the iOS daemon reads it
+    /// The iOS instance registry as this process works it out (its own settings directory), as the iOS daemon reads
+    /// it: the Android registry is beside it ([`crate::registry::android_registry_dir`])
     pub registry: PathBuf,
+    /// The host's instance anchor, read once at start (`None`: no instance was ever added). Unit tests give it
+    /// themselves and never read the host's
+    pub anchor: Option<Anchor>,
     /// The control socket
     pub socket: PathBuf,
     /// The device this daemon is pinned to (`IPHONE_UDID`): a device id string, `None` to pick one
@@ -53,26 +58,34 @@ fn offline_alert(minutes: Option<String>) -> Duration {
 
 impl Config {
     /// From the environment and the host's instance anchor, like the iOS daemon (`ictl-daemon`'s `Config::from_env`).
-    /// The socket is a placeholder: the command line gives the real one
-    pub fn from_env(data_dir: &Path) -> Self {
-        let anchor = instance::anchor().ok().flatten();
-        let default_registry =
-            anchor.as_ref().map_or_else(|| instance::config_dir().join("instances"), |a| a.registry.clone());
-        let layout = instance::resolve_layout_with_anchor(data_dir, anchor.as_ref(), default_registry);
+    /// The socket is a placeholder: the command line gives the real one. An anchor that can't be read is an error (the
+    /// registry it names could be another one), not taken for none
+    pub fn from_env(data_dir: &Path) -> std::io::Result<Self> {
+        Self::from_env_with(data_dir, instance::anchor())
+    }
+
+    /// [`Self::from_env`] with the anchor as read (or not): tests give it, so they never read the host's
+    pub fn from_env_with(data_dir: &Path, anchor: std::io::Result<Option<Anchor>>) -> std::io::Result<Self> {
+        let anchor = anchor?;
+        // this process's own registry, not the anchor's: [`registry::check_instance`] compares the two, so a process
+        // with another `XDG_CONFIG_HOME` doesn't start (the layout would take the anchor's for its own)
+        let own_registry = instance::config_dir().join("instances");
+        let layout = instance::resolve_layout_with_anchor(data_dir, anchor.as_ref(), own_registry.clone());
         let agent_apks = agent_apks(&layout.root, env::get(env::U2_SERVER_APK), env::get(env::U2_TEST_APK));
-        Self {
+        Ok(Self {
             data_dir: data_dir.to_owned(),
             root: layout.root,
             instance: layout.instance,
             instance_id: layout.instance_id,
-            registry: layout.registry,
+            registry: own_registry,
+            anchor,
             socket: ictl_protocol::default_socket(),
             device: env::get(env::UDID),
             agent_apks,
             offline_alert: offline_alert(env::get(env::OFFLINE_ALERT_MIN)),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::default(),
-        }
+        })
     }
 
     /// The instance's name as shown: `default` for the default one
@@ -151,6 +164,7 @@ mod tests {
             instance: Some("a".into()),
             instance_id: "id".into(),
             registry: "/c/instances".into(),
+            anchor: None,
             socket: "/s/ctl.sock".into(),
             device: None,
             agent_apks: agent_apks(Path::new("/r"), None, None),
@@ -174,6 +188,7 @@ mod tests {
             instance: Some("x".into()),
             instance_id: "id".into(),
             registry: tmp.path().join("instances"),
+            anchor: None,
             socket: tmp.path().join("ctl.sock"),
             device: None,
             agent_apks: agent_apks(&root, None, None),

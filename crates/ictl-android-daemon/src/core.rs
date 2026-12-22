@@ -207,7 +207,7 @@ impl Daemon {
             id: self.cfg.instance_id.clone(),
             data_dir: self.cfg.data_dir.clone(),
             root: self.cfg.root.clone(),
-            registry: self.cfg.registry.clone(),
+            registry: registry::android_registry_dir(&self.cfg),
             socket: self.cfg.socket.clone(),
             boot_id: self.boot_id.clone(),
             selection_generation: 0,
@@ -306,7 +306,9 @@ impl Daemon {
         let fixed = self.cfg.device.is_some() || g.saved.selected.is_some();
         let held = g.current.as_ref().map(|c| c.id.clone());
         let pinned = self.cfg.device.as_deref();
-        match devices::pick(&found.devices, pinned, g.saved.selected.as_deref(), held.as_ref(), restricted) {
+        let reservations = registry::reservations(&self.cfg);
+        let reserved = |id: &DeviceId| reservations.as_ref().is_some_and(|s| s.reserved_by(&id.to_string()).is_some());
+        match devices::pick(&found.devices, pinned, g.saved.selected.as_deref(), held.as_ref(), restricted, &reserved) {
             Pick::Device(id) => self.control(g, &found, id, !fixed && !restricted).await,
             Pick::NeedsSelection => {
                 self.let_go(g);

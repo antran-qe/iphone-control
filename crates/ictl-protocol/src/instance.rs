@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::env;
+use crate::platform::{ANDROID_REGISTRY, Platform, android_registry_dir};
 
 /// The instance without a name
 pub const DEFAULT: &str = "default";
@@ -224,6 +225,46 @@ pub fn read(dir: &Path, name: &str) -> io::Result<Option<Registered>> {
     parse_registered(name, &text).map(Some)
 }
 
+/// The named instance `name` in the iOS registry `ios_registry` or in the Android one beside it
+/// ([`android_registry_dir`]), with the platform of where it is; `None` when neither has it. An error names the file
+/// it is about; a name registered on both sides is an error naming both files (which one it is can't be told)
+pub fn find(ios_registry: &Path, name: &str) -> io::Result<Option<(Platform, Registered)>> {
+    let android = android_registry_dir(ios_registry);
+    let file = |dir: &Path| dir.join(format!("{name}.env"));
+    let read_in =
+        |dir: &Path| read(dir, name).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", file(dir).display())));
+    match (read_in(ios_registry)?, read_in(&android)?) {
+        (Some(_), Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            ictl_l10n::trf!(
+                "实例 {} 登记了两次：{} 和 {}；去掉其中一个",
+                "The instance {} is registered twice: {} and {}; remove one of them",
+                name,
+                file(ios_registry).display(),
+                file(&android).display()
+            ),
+        )),
+        (Some(r), None) => Ok(Some((Platform::Ios, r))),
+        (None, Some(r)) => Ok(Some((Platform::Android, r))),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Whether `name` is taken on either platform, and on which: registered (`<name>.env`) or reserved
+/// (`<name>.pending`) in the iOS registry `ios_registry` or in the Android one beside it. Instance names are unique
+/// across both
+pub fn name_taken(ios_registry: &Path, name: &str) -> io::Result<Option<Platform>> {
+    let android = android_registry_dir(ios_registry);
+    for (platform, dir) in [(Platform::Ios, ios_registry), (Platform::Android, android.as_path())] {
+        for ext in ["env", "pending"] {
+            if dir.join(format!("{name}.{ext}")).try_exists()? {
+                return Ok(Some(platform));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn parse_registered(name: &str, text: &str) -> io::Result<Registered> {
     let values = crate::envfmt::last_values(crate::envfmt::parse(text));
     let get = |k: &str| values.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
@@ -338,9 +379,13 @@ pub struct Resolved {
 ///   where the environment has none; then its managed keys. A `--socket`, `--data-dir`, `ICTL_SOCKET`,
 ///   `ICTL_DATA_DIR` or `IPHONE_UDID` from the command line, the environment or the settings file that differs from
 ///   them is an error naming where it came from.
+/// - A named instance is looked up in the iOS registry and the Android one beside it ([`find`]); its
+///   [`env::PLATFORM`] is that of where it is registered, whatever the files or the environment say (the shared
+///   file's is the default instance's).
 ///
 /// `shared`: the settings file's last values; `real`: the process environment (a variable set there, even empty,
-/// wins over the files, as it always has); `registry`: the registry directory, looked up only for a named instance
+/// wins over the files, as it always has); `registry`: the (iOS) registry directory, looked up only for a named
+/// instance
 pub fn resolve(
     inv: &Invocation,
     shared: &[(String, String)],
@@ -381,10 +426,10 @@ pub fn resolve(
     };
     let registry = registry().map_err(|e| e.to_string())?;
     let registry = registry.as_path();
-    let Some(reg) =
-        read(registry, &name).map_err(|e| format!("{}: {e}", registry.join(format!("{name}.env")).display()))?
-    else {
-        let pending = registry.join(format!("{name}.pending")).exists();
+    let Some((platform, reg)) = find(registry, &name).map_err(|e| e.to_string())? else {
+        let pending = [registry.to_owned(), android_registry_dir(registry)]
+            .iter()
+            .any(|dir| dir.join(format!("{name}.pending")).exists());
         return Err(if pending {
             ictl_l10n::trf!(
                 "实例 {} 还在添加中（只有 {}.pending）：等 instance add 做完，或者 instance add --resume {} 继续",
@@ -452,10 +497,16 @@ pub fn resolve(
     out.set = files
         .into_iter()
         .filter(|(k, v)| {
-            !v.is_empty() && !MANAGED.contains(&k.as_str()) && !identity.contains(&k.as_str()) && !is_set(k)
+            !v.is_empty()
+                && !MANAGED.contains(&k.as_str())
+                && !identity.contains(&k.as_str())
+                && k != env::PLATFORM
+                && !is_set(k)
         })
         .collect();
     out.set.extend(managed.into_iter().map(|(k, v)| (k.to_owned(), v)));
+    // its platform is where it is registered, never the default instance's setting in the shared file
+    out.set.push((env::PLATFORM.into(), platform.to_string()));
     out.set.push((env::VIEWER_PORT.into(), m.port.to_string()));
     out.set.push((env::INSTANCE_ID.into(), m.id.clone()));
     out.set.push((env::INSTANCE.into(), name));
@@ -518,6 +569,23 @@ fn paths_for_in<F: Fn(&str) -> Option<std::ffi::OsString>>(
 /// under `$XDG_RUNTIME_DIR/iphone-control/instances/<name>/` (or under its data directory without one)
 pub fn paths_for(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     paths_for_in(&crate::PathEnv::process(), root, name)
+}
+
+fn android_paths_for_in<F: Fn(&str) -> Option<std::ffi::OsString>>(
+    env: &crate::PathEnv<F>,
+    root: &Path,
+    name: &str,
+) -> (PathBuf, PathBuf) {
+    let data = root.join(ANDROID_REGISTRY).join(name);
+    let socket = env.android_named_socket(&data, name);
+    (data, socket)
+}
+
+/// The paths of a named Android instance, as [`paths_for`] with [`ANDROID_REGISTRY`] for `instances`: its data
+/// directory `<root>/instances-android/<name>`, its socket under
+/// `$XDG_RUNTIME_DIR/iphone-control/instances-android/<name>/` (or under its data directory without one)
+pub fn android_paths_for(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+    android_paths_for_in(&crate::PathEnv::process(), root, name)
 }
 
 #[cfg(test)]
@@ -720,6 +788,143 @@ mod tests {
         let r = run(&local_named, &shared, &[(env::URL, "https://x:1")], dir.path()).unwrap();
         assert_eq!(get(&r, env::URL), None);
         assert!(r.unset.contains(&env::URL.to_string()));
+    }
+
+    /// `registry_with`'s instance under `<tmp>/instances-android`, beside an (empty) iOS registry `<tmp>/instances`;
+    /// returns the iOS registry
+    fn android_registry_with(name: &str, settings: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Registered) {
+        let (src, r) = registry_with(name, settings);
+        let tmp = tempfile::tempdir().unwrap();
+        let ios = tmp.path().join("instances");
+        let android = crate::platform::android_registry_dir(&ios);
+        std::fs::create_dir_all(&ios).unwrap();
+        std::fs::create_dir_all(&android).unwrap();
+        let file = format!("{name}.env");
+        std::fs::copy(src.path().join(&file), android.join(&file)).unwrap();
+        (tmp, ios, r)
+    }
+
+    /// A name is found in the iOS registry or the Android one beside it, with the platform of where it was
+    #[test]
+    fn find_looks_in_both_registries() {
+        let (_tmp, ios, r) = android_registry_with("pixel", &[]);
+        assert_eq!(find(&ios, "pixel").unwrap(), Some((Platform::Android, r)));
+        let (dir, r) = registry_with("ipad", &[]);
+        assert_eq!(find(dir.path(), "ipad").unwrap(), Some((Platform::Ios, r)));
+        assert_eq!(find(dir.path(), "pixel").unwrap(), None);
+        assert_eq!(find(&ios, "ipad").unwrap(), None);
+    }
+
+    /// A name registered on both sides is an error naming both files, never one of them picked
+    #[test]
+    fn a_name_in_both_registries_is_an_error() {
+        let (_tmp, ios, _) = android_registry_with("ipad", &[]);
+        let (src, _) = registry_with("ipad", &[]);
+        std::fs::copy(src.path().join("ipad.env"), ios.join("ipad.env")).unwrap();
+        let e = find(&ios, "ipad").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let text = e.to_string();
+        let android = crate::platform::android_registry_dir(&ios);
+        assert!(text.contains(&ios.join("ipad.env").display().to_string()), "{text}");
+        assert!(text.contains(&android.join("ipad.env").display().to_string()), "{text}");
+        let r = run(&Invocation { instance: Some("ipad".into()), ..Default::default() }, &[], &[], &ios);
+        assert!(r.is_err(), "resolve refuses it too");
+    }
+
+    /// A name is taken by a registration or a reservation on either side
+    #[test]
+    fn name_taken_counts_pending_on_both_sides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ios = tmp.path().join("instances");
+        let android = crate::platform::android_registry_dir(&ios);
+        assert_eq!(name_taken(&ios, "ipad").unwrap(), None, "no registry at all");
+        std::fs::create_dir_all(&ios).unwrap();
+        std::fs::create_dir_all(&android).unwrap();
+        assert_eq!(name_taken(&ios, "ipad").unwrap(), None);
+        std::fs::write(ios.join("ipad.pending"), b"{}").unwrap();
+        std::fs::write(android.join("pixel.pending"), b"{}").unwrap();
+        std::fs::write(ios.join("phone.env"), b"").unwrap();
+        std::fs::write(android.join("tab.env"), b"").unwrap();
+        assert_eq!(name_taken(&ios, "ipad").unwrap(), Some(Platform::Ios));
+        assert_eq!(name_taken(&ios, "pixel").unwrap(), Some(Platform::Android));
+        assert_eq!(name_taken(&ios, "phone").unwrap(), Some(Platform::Ios));
+        assert_eq!(name_taken(&ios, "tab").unwrap(), Some(Platform::Android));
+        assert_eq!(name_taken(&ios, "other").unwrap(), None);
+    }
+
+    /// An Android instance's directory and socket are those of an iOS one with `instances-android` for `instances`
+    #[test]
+    fn android_paths_are_beside_the_ios_ones() {
+        let root = Path::new("/data/root");
+        let (data, socket) = android_paths_for(root, "pixel");
+        assert!(data.ends_with("instances-android/pixel"), "{}", data.display());
+        assert!(socket.ends_with("instances-android/pixel/ctl.sock"), "{}", socket.display());
+        let env = |root: bool, pairs: &'static [(&'static str, &'static str)]| {
+            crate::PathEnv::new(root, move |k: &str| {
+                pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| std::ffi::OsString::from(v))
+            })
+        };
+        assert_eq!(
+            android_paths_for_in(&env(false, &[("XDG_RUNTIME_DIR", "/run/user/1000")]), root, "pixel"),
+            (
+                PathBuf::from("/data/root/instances-android/pixel"),
+                PathBuf::from("/run/user/1000/iphone-control/instances-android/pixel/ctl.sock")
+            )
+        );
+        assert_eq!(
+            android_paths_for_in(&env(false, &[]), root, "pixel"),
+            (
+                PathBuf::from("/data/root/instances-android/pixel"),
+                PathBuf::from("/data/root/instances-android/pixel/ctl.sock")
+            )
+        );
+        assert_eq!(
+            android_paths_for_in(&env(true, &[("XDG_RUNTIME_DIR", "/run/user/0")]), root, "pixel").1,
+            PathBuf::from("/run/iphone-control/instances-android/pixel/ctl.sock")
+        );
+    }
+
+    /// A named Android instance resolves from its registration like an iOS one, and is Android whatever the shared
+    /// settings say
+    #[test]
+    fn a_named_android_instance_resolves_with_platform_android() {
+        let (_tmp, ios, r) = android_registry_with("pixel", &[(env::BARK_KEY, "k")]);
+        let pixel = Invocation { instance: Some("pixel".into()), ..Default::default() };
+        for shared in [&[][..], &[(env::PLATFORM, "ios")][..]] {
+            let res = run(&pixel, shared, &[], &ios).unwrap();
+            assert_eq!(res.name.as_deref(), Some("pixel"));
+            assert_eq!(get(&res, env::SOCKET), r.managed.socket.to_str());
+            assert_eq!(get(&res, env::DATA_DIR), r.managed.data_dir.to_str());
+            assert_eq!(get(&res, env::UDID), Some(r.managed.udid.as_str()));
+            assert_eq!(get(&res, env::BARK_KEY), Some("k"));
+            assert_eq!(get(&res, env::PLATFORM), Some("android"));
+        }
+        std::fs::write(crate::platform::android_registry_dir(&ios).join("tab.pending"), b"{}").unwrap();
+        let pending = run(&Invocation { instance: Some("tab".into()), ..Default::default() }, &[], &[], &ios);
+        assert!(pending.unwrap_err().contains("tab.pending"), "a reservation on the Android side is still being added");
+    }
+
+    /// The shared settings file making the default instance Android doesn't make a named iOS instance Android
+    #[test]
+    fn a_named_ios_instance_stays_ios_when_the_default_is_android() {
+        let (dir, _) = registry_with("ipad", &[]);
+        let ipad = Invocation { instance: Some("ipad".into()), ..Default::default() };
+        let r = run(&ipad, &[(env::PLATFORM, "android"), (env::BARK_KEY, "k")], &[], dir.path()).unwrap();
+        assert_eq!(get(&r, env::PLATFORM), Some("ios"));
+        assert_eq!(get(&r, env::BARK_KEY), Some("k"));
+        assert_eq!(r.set.iter().filter(|(k, _)| k == env::PLATFORM).count(), 1, "{:?}", r.set);
+    }
+
+    /// The default instance takes its platform from the settings file as it always has (and none from nowhere)
+    #[test]
+    fn the_default_instance_keeps_its_platform_setting() {
+        let none = Path::new("/nonexistent");
+        let r = run(&Invocation::default(), &[(env::PLATFORM, "android")], &[], none).unwrap();
+        assert_eq!(r.set, [(env::PLATFORM.to_string(), "android".to_string())]);
+        let r = run(&Invocation::default(), &[], &[], none).unwrap();
+        assert!(r.set.is_empty(), "{:?}", r.set);
+        let r = run(&Invocation::default(), &[(env::PLATFORM, "android")], &[(env::PLATFORM, "ios")], none).unwrap();
+        assert!(r.set.is_empty(), "the environment's own value stays: {:?}", r.set);
     }
 
     #[test]

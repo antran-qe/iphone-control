@@ -188,7 +188,27 @@ pub(crate) async fn login(data_dir: &Path, email: Option<String>) -> anyhow::Res
     Ok(())
 }
 
+/// Stops an iOS-only command on an Android machine: the one rule `main` and [`passcode`] both apply
+pub(crate) fn refuse_on_android(
+    platform: ictl_daemon::protocol::platform::Platform,
+    command: &str,
+) -> anyhow::Result<()> {
+    if platform == ictl_daemon::protocol::platform::Platform::Android {
+        anyhow::bail!("{}", crate::android_refusal(command));
+    }
+    Ok(())
+}
+
+/// `passcode set|clear` as typed: refused on an Android machine (`main` has refused it already; this keeps any other
+/// caller from writing a passcode file for an Android phone)
 pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
+    refuse_on_android(crate::cli_platform(), "passcode")?;
+    passcode_for_ios(data_dir, socket, action).await
+}
+
+/// The same for the setup guide, which has already asked which platform the machine is for: a machine that was Android
+/// when this run began and is iOS now (the answer is in the settings file, not yet in the environment) is iOS here
+pub(crate) async fn passcode_for_ios(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
     let cfg = ictl_daemon::Config::from_env(data_dir);
     match action {
         PasscodeAction::Clear { all: true, .. } => {

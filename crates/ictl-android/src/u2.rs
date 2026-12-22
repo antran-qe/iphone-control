@@ -7,7 +7,7 @@
 //! No call is ever retried, here or by reconnecting: a tap that timed out may have landed, and
 //! a second one would be a double tap. [`U2Error::delivery`] tells the caller what it may assume.
 
-use crate::adb::Adb;
+use crate::adb::{Adb, AdbTarget};
 use crate::http::{self, HttpError};
 use base64::Engine;
 use ictl_protocol::Delivery;
@@ -68,7 +68,8 @@ impl U2Error {
 #[derive(Debug)]
 pub struct U2Client {
     adb: Adb,
-    serial: String,
+    /// The device the agent runs on, by adb's transport id when adb gave one.
+    target: AdbTarget,
     /// The id from [`U2Client::new_session`], used by every call under `/session/<id>`.
     session: Mutex<Option<String>>,
     timeouts: Timeouts,
@@ -91,8 +92,8 @@ impl Default for Timeouts {
 }
 
 impl U2Client {
-    pub fn new(adb: Adb, serial: String) -> Self {
-        Self { adb, serial, session: Mutex::new(None), timeouts: Timeouts::default() }
+    pub fn new(adb: Adb, target: AdbTarget) -> Self {
+        Self { adb, target, session: Mutex::new(None), timeouts: Timeouts::default() }
     }
 
     /// Whether the agent says it is ready. A ready agent may still fail to read the UI: this is
@@ -368,7 +369,7 @@ impl U2Client {
         timeout: Duration,
     ) -> Result<(u16, Value), U2Error> {
         let deadline = http::deadline_after(timeout);
-        let stream = match timeout_at(deadline, self.adb.open(&self.serial, AGENT_SERVICE)).await {
+        let stream = match timeout_at(deadline, self.adb.open(&self.target, AGENT_SERVICE)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => return Err(U2Error::Transport(HttpError::Connect(e.to_string()))),
             Err(_) => {
@@ -376,7 +377,7 @@ impl U2Client {
                     "{0:?} 内没能打开到 {1} 的 {2} 流",
                     "no {2} stream to {1} within {0:?}",
                     timeout,
-                    self.serial,
+                    self.target.serial(),
                     AGENT_SERVICE
                 ))));
             }

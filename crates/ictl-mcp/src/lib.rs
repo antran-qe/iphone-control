@@ -5,6 +5,7 @@
 //! 参数到请求的转换（[`to_request`]）是纯函数，可单测。
 //!
 //! - `schema`：服务说明、工具定义（名字、说明、参数 schema、注解）
+//! - `android_text`：Android 守护进程的服务说明和工具说明（[`instructions_for`]、[`tools_for`]）
 //! - `args`：参数校验和到请求的转换（[`to_request`]、[`parse_then`]、[`check_args`]）
 //! - `batch`：`iphone_batch` 的步骤（[`batch_steps`]）
 //! - `result`：守护进程的回答到工具结果，输入的投递状态
@@ -26,6 +27,7 @@ use serde_json::{Map, Value, json};
 
 pub mod task;
 
+mod android_text;
 mod args;
 mod batch;
 mod result;

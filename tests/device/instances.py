@@ -5,6 +5,7 @@ screenshots directory and expected device, and run.py (or scenarios.py) runs for
     python tests/device/instances.py --scenarios default=<UDID> ipad=<UDID>     # scenarios.py's default set
     python tests/device/instances.py --repeat 3 --json-dir out default=<UDID> ipad=<UDID>
     EXE=target/release/iphone-control python tests/device/instances.py ...      # a build of your branch
+    python tests/device/instances.py --platform android default=emulator:<AVD> pixel=<serial>   # Android instances
 
 Each instance's MCP server is `<EXE> [--instance <name>] mcp --local`: its own socket only, whatever the settings
 file says about another viewer or instance. Before any step each run checks it controls the device given for it
@@ -20,6 +21,8 @@ import asyncio
 import os
 import shlex
 import sys
+
+import device as dev
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -45,6 +48,7 @@ async def main() -> int:
     ap.add_argument("--scenarios", action="store_true", help="scenarios.py instead of run.py")
     ap.add_argument("--repeat", type=int, default=1, metavar="N", help="run.py's --repeat")
     ap.add_argument("--json-dir", metavar="DIR", help="run.py's timings, one file per instance, for compare.py")
+    dev.platform_arg(ap)  # passed on to each run
     a = ap.parse_args()
     pairs = []
     for p in a.pairs:
@@ -58,7 +62,7 @@ async def main() -> int:
     shots = os.environ.get("SHOTS_DIR", "shots")
     runs = []
     for name, udid in pairs:
-        extra: list[str] = []
+        extra: list[str] = ["--platform", a.platform] if a.platform else []
         if not a.scenarios:
             extra += ["--repeat", str(a.repeat)]
             if a.json_dir:

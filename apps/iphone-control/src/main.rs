@@ -12,6 +12,7 @@ use bridge::wda_bridge;
 use clap::{Parser, Subcommand};
 use client::print_text;
 use ictl_daemon::config::env as env_nonempty;
+use ictl_daemon::protocol::platform::Platform;
 use ictl_daemon::protocol::{self, Request};
 use ictl_fs::procgroup;
 use ictl_update::{self as update, envfile, report_daemon, schedule, service, shell_quote};
@@ -22,6 +23,7 @@ use status::{notify_test, status};
 use viewer_cmd::{ViewerAt, viewer_token};
 
 mod account;
+mod android_setup;
 mod bridge;
 mod client;
 mod completions;
@@ -438,6 +440,73 @@ fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
     )
 }
 
+/// The platform this command is for, from `ICTL_PLATFORM` in the process environment: the settings file or the shell for
+/// the default instance, the registration for a named one (both are read into the environment at start,
+/// [`envfile::load_into_process`]). A value that is neither `ios` nor `android` is read as iOS here, as before the
+/// setting existed; `daemon` refuses it
+pub(crate) fn cli_platform() -> Platform {
+    Platform::from_setting(env_nonempty(protocol::env::PLATFORM).as_deref()).unwrap_or_default()
+}
+
+/// The platform the MCP server assumes while its daemon doesn't answer ([`ictl_mcp::serve_stdio_with`]): the
+/// `ICTL_PLATFORM` set (`setting`, as [`cli_platform`] reads it); none set, or one that isn't a platform, tells it
+/// nothing, and it falls back to iOS
+fn mcp_platform_hint(setting: Option<&str>) -> Option<Platform> {
+    setting.filter(|v| !v.is_empty()).and_then(|v| Platform::from_setting(Some(v)).ok())
+}
+
+/// The hint of the MCP server on `socket` ([`mcp_platform_hint`]). A named instance's server is registered as
+/// `--socket <its socket> mcp --local` (`mcp-config`), which resolves as the default instance, so its
+/// `ICTL_PLATFORM` (`setting`) is the default's: the platform is that of the registration whose socket it is, in
+/// the iOS registry `ios_registry` or the Android one beside it. Else, on the default instance's socket
+/// (`default_socket`), `setting`; on another one, nothing
+fn mcp_hint_for(
+    socket: &Path,
+    default_socket: &Path,
+    setting: Option<&str>,
+    ios_registry: Option<&Path>,
+) -> Option<Platform> {
+    if let Some(p) = ios_registry.and_then(|r| registered_platform(r, socket)) {
+        return Some(p);
+    }
+    if socket == default_socket { mcp_platform_hint(setting) } else { None }
+}
+
+/// The platform of the named instance registered with `socket`, in the iOS registry `ios_registry` or the Android
+/// one beside it; `None` for none, or a registry that can't be read
+fn registered_platform(ios_registry: &Path, socket: &Path) -> Option<Platform> {
+    let android = protocol::platform::android_registry_dir(ios_registry);
+    [(Platform::Ios, ios_registry), (Platform::Android, android.as_path())].into_iter().find_map(|(p, dir)| {
+        let scan = ictl_daemon::instance::scan(dir).ok()?;
+        scan.registered.iter().any(|r| r.managed.socket == socket).then_some(p)
+    })
+}
+
+/// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, the auto-unlock passcode,
+/// WDA, Wi-Fi pairing, the iOS checks), by the name they are typed with
+fn ios_only_name(command: Option<&Command>) -> Option<&'static str> {
+    Some(match command? {
+        Command::Doctor => "doctor",
+        Command::Login { .. } => "login",
+        Command::Sign => "sign",
+        Command::Resign { .. } => "resign",
+        Command::Passcode { .. } => "passcode",
+        Command::UnlockReset { .. } => "unlock-reset",
+        Command::Wifi { .. } => "wifi",
+        Command::WdaBridge { .. } => "wda-bridge",
+        _ => return None,
+    })
+}
+
+/// What an iOS-only command says on Android
+pub(crate) fn android_refusal(command: &str) -> String {
+    format!(
+        "{}\n{}",
+        ictl_l10n::trf!("这条命令只用于 iPhone/iPad：{command}", "This command is for iPhone/iPad only: {command}"),
+        ictl_l10n::tr!("Android 的对应功能会在以后的版本提供。", "Android support for it comes in a later version.")
+    )
+}
+
 /// Commands that ask once, print the result and end; see [`restore_sigpipe`]
 fn prints_and_exits(command: Option<&Command>) -> bool {
     matches!(
@@ -484,28 +553,6 @@ fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
     Ok(t.to_owned())
 }
 
-/// Which daemon `daemon` runs ([`ictl_daemon::protocol::env::PLATFORM`])
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Platform {
-    Ios,
-    Android,
-}
-
-/// The platform from its setting (unset or empty: iOS). Any other value is an error, never taken for iOS: a daemon
-/// started for the wrong platform would leave the device alone and say nothing
-fn platform(v: Option<&str>) -> Result<Platform, String> {
-    match v {
-        None | Some("ios") => Ok(Platform::Ios),
-        Some("android") => Ok(Platform::Android),
-        Some(v) => Err(ictl_l10n::trf!(
-            "{} 的值 {:?} 不对：只能是 ios 或 android",
-            "{} is {:?}: it can only be ios or android",
-            ictl_daemon::protocol::env::PLATFORM,
-            v
-        )),
-    }
-}
-
 /// `named`: the named instance this command is for ([`envfile::load_into_process`])
 async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
@@ -526,6 +573,13 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
     // takes it for each tool call instead (`ictl_mcp::serve_stdio`); over --url it talks to another machine.
     // `instance add/remove` must acquire `registry.lock` before `maintenance::shared()` (same order as `fleet`
     // takes `registry.lock` -> `maintenance::exclusive()`), so `Command::Instance` handles maintenance locking itself.
+    // before anything is done: not even the maintenance lease is taken
+    if cli_platform() == Platform::Android
+        && let Some(name) = ios_only_name(cli.command.as_ref())
+    {
+        eprintln!("{}", android_refusal(name));
+        std::process::exit(2);
+    }
     let _client = if takes_startup_maintenance_lock(cli.command.as_ref()) {
         Some(ictl_daemon::maintenance::shared()?)
     } else {
@@ -548,9 +602,9 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         ),
         Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
         Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
-        Command::Daemon => match platform(env_nonempty(ictl_daemon::protocol::env::PLATFORM).as_deref()) {
+        Command::Daemon => match Platform::from_setting(env_nonempty(protocol::env::PLATFORM).as_deref()) {
             Ok(Platform::Android) => {
-                let mut cfg = ictl_android_daemon::Config::from_env(&cli.data_dir);
+                let mut cfg = ictl_android_daemon::Config::from_env(&cli.data_dir)?;
                 cfg.socket = cli.socket;
                 ictl_android_daemon::run(cfg).await
             }
@@ -564,7 +618,13 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Mcp { url: Some(url), ca, .. } => mcp_bridge::run(&url, ca.as_deref()).await,
         Command::Mcp { url: None, task_token_file, .. } => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
-            ictl_mcp::serve_stdio(cli.socket, Some(ictl_daemon::maintenance::shared), token).await
+            // the default instance's socket: the one its settings name, else the usual one
+            let default_socket =
+                env_nonempty(protocol::env::SOCKET).map(PathBuf::from).unwrap_or_else(protocol::default_socket);
+            let registry = ictl_daemon::instance::registry_dir().ok();
+            let setting = env_nonempty(protocol::env::PLATFORM);
+            let hint = mcp_hint_for(&cli.socket, &default_socket, setting.as_deref(), registry.as_deref());
+            ictl_mcp::serve_stdio_with(cli.socket, Some(ictl_daemon::maintenance::shared), token, hint).await
         }
         Command::McpConfig => {
             println!("{}", mcp_config(&cli.socket, named.as_deref())?);
@@ -578,10 +638,13 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
         Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
-        Command::Setup { .. } if named.is_some() => {
-            let udid = setup::device_setup(&cli).await?;
-            guide::offer_wifi(&cli, udid).await
-        }
+        Command::Setup { .. } if named.is_some() => match cli_platform() {
+            Platform::Android => android_setup::phone(&cli).await,
+            Platform::Ios => {
+                let udid = setup::device_setup(&cli).await?;
+                guide::offer_wifi(&cli, udid).await
+            }
+        },
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;
@@ -746,12 +809,72 @@ mod tests {
     /// running the iOS daemon by mistake
     #[test]
     fn daemon_platform_value_is_checked() {
-        use super::{Platform, platform};
+        use super::Platform;
+        let platform = Platform::from_setting;
         assert_eq!(platform(None), Ok(Platform::Ios));
         assert_eq!(platform(Some("ios")), Ok(Platform::Ios));
         assert_eq!(platform(Some("android")), Ok(Platform::Android));
         let e = ictl_l10n::with_lang(ictl_l10n::Lang::En, || platform(Some("x"))).unwrap_err();
         assert!(e.contains(ictl_daemon::protocol::env::PLATFORM) && e.contains("\"x\""), "{e}");
+    }
+
+    /// The MCP server is told the platform set for the instance, to assume while its daemon doesn't answer; with none
+    /// set (or one it doesn't know) it is told nothing and falls back to iOS
+    #[test]
+    fn mcp_is_told_the_platform_set() {
+        use super::{Platform, mcp_platform_hint};
+        assert_eq!(mcp_platform_hint(None), None);
+        assert_eq!(mcp_platform_hint(Some("")), None);
+        assert_eq!(mcp_platform_hint(Some("x")), None);
+        assert_eq!(mcp_platform_hint(Some("ios")), Some(Platform::Ios));
+        assert_eq!(mcp_platform_hint(Some("android")), Some(Platform::Android));
+    }
+
+    /// A named instance's MCP server is registered as `--socket <its socket> mcp --local`, which resolves as the
+    /// default instance (the shared settings' `ICTL_PLATFORM`): its hint comes from the registration whose socket it
+    /// is, on either platform; a socket no one is registered with, that isn't the default instance's, tells nothing
+    #[test]
+    fn a_named_instance_s_mcp_takes_the_platform_of_its_registration() {
+        use super::{Platform, mcp_hint_for};
+        use ictl_daemon::instance::{self, Managed, Registered};
+        let tmp = tempfile::tempdir().unwrap();
+        let ios = tmp.path().join("instances");
+        let android = ictl_daemon::protocol::platform::android_registry_dir(&ios);
+        let register = |dir: &std::path::Path, name: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let socket = tmp.path().join(format!("{name}.sock"));
+            let reg = Registered {
+                name: name.into(),
+                managed: Managed {
+                    socket: socket.clone(),
+                    data_dir: tmp.path().join(name),
+                    udid: format!("udid-{name}"),
+                    port: 8801,
+                    id: format!("id-{name}"),
+                },
+                settings: Vec::new(),
+            };
+            std::fs::write(dir.join(format!("{name}.env")), instance::render(&reg).unwrap()).unwrap();
+            socket
+        };
+        let ipad = register(&ios, "ipad");
+        let pixel = register(&android, "pixel");
+        let default = tmp.path().join("default.sock");
+        let reg = Some(ios.as_path());
+        // the default instance Android, a named iOS instance's server: iOS, not the default's Android
+        assert_eq!(mcp_hint_for(&ipad, &default, Some("android"), reg), Some(Platform::Ios));
+        // the default instance iOS, a named Android instance's server: Android
+        assert_eq!(mcp_hint_for(&pixel, &default, None, reg), Some(Platform::Android));
+        assert_eq!(mcp_hint_for(&pixel, &default, Some("ios"), reg), Some(Platform::Android));
+        // the default instance's own socket: its setting, as before
+        assert_eq!(mcp_hint_for(&default, &default, Some("android"), reg), Some(Platform::Android));
+        assert_eq!(mcp_hint_for(&default, &default, None, reg), None);
+        // a socket no one has: nothing, not the default's setting
+        let stray = tmp.path().join("stray.sock");
+        assert_eq!(mcp_hint_for(&stray, &default, Some("android"), reg), None);
+        // no registry to read: only the default's socket is known
+        assert_eq!(mcp_hint_for(&ipad, &default, Some("android"), None), None);
+        assert_eq!(mcp_hint_for(&default, &default, Some("android"), None), Some(Platform::Android));
     }
 
     #[test]

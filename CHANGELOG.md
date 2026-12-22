@@ -12,6 +12,9 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone_type_text` takes `secret: true` for passwords and verification codes: the phone gets the real text, while the task's log and the control page, view-only tokens included, show only `••••••` (#400).
 - iOS 27+: `IPHONE_CONTROL_TAP_KNOWN=1` (off by default) lets `iphone_tap_element` tap a target the last screen read had without reading the screen again, once the target asked alone and the element on top at the tap point check out: about 0.1 s a tap instead of 0.35 s. The result says when a tap went this way.
 - iOS 27+: with `IPHONE_CONTROL_TAP_KNOWN=1`, taps on UIKit's own list rows and buttons (Settings rows, back buttons) also skip the screen read. The phone answers with an element the read doesn't list there; it is asked alone and counts when it is a plain piece of the target.
+- Android instances: `iphone-control instance add <name> --platform android` gives an Android phone or emulator a daemon of its own, next to the iPhone ones (`instance list`, `remove`, `check` and `update` see both), and `setup` asks which platform you control and walks through an Android phone's steps.
+- Android typing: text after a `\n` goes to the field that has the focus after Return. A step the Android daemon logs by itself hides the typed text in the task's log; through MCP, pass `secret: true` to hide it.
+- The MCP server tells an agent about Android when its daemon is an Android one: the instructions and every tool description say Android, package ids, `back` and `recents`, and iPhone text is unchanged byte for byte. `back` and `recents` are refused up front on an iPhone. Apps are named by package id or a unique part of one; lookup by display name is not there yet.
 
 ## [0.5.1] - 2026-12-12
 

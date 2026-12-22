@@ -345,3 +345,24 @@
 - **理由**：协议和 MCP 不动，iOS 守护进程、MCP、控制台都不用改，3a 可以单独合并；拒绝比假装做了好，agent 看到「Not available on Android」不会以为成功了。
 - **代价**：几个字段和状态名字是 iOS 的（`wda_ready`、`WdaStarting`、「Phone not connected」），MCP 说明也还是 iPhone 的，靠 3b 改 MCP 那一层的文字；没有密码解锁、没有实时画面、没有按显示名找 App。等 App 画出东西（d135fbc）的代价：一直不显示元素的 App（画在画布上的游戏、没有无障碍树的界面）要在启动后约 8 秒才答「Launched」。3a 已知的缺口：命名实例不查锚点（`check_anchor`/`at_home` 读的是主机真实的锚点，3a 没做，挪了锚点的 Android 命名实例发现不了，3b 加实例时补，裁定 R10）；任务范围里打开链接的文字还说「在 Safari 里打开链接」（`ictl-tasks` 是共享 crate，3a 不改，3b 改，裁定 R16）。
 - **重新评估**：3b 改 MCP 文字时；阶段 4 加密码解锁和显示名时；协议哪天允许加 `Platform` 字段时，把这些「换个意思用」的名字换掉。
+
+## D31：Android（阶段 3b）：平台看登记目录、MCP 文字按平台选、任务范围和输入照 iOS 的规矩、模拟器 CI 先不设必过（2026-12-22）
+
+- **背景**：D30 之后 Android 守护进程能单独跑，但 CLI、MCP、实例和任务还是 iOS 的样子：`instance add` 只认 iOS 登记，MCP 对 Android 手机说「iPhone」「WDA」，任务范围里的链接问的是「在 Safari 里打开」，文字里的 `\n` 当普通字符打出去。阶段 3b（[计划](superpowers/plans/2026-12-21-android-phase3b-platform.md)）把这些补上。共享的协议类型和 iOS 的路径一个字不动（D29）。
+- **决定**：
+  - **平台信号是 `instance.registry`**：Android 守护进程在 `DaemonSnapshot.instance.registry` 里报它读的是 `instances-android/`，`DaemonSnapshot::platform()` 据此判断（`ictl_protocol::platform`）。协议不加字段（D30）。命名实例的平台只看它登记在哪个目录；`instance add --platform android` 写进 `instances-android/`，两个平台的名字不能重（任一边已有名字或 `.pending` 就拒绝），`instance list`、`remove`、`check`、`update` 两边都看。
+  - **`resolve` 给命名实例设 `ICTL_PLATFORM`**：解析出来的命名实例的环境里固定带 `ICTL_PLATFORM=ios` 或 `android`，进程环境和实例自己的 `.env` 都改不了它（登记在哪就是哪个平台）。默认实例仍读 `ICTL_PLATFORM`，不设、空、`ios` 是 iOS。
+  - **MCP 文字的选择顺序**：`initialize` 先问守护进程的快照（3 秒），有就用 `snapshot.platform()` 并记住；没答就用 `ICTL_PLATFORM` 作提示（只用来写文字，不记）；都没有当 iOS、也不记，`tools/list` 在没记住之前再问。`call_tool` 里从不为这个问守护进程（测试里假守护进程的请求顺序是固定的）。iOS 的说明和工具描述逐字节不变（`ios_text_is_byte_identical_to_the_old_functions` 锁着），Android 的文字另写（`android_text.rs`），工具名、参数、`required`、annotations 不变，不含 `web_targets`、`web_eval`。
+  - **Android 说明里 App 按包名找，不说显示名**：计划原文写「包名或显示名」，但 3a 的守护进程只认包名或包名的唯一一段（D30），说明不能写守护进程做不到的事，所以写「package id (e.g. com.android.settings) or a unique part of one」。按显示名找（规格 5.9，读每个 App 的标签）**还没做**，放到后面的阶段。
+  - **`back`/`recents` 在 iOS 上被 MCP 拒绝**（规格 5.11）：MCP 已经知道平台是 iOS 时，`iphone_press_button`（含 `iphone_batch` 里的）的 `back`、`recents` 在发出前报「这个按键只在 Android 上有」，iOS 守护进程收不到这两个值；平台还不知道就放行，由 iOS 守护进程自己拒绝。这是 iOS 文字不变的唯一例外。
+  - **任务范围：权限框算在范围内**（照 iOS 的做法）：前台是系统对话框（所有者在设备的对话框包名单里、树里有 Alert）就算范围内，agent 可以点「允许」；「设置 › 权限」页面（树里没有 Alert）仍在范围外。
+  - **任务范围：链接按接它的 App 算**：`open_url` 先用 `cmd package resolve-activity` 查谁来打开，接它的 App 在范围内就直接开；不在、没有 App 接、弹选择器，就问「打开链接」，同意后把这个 App 加进范围（不知道是谁就只打开、不加）；查询自己连不上就报错、不问。这顶替了 D30 里「在 Safari 里打开链接」的遗留（`ictl-tasks` 不改）。
+  - **`\n` 就是 Return**：`type_text` 的文字里每个 `\n` 按一次 Return，Return 之后的那一段重新读当前焦点，用 `setText` 写进那时有焦点的输入框，从不走 `adb shell input text`（iOS 上 Return 之后焦点会换到表单的下一栏）；那时没有输入框或写不进去，就停在已发出的那一段，不重发。没有焦点而屏幕上有密码框时，`input text` 也不发（密码不上命令行，规则 R25）。
+  - **守护进程自己记的步骤遮掉打进去的文字**：任务日志里由 Android 守护进程自己记下的步骤（没有 MCP 事先宣告的 auto 步骤），`type_text`、`replace_text` 的文字（及 `\n` 分出的各段）在请求和步骤结果两处都换成 `••••••`，回给调用方的答复不变；`ictl-tasks` 不改。经 MCP 的调用由 `ictl-mcp` 在发出前连参数一起宣告成步骤，守护进程不碰它：文字照记，只有带 `secret: true` 才遮掉（#400，和 iOS 一样）。
+  - **锁屏读不准：只拒输入，看照常**：读不准就唤醒一轮、再读一次，之后进入冷却（和有密码时的冷却一样长，30 秒），冷却内只读不唤醒：读到确实没锁就照常，读到锁了或还是读不准就拒绝输入；截图和读元素不受影响。已知有密码的 30 秒内不再唤醒。
+  - **按 transport id 寻址**：adb 给了 transport id 就一律用它；这个 id 不在了报「device not found」（`NotSent`），绝不改按序列号重试，因为序列号可能已经属于另一台设备。
+  - **模拟器 CI 不设必过**：`.github/workflows/ci.yml` 的 `android-emulator` 在 Ubuntu 上起 x86_64 模拟器，跑 `tests/device/android_ci.sh`（`scenarios.py`、`tasks.py` 各 `--platform android`）。动了 Android 相关路径的 PR 才跑，push 和 PR 用 API 34，每天夜里和手动触发用 API 30。它和 `macos` 一样不在 main 规则集的必过检查里。
+  - **计时（2026-12-22，`run.py --platform android` 5 轮的中位数，目标见规格第 8 节）**：模拟器（空闲，debug 版）读元素 0.09–0.40 秒、点元素加 `then=elements` 0.53/1.34 秒、区域截图 0.36 秒，在目标内；全屏截图 1.03–1.06 秒（目标 0.8 秒）、点坐标加 `then=elements` 1.52 秒（目标 1.5 秒）超出。Pixel 8a（Android 16，USB，release 版）读元素 0.65–0.94 秒，在目标内；全屏截图 0.91–1.00 秒、放大的区域截图 1.24 秒、点元素加 `then=elements` 1.32/1.80 秒、点坐标加 `then=elements` 2.06 秒，五项超出。时间花在哪一步还没查，3b 不改。
+- **理由**：协议不加字段，iOS 的路径和文字不变，3b 才能单独合并、单独回退；平台跟着登记目录走，比环境变量不容易被一个多余的 export 带偏；说明只写守护进程做得到的事，agent 不会照着去找一个不存在的功能；输入和任务范围照 iOS 的规矩，两个平台的 agent 行为一致；`\n`、密码、日志这几处都是「宁可少发、不要多发或发错地方」。
+- **代价**：不是必过检查，有人合入了一个让 Android 场景红的 PR 也不会被挡，要靠看到的人（CONTRIBUTING 要求动了这些路径的 PR 合入前看它是绿的）；模拟器镜像是 `google_apis`，时钟、设置的包名和版本随镜像变，`android_ci.sh` 先列出需要的包，缺了就直接失败而不是让场景一个个报错；公共 runner 上的模拟器慢，45 分钟超时，不适合做计时的判断。显示名查找（规格 5.9）没做；锁屏读不准时要等冷却才能再动手，手机真的没锁也一样；`\n` 后面的输入框不接受 `setText` 时，文字只发出第一段；守护进程自己记的步骤在任务日志里看不到打了什么字，排查要看手机上的结果；经 MCP 输入密码、验证码，要调用方自己带 `secret: true`，不带就会照记在日志里。`ICTL_PLATFORM` 命名实例不能被环境覆盖，想让一个实例换平台只能删了重新登记。
+- **重新评估**：做 Android 查看器（连续截图）之前，先查截图的时间花在哪；模拟器 CI 稳定一个月后，考虑加进必过检查；做显示名查找时改 Android 说明里的那句话；协议允许加 `Platform` 字段时，把 `instance.registry` 这个信号换成字段。

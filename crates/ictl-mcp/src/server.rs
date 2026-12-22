@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::*;
+use ictl_protocol::platform::Platform;
 
 /// Opaque authenticated caller identity attached to HTTP `/mcp` request extensions by the host server
 /// (e.g. `ictl-viewer` injects a domain-separated SHA-256 fingerprint of the verified login token).
@@ -15,6 +16,10 @@ pub struct Principal(pub String);
 /// ([`http_service_with_state`]) is active, allowing `iphone-control mcp --url` to distinguish guarded servers
 /// from older pre-guard viewers after an HTTP 404 session rebuild.
 pub const SESSION_GUARD_HEADER: &str = "x-iphone-control-session-guard";
+
+/// How long `initialize` (and the tool list, while the platform is unknown) waits for the daemon to say which
+/// platform it is on before going on without it
+pub(crate) const PLATFORM_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Maximum per-principal device entries retained in memory and persisted to disk.
 const MAX_PRINCIPAL_DEVICES: usize = 256;
@@ -252,6 +257,10 @@ pub struct McpServer {
     principal_devices: Option<Arc<PrincipalDevices>>,
     /// Authenticated principal captured for this HTTP session (non-task calls only).
     principal: Arc<Mutex<Option<String>>>,
+    /// The daemon's platform, once a daemon said it ([`McpServer::platform`]); asked again while `None`
+    platform: Arc<Mutex<Option<Platform>>>,
+    /// The platform to assume while no daemon answers: the process's `ICTL_PLATFORM` ([`serve_stdio_with`])
+    hint: Option<Platform>,
 }
 
 impl McpServer {
@@ -263,7 +272,66 @@ impl McpServer {
             session_device: Arc::new(Mutex::new(None)),
             principal_devices: None,
             principal: Arc::new(Mutex::new(None)),
+            platform: Arc::new(Mutex::new(None)),
+            hint: None,
         }
+    }
+
+    /// The platform to assume while no daemon has said its own
+    pub(crate) fn with_hint(mut self, hint: Option<Platform>) -> Self {
+        self.hint = hint;
+        self
+    }
+
+    /// The daemon's platform, if one said it in this session
+    fn known_platform(&self) -> Option<Platform> {
+        *self.platform.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The daemon's platform: the one it said, or asked now ([`Request::Daemon`], at most
+    /// [`PLATFORM_QUERY_TIMEOUT`]) and kept for the session. No answer: the hint, else iOS, neither kept, so the next
+    /// time asks again
+    pub(crate) async fn platform(&self) -> Platform {
+        if let Some(p) = self.known_platform() {
+            return p;
+        }
+        match protocol::snapshot(&self.socket, Some(PLATFORM_QUERY_TIMEOUT)).await {
+            Ok(Ok(snapshot)) => self.remember_platform(&snapshot),
+            _ => self.hint.unwrap_or_default(),
+        }
+    }
+
+    /// The platform `snapshot` tells, kept for the session unless one is kept already (the tools listed don't
+    /// change within a session): the platform kept
+    fn remember_platform(&self, snapshot: &ictl_protocol::DaemonSnapshot) -> Platform {
+        *self.platform.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(snapshot.platform())
+    }
+
+    /// `back` or `recents` for a daemon known to be iOS, alone or as a batch's step: refused before anything is sent
+    /// (spec 5.11). An unknown platform lets them through, for the daemon to answer
+    fn android_only_button(&self, name: &str, args: &Map<String, Value>) -> Option<String> {
+        if self.known_platform() != Some(Platform::Ios) {
+            return None;
+        }
+        let button = |tool: Option<&str>, args: &Map<String, Value>| {
+            (tool == Some("iphone_press_button"))
+                .then(|| args.get("button").and_then(Value::as_str))
+                .flatten()
+                .filter(|b| crate::android_text::ANDROID_ONLY_BUTTONS.contains(b))
+                .map(str::to_owned)
+        };
+        let found = match name {
+            "iphone_press_button" => button(Some(name), args),
+            "iphone_batch" => args
+                .get("steps")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_object)
+                .find_map(|step| button(step.get("tool").and_then(Value::as_str), step)),
+            _ => None,
+        }?;
+        Some(ictl_l10n::trf!("这个按键只在 Android 上有：{found}", "This button exists only on Android: {found}"))
     }
 
     fn new_http(socket: PathBuf, principal_devices: Arc<PrincipalDevices>) -> Self {
@@ -274,6 +342,8 @@ impl McpServer {
             session_device: Arc::new(Mutex::new(None)),
             principal_devices: Some(principal_devices),
             principal: Arc::new(Mutex::new(None)),
+            platform: Arc::new(Mutex::new(None)),
+            hint: None,
         }
     }
 }
@@ -649,7 +719,10 @@ pub fn http_service_with_sessions(
 
 impl ServerHandler for McpServer {
     fn get_info(&self) -> InitializeResult {
-        InitializeResult::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(instructions())
+        // the platform a daemon said, else the hint: what `initialize` would say without asking
+        let p = self.known_platform().or(self.hint).unwrap_or_default();
+        InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(instructions_for(p))
     }
 
     async fn initialize(
@@ -661,7 +734,10 @@ impl ServerHandler for McpServer {
             return Err(ErrorData::invalid_request(msg, None));
         }
         context.peer.set_peer_info(request.clone());
-        self.negotiate_initialize(&request)
+        let p = self.platform().await;
+        let mut info = self.negotiate_initialize(&request)?;
+        info.instructions = Some(instructions_for(p).to_owned());
+        Ok(info)
     }
 
     async fn list_tools(
@@ -669,7 +745,7 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let mut t = tools();
+        let mut t = tools_for(self.platform().await, dev_tools_enabled());
         if self.task || request_token(&context).is_some() {
             t.push(confirm_tool());
         }
@@ -815,6 +891,9 @@ impl McpServer {
             Ok(t) => t,
             Err(e) => return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into()),
         };
+        if let Some(e) = self.android_only_button(&request.name, &args) {
+            return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into());
+        }
         if request.name == "iphone_batch" {
             return Ok(self.batch(&args, then).await.into());
         }
@@ -851,6 +930,10 @@ impl McpServer {
         } else {
             None
         };
+        // the platform may have become known from the target's snapshot just now: an iOS daemon never gets back/recents
+        if let Some(e) = self.android_only_button(&request.name, &args) {
+            return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into());
+        }
         let target = target.as_ref();
         let mut resp = self.call_on(&req, target).await;
         if matches!(req, Request::SelectDevice { .. }) && !matches!(resp, Response::Error { .. }) {
@@ -873,6 +956,9 @@ impl McpServer {
         });
         if matches!(req, Request::ScrollCollect(_)) {
             return Ok(to_result(resp).into());
+        }
+        if matches!(req, Request::ListDevices { .. }) {
+            return Ok(self.with_platform(to_result(resp)).into());
         }
         Ok(match (resp, input) {
             (Response::Error { mut message, .. }, Some(input)) => {
@@ -1048,7 +1134,12 @@ impl McpServer {
     async fn controlled_target(&self) -> Result<Target, (String, FailureStage)> {
         match self.call(&Request::Daemon).await {
             Response::Text { text, .. } => {
-                if let Ok(snapshot) = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text)
+                let snapshot = serde_json::from_str::<ictl_protocol::DaemonSnapshot>(&text).ok();
+                // the snapshot taken anyway before an action also tells the platform, when `initialize` couldn't
+                if let Some(snapshot) = &snapshot {
+                    self.remember_platform(snapshot);
+                }
+                if let Some(snapshot) = snapshot
                     && let Some(cur) = snapshot_session_device(&snapshot)
                 {
                     self.check_session_device(&cur)?;
@@ -1185,6 +1276,10 @@ impl McpServer {
             }
             Err((message, _)) => return to_result(Response::error(message)),
         };
+        // the platform may have become known from that snapshot: an iOS daemon never gets back/recents
+        if let Some(e) = self.android_only_button("iphone_batch", args) {
+            return input_error(e, "iphone_batch", Delivery::NotSent, Some(FailureStage::Preflight));
+        }
         let mut lines = Vec::new();
         // 最后一步是不是需要查弹窗的操作
         let mut check = false;
@@ -1231,12 +1326,46 @@ impl McpServer {
     }
 }
 
+impl McpServer {
+    /// A device list on Android says so in its structured content (`"platform": "android"`, spec 5.14); the text
+    /// stays the daemon's. On iOS (or an unknown platform without a hint) nothing changes
+    fn with_platform(&self, mut result: CallToolResult) -> CallToolResult {
+        let p = self.known_platform().or(self.hint).unwrap_or_default();
+        if p == Platform::Ios || result.is_error == Some(true) {
+            return result;
+        }
+        let mut data = match result.structured_content.take() {
+            Some(Value::Object(m)) => m,
+            Some(other) => {
+                result.structured_content = Some(other);
+                return result;
+            }
+            None => Map::new(),
+        };
+        data.insert("platform".into(), Value::from(p.as_str()));
+        result.structured_content = Some(Value::Object(data));
+        result
+    }
+}
+
 /// 在 stdin/stdout 上运行 MCP 服务直到客户端断开
 /// The MCP server on stdin/stdout. `lease` is taken for each tool call, not for the life of the process: agents keep
 /// this process running for hours, and an update has to wait only for calls under way
 /// `task_token`: the task to work for, given by the caller; without it the environment's
 /// ([`crate::task::join_from_env`])
 pub async fn serve_stdio(socket: PathBuf, lease: Option<Lease>, task_token: Option<String>) -> anyhow::Result<()> {
+    serve_stdio_with(socket, lease, task_token, None).await
+}
+
+/// [`serve_stdio`] with the platform to assume while the daemon doesn't answer (`hint`, the process's
+/// `ICTL_PLATFORM`): the instructions and tools are the daemon's platform's when it answers, else the hint's, else
+/// iOS's
+pub async fn serve_stdio_with(
+    socket: PathBuf,
+    lease: Option<Lease>,
+    task_token: Option<String>,
+    hint: Option<Platform>,
+) -> anyhow::Result<()> {
     let task = match task_token {
         Some(t) => {
             protocol::join_task(t.trim());
@@ -1244,7 +1373,7 @@ pub async fn serve_stdio(socket: PathBuf, lease: Option<Lease>, task_token: Opti
         }
         None => task::join_from_env(),
     };
-    let running = McpServer::new(socket, task, lease).serve(rmcp::transport::stdio()).await?;
+    let running = McpServer::new(socket, task, lease).with_hint(hint).serve(rmcp::transport::stdio()).await?;
     running.waiting().await?;
     Ok(())
 }

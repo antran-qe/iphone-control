@@ -88,6 +88,79 @@ async fn an_uncertain_read_is_waited_past() {
     assert_eq!(r.ops().await, ["key(224)", "shell(wm dismiss-keyguard)", "tap_count(10,20, 1)"]);
 }
 
+/// Minor 3 of the 3a final review: a first read that can't tell whether the phone is locked isn't taken as unlocked.
+/// The phone is woken and its keyguard dismissed once, and read again: sure it is unlocked, then tapped (no unlock
+/// note, it may not have been locked)
+#[tokio::test(start_paused = true)]
+async fn uncertain_lock_read_is_checked_again_before_a_tap() {
+    let r = rig(device().with_surface(|s| s.with_locks([UNCERTAIN, UNLOCKED]))).await;
+    assert_eq!(text(call(&r, tap()).await), "Tapped (10,20)");
+    assert_eq!(r.ops().await, ["key(224)", "shell(wm dismiss-keyguard)", "tap_count(10,20, 1)"]);
+    assert!(r.d.inner.lock().await.unlock.unlocked_at.is_some(), "seen unlocked for sure");
+}
+
+/// Still uncertain once woken and dismissed: refused before anything of the tool is sent, in the words of a lock
+/// with a passcode
+#[tokio::test(start_paused = true)]
+async fn uncertain_twice_is_refused_preflight() {
+    let r = rig(device().with_surface(|s| s.with_locks([UNCERTAIN, UNCERTAIN]))).await;
+    let (message, failure) = error(call(&r, tap()).await);
+    assert_eq!((message.as_str(), failure), (PASSCODE, PREFLIGHT));
+    assert_eq!(r.ops().await, WAKE_AND_DISMISS, "woken and dismissed once, nothing tapped");
+    assert!(r.d.inner.lock().await.unlock.unlocked_at.is_none(), "not cached as unlocked");
+}
+
+/// Fix round 1: a lock state that stays uncertain isn't woken and dismissed at every call (its PIN screen raised each
+/// time): once, then only read for a while
+#[tokio::test(start_paused = true)]
+async fn an_uncertain_lock_is_woken_once_not_at_every_call() {
+    let r = rig(device().with_surface(|s| s.with_locks([UNCERTAIN]))).await;
+    for _ in 0..2 {
+        let (message, failure) = error(call(&r, tap()).await);
+        assert_eq!((message.as_str(), failure), (PASSCODE, PREFLIGHT));
+    }
+    assert_eq!(r.ops().await, WAKE_AND_DISMISS, "one wake and dismiss for both");
+    let g = r.d.inner.lock().await;
+    assert!(g.unlock.uncertain_at.is_some());
+    assert!(g.unlock.passcode_at.is_none(), "no passcode is said to be known");
+}
+
+/// Fix round 2: uncertain, then surely locked within the uncertain lock's while: refused at once, not woken and
+/// dismissed again (the PIN screen raised twice), and no passcode said to be known
+#[tokio::test(start_paused = true)]
+async fn a_locked_read_within_the_uncertain_cooldown_is_refused_unwoken() {
+    // the first read can't tell; every later one is surely locked
+    let r = rig(device().with_surface(|s| s.with_locks([UNCERTAIN, LOCKED]))).await;
+    let (message, failure) = error(call(&r, tap()).await);
+    assert_eq!((message.as_str(), failure), (PASSCODE, PREFLIGHT));
+    assert_eq!(r.ops().await, WAKE_AND_DISMISS, "the one round");
+    assert!(r.d.inner.lock().await.unlock.uncertain_at.is_some());
+    let (message, failure) = error(call(&r, tap()).await);
+    assert_eq!((message.as_str(), failure), (PASSCODE, PREFLIGHT));
+    assert_eq!(r.ops().await, WAKE_AND_DISMISS, "not woken nor dismissed again");
+    assert!(r.d.inner.lock().await.unlock.passcode_at.is_none(), "no passcode said to be known");
+}
+
+/// D7 kept: a phone found to have a passcode a moment ago isn't woken for an uncertain read either
+#[tokio::test(start_paused = true)]
+async fn an_uncertain_read_within_the_passcode_cooldown_is_refused_unwoken() {
+    let r = rig(device().with_surface(|s| s.with_locks([UNCERTAIN]))).await;
+    r.d.inner.lock().await.unlock.passcode_at = Some(Instant::now());
+    let (message, failure) = error(call(&r, tap()).await);
+    assert_eq!((message.as_str(), failure), (PASSCODE, PREFLIGHT));
+    assert!(r.ops().await.is_empty(), "not woken nor dismissed");
+}
+
+/// Unlocked by hand within the uncertain lock's while: a sure read lets the tap through at once
+#[tokio::test(start_paused = true)]
+async fn a_sure_unlocked_read_within_the_uncertain_cooldown_goes_ahead() {
+    let r = rig(device().with_surface(|s| s.with_locks([UNLOCKED]))).await;
+    r.d.inner.lock().await.unlock.uncertain_at = Some(Instant::now());
+    assert_eq!(text(call(&r, tap()).await), "Tapped (10,20)");
+    assert_eq!(r.ops().await, ["tap_count(10,20, 1)"]);
+    assert!(r.d.inner.lock().await.unlock.uncertain_at.is_none(), "seen unlocked: forgotten");
+}
+
 /// Carried from D7: a phone found to have a passcode a moment ago isn't woken again at every call
 #[tokio::test]
 async fn a_passcode_found_lately_is_not_woken_again() {

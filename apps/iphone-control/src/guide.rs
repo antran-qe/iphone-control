@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::bail;
+use ictl_daemon::protocol::platform::Platform;
 use ictl_l10n::Lang;
 
 use crate::envfile::{self, EnvFile};
@@ -106,53 +107,50 @@ async fn setup_inner(cli: &Cli, reconfigure: bool) -> anyhow::Result<()> {
     if !reconfigure {
         return full(cli).await;
     }
-    let items = [
-        ictl_l10n::tr!("全部重新走一遍", "All of it"),
-        ictl_l10n::tr!("语言", "Language"),
-        ictl_l10n::tr!("代理", "Proxy"),
-        ictl_l10n::tr!("后台服务", "Background service"),
-        ictl_l10n::tr!("Apple ID（重新登录并重签 WDA）", "Apple ID (sign in again and re-sign WDA)"),
-        ictl_l10n::tr!("手机（配对、开发者模式、安装 WDA）", "Phone (pairing, Developer Mode, WDA)"),
-        ictl_l10n::tr!("自动解锁密码", "Auto-unlock passcode"),
-        ictl_l10n::tr!("通知", "Notifications"),
-        ictl_l10n::tr!("注册 MCP（Claude Code、Codex）", "MCP registration (Claude Code, Codex)"),
-    ];
-    let pick = choose(ictl_l10n::tr!("要重新设置哪一项？", "What do you want to set up again?"), &items, 0)?;
+    let platform = crate::cli_platform();
+    let items = reconfigure_items(platform);
+    let labels: Vec<&str> = items.iter().map(|(_, label)| *label).collect();
+    let pick = choose(ictl_l10n::tr!("要重新设置哪一项？", "What do you want to set up again?"), &labels, 0)?;
     let mut env = EnvFile::open(&envfile::path())?;
-    match pick {
-        0 => return full_with(cli, true).await,
-        1 => {
+    match items[pick].0 {
+        Item::All => return full_with(cli, true).await,
+        Item::Language => {
             if language(&mut env, true)? {
                 env.save()?;
-                daemon(cli, true).await?;
+                daemon(cli, true, platform).await?;
             }
         }
-        2 => {
-            if proxy(&mut env, true)? {
+        Item::Proxy => {
+            if proxy(&mut env, true, platform)? {
                 env.save()?;
-                daemon(cli, true).await?;
+                daemon(cli, true, platform).await?;
             }
         }
-        3 => reinstall_service(cli).await?,
-        4 => {
-            daemon(cli, false).await?;
+        Item::Service => reinstall_service(cli, platform).await?,
+        Item::AppleId => {
+            daemon(cli, false, platform).await?;
             crate::login(&cli.data_dir, None).await?;
             println!("{}", ictl_l10n::tr!("用新的账号重签 WDA…", "Re-signing WDA with the account…"));
             crate::client::print_text(&cli.socket, ictl_daemon::protocol::Request::Resign { force: true }).await?;
         }
-        5 => {
-            daemon(cli, false).await?;
-            let udid = crate::device_setup(cli).await?;
-            offer_wifi(cli, udid).await?;
+        Item::Phone => {
+            daemon(cli, false, platform).await?;
+            match platform {
+                Platform::Ios => {
+                    let udid = crate::device_setup(cli).await?;
+                    offer_wifi(cli, udid).await?;
+                }
+                Platform::Android => crate::android_setup::phone(cli).await?,
+            }
         }
-        6 => {
-            daemon(cli, false).await?;
+        Item::Passcode => {
+            daemon(cli, false, platform).await?;
             passcode(cli, true).await?;
         }
-        7 => {
-            notify_step(cli, &mut env, true).await?;
+        Item::Notify => {
+            notify_step(cli, &mut env, true, platform).await?;
         }
-        _ => register_mcp(cli, true)?,
+        Item::Mcp => register_mcp(cli, true)?,
     }
     println!("\n{}", ictl_l10n::tr!("完成。", "Done."));
     Ok(())
@@ -162,37 +160,158 @@ async fn full(cli: &Cli) -> anyhow::Result<()> {
     full_with(cli, false).await
 }
 
+/// A part of `--reconfigure`'s menu
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Item {
+    All,
+    Language,
+    Proxy,
+    Service,
+    AppleId,
+    Phone,
+    Passcode,
+    Notify,
+    Mcp,
+}
+
+/// The menu of `setup --reconfigure` for `platform`: an Android phone has no Apple ID and no passcode to set, and
+/// no notifications yet (the Android daemon sends none)
+fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
+    let all = (Item::All, ictl_l10n::tr!("全部重新走一遍", "All of it"));
+    let language = (Item::Language, ictl_l10n::tr!("语言", "Language"));
+    let proxy = (Item::Proxy, ictl_l10n::tr!("代理", "Proxy"));
+    let service = (Item::Service, ictl_l10n::tr!("后台服务", "Background service"));
+    let notify = (Item::Notify, ictl_l10n::tr!("通知", "Notifications"));
+    let mcp = (Item::Mcp, ictl_l10n::tr!("注册 MCP（Claude Code、Codex）", "MCP registration (Claude Code, Codex)"));
+    match platform {
+        Platform::Ios => vec![
+            all,
+            language,
+            proxy,
+            service,
+            (
+                Item::AppleId,
+                ictl_l10n::tr!("Apple ID（重新登录并重签 WDA）", "Apple ID (sign in again and re-sign WDA)"),
+            ),
+            (Item::Phone, ictl_l10n::tr!("手机（配对、开发者模式、安装 WDA）", "Phone (pairing, Developer Mode, WDA)")),
+            (Item::Passcode, ictl_l10n::tr!("自动解锁密码", "Auto-unlock passcode")),
+            notify,
+            mcp,
+        ],
+        Platform::Android => vec![
+            all,
+            language,
+            proxy,
+            service,
+            (
+                Item::Phone,
+                ictl_l10n::tr!("手机（连接、USB 调试、agent 的 APK）", "Phone (connection, USB debugging, agent APKs)"),
+            ),
+            mcp,
+        ],
+    }
+}
+
+/// A step of the full setup
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Language,
+    Proxy,
+    Service,
+    Phone,
+    Passcode,
+    Notify,
+    Mcp,
+}
+
+impl Step {
+    /// The heading it is announced with: Chinese first, English second
+    fn heading(self) -> (&'static str, &'static str) {
+        match self {
+            Step::Language => ("语言 / Language", "Language / 语言"),
+            Step::Proxy => ("代理", "Proxy"),
+            Step::Service => ("后台服务", "Background service"),
+            Step::Phone => ("手机", "Phone"),
+            Step::Passcode => ("自动解锁（可选）", "Auto-unlock (optional)"),
+            Step::Notify => ("通知（可选）", "Notifications (optional)"),
+            Step::Mcp => ("注册 MCP", "MCP registration"),
+        }
+    }
+}
+
+/// The steps after the platform question, in order. An Android phone has no passcode to set (and no Apple ID or Wi-Fi,
+/// which are part of the iOS phone step)
+fn full_steps(platform: Platform) -> Vec<Step> {
+    let mut steps = vec![Step::Language, Step::Proxy, Step::Service, Step::Phone];
+    if platform == Platform::Ios {
+        steps.push(Step::Passcode);
+    }
+    steps.extend([Step::Notify, Step::Mcp]);
+    steps
+}
+
+/// Writes the platform into the settings: Android is `ICTL_PLATFORM=android`, iOS leaves no key, so a file that
+/// never named one stays as it was. Returns whether the file changed
+fn set_platform(env: &mut EnvFile, platform: Platform) -> anyhow::Result<bool> {
+    env.set(ictl_daemon::protocol::env::PLATFORM, (platform == Platform::Android).then_some(platform.as_str()))
+}
+
+/// Asks which platform this machine controls (the one in use is the default) and writes the answer. Returns it, and
+/// whether the file changed. Asked on both platforms, forced or not: the answer is what the rest of the run goes by
+fn platform_step(env: &mut EnvFile) -> anyhow::Result<(Platform, bool)> {
+    platform_step_with(env, crate::cli_platform(), |default| {
+        choose(ictl_l10n::tr!("这台机器控制：", "This machine controls:"), &["iPhone / iPad", "Android"], default)
+    })
+}
+
+/// [`platform_step`] with the question given: it is asked the index of the platform to offer first (0 iOS, 1 Android)
+/// and answers with the one chosen
+fn platform_step_with(
+    env: &mut EnvFile,
+    current: Platform,
+    ask: impl FnOnce(usize) -> anyhow::Result<usize>,
+) -> anyhow::Result<(Platform, bool)> {
+    let platform = if ask(usize::from(current == Platform::Android))? == 1 { Platform::Android } else { Platform::Ios };
+    Ok((platform, set_platform(env, platform)?))
+}
+
 /// Every step; `force` asks again about the optional ones that are already set
 async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let mut env = EnvFile::open(&envfile::path())?;
 
-    heading("语言 / Language", "Language / 语言");
-    // Save these together immediately before applying them to the daemon.
-    // Cancelling at the proxy menu leaves the previous settings intact.
-    let mut changed = language(&mut env, force)?;
-    heading("代理", "Proxy");
-    changed |= proxy(&mut env, force)?;
-    if changed {
-        env.save()?;
+    heading("设备平台", "Platform");
+    // saved with the language and the proxy below: cancelling before then leaves the settings as they were
+    let (platform, mut changed) = platform_step(&mut env)?;
+
+    let mut udid = None;
+    for step in full_steps(platform) {
+        let (zh, en) = step.heading();
+        heading(zh, en);
+        match step {
+            // Save these together immediately before applying them to the daemon.
+            // Cancelling at the proxy menu leaves the previous settings intact.
+            Step::Language => changed |= language(&mut env, force)?,
+            Step::Proxy => {
+                changed |= proxy(&mut env, force, platform)?;
+                if changed {
+                    env.save()?;
+                }
+            }
+            Step::Service => daemon(cli, changed, platform).await?,
+            Step::Phone => match platform {
+                Platform::Ios => udid = Some(crate::device_setup(cli).await?),
+                Platform::Android => crate::android_setup::phone(cli).await?,
+            },
+            Step::Passcode => passcode(cli, force).await?,
+            Step::Notify => notify_step(cli, &mut env, force, platform).await?,
+            Step::Mcp => register_mcp(cli, force)?,
+        }
     }
 
-    heading("后台服务", "Background service");
-    daemon(cli, changed).await?;
-
-    heading("手机", "Phone");
-    let udid = crate::device_setup(cli).await?;
-
-    heading("自动解锁（可选）", "Auto-unlock (optional)");
-    passcode(cli, force).await?;
-
-    heading("通知（可选）", "Notifications (optional)");
-    notify_step(cli, &mut env, force).await?;
-
-    heading("注册 MCP", "MCP registration");
-    register_mcp(cli, force)?;
-
     mark_done()?;
-    offer_wifi(cli, udid).await?;
+    if let Some(udid) = udid {
+        offer_wifi(cli, udid).await?;
+    }
     heading("完成", "All set");
     println!(
         "{}",
@@ -266,14 +385,23 @@ async fn already_set_up(cli: &Cli) -> anyhow::Result<()> {
         wait_daemon(&cli.socket, Duration::from_secs(60)).await;
     }
     crate::status(&cli.socket).await?;
-    println!(
-        "\n{}",
-        ictl_l10n::tr!(
+    println!("\n{}", closing_hint(crate::cli_platform()));
+    Ok(())
+}
+
+/// What is shown under the status once set up: where to go next. `doctor` is the iOS checks, refused on Android,
+/// where the status is what there is
+fn closing_hint(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Ios => ictl_l10n::tr!(
             "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure",
             "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
-        )
-    );
-    Ok(())
+        ),
+        Platform::Android => ictl_l10n::tr!(
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure",
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
+        ),
+    }
 }
 
 /// Asks for the language and switches this run to it. Returns whether the file changed
@@ -290,19 +418,13 @@ fn language(env: &mut EnvFile, force: bool) -> anyhow::Result<bool> {
     env.set(ictl_l10n::ENV, Some(l.code()))
 }
 
-fn proxy(env: &mut EnvFile, force: bool) -> anyhow::Result<bool> {
+fn proxy(env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<bool> {
     let current = env.get("HTTPS_PROXY").or_else(|| env.get("HTTP_PROXY"));
     if !force && let Some(p) = &current {
         println!("{}", ictl_l10n::trf!("  已设置：{p}", "  Already set: {p}"));
         return Ok(false);
     }
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "下载开发者镜像和 WebDriverAgent、登录 Apple ID、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。",
-            "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
-        )
-    );
+    println!("{}", proxy_reason(platform));
     if !ask_yes(ictl_l10n::tr!("要用代理吗？", "Use a proxy?"), current.is_some())? {
         let a = env.set("HTTP_PROXY", None)?;
         return Ok(env.set("HTTPS_PROXY", None)? | a);
@@ -324,12 +446,28 @@ fn proxy(env: &mut EnvFile, force: bool) -> anyhow::Result<bool> {
     Ok(env.set("HTTPS_PROXY", Some(&url))? | a)
 }
 
+/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android nothing is downloaded for the
+/// phone (the agent's APKs are put in place by hand, `android_setup`) and no notification is sent: what is left is
+/// the program's own update from GitHub
+fn proxy_reason(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Ios => ictl_l10n::tr!(
+            "下载开发者镜像和 WebDriverAgent、登录 Apple ID、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。",
+            "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
+        ),
+        Platform::Android => ictl_l10n::tr!(
+            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。",
+            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+        ),
+    }
+}
+
 async fn wait_daemon(socket: &Path, timeout: Duration) -> bool {
     crate::wait_until(timeout, Duration::from_secs(1), || async { crate::client::snapshot(socket).await.is_ok() }).await
 }
 
 /// Makes sure the daemon runs (as a service if the user agrees); `restart` reloads changed settings
-async fn daemon(cli: &Cli, restart: bool) -> anyhow::Result<()> {
+async fn daemon(cli: &Cli, restart: bool, platform: Platform) -> anyhow::Result<()> {
     let running = crate::client::snapshot(&cli.socket).await.is_ok();
     match (running, service::find()) {
         (true, Some(s)) if restart => {
@@ -383,10 +521,16 @@ async fn daemon(cli: &Cli, restart: bool) -> anyhow::Result<()> {
         (false, None) => {
             println!(
                 "{}",
-                ictl_l10n::tr!(
-                    "  守护进程负责和手机保持连接，并在签名过期前自动重签。建议装成后台服务：登录后自动启动，崩溃后自动重启。",
-                    "  The daemon keeps the connection to the phone and re-signs before the signature expires. A background service is recommended: it starts at login and restarts after a crash."
-                )
+                match platform {
+                    Platform::Ios => ictl_l10n::tr!(
+                        "  守护进程负责和手机保持连接，并在签名过期前自动重签。建议装成后台服务：登录后自动启动，崩溃后自动重启。",
+                        "  The daemon keeps the connection to the phone and re-signs before the signature expires. A background service is recommended: it starts at login and restarts after a crash."
+                    ),
+                    Platform::Android => ictl_l10n::tr!(
+                        "  守护进程负责和手机保持连接。建议装成后台服务：登录后自动启动，崩溃后自动重启。",
+                        "  The daemon keeps the connection to the phone. A background service is recommended: it starts at login and restarts after a crash."
+                    ),
+                }
             );
             if ask_yes(ictl_l10n::tr!("  装成后台服务？", "  Set it up as a service?"), true)? {
                 let s = service::install()?;
@@ -417,7 +561,7 @@ async fn daemon(cli: &Cli, restart: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn reinstall_service(cli: &Cli) -> anyhow::Result<()> {
+async fn reinstall_service(cli: &Cli, platform: Platform) -> anyhow::Result<()> {
     match service::find() {
         Some(s) => {
             println!("{}", ictl_l10n::trf!("后台服务：{}", "Service: {}", s.describe()));
@@ -426,7 +570,7 @@ async fn reinstall_service(cli: &Cli) -> anyhow::Result<()> {
             println!("{}", ictl_l10n::tr!("已重启", "Restarted"));
             Ok(())
         }
-        None => daemon(cli, false).await,
+        None => daemon(cli, false, platform).await,
     }
 }
 
@@ -461,25 +605,28 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
         0
     };
     match what {
-        1 => crate::passcode(&cli.data_dir, &cli.socket, crate::PasscodeAction::Set { device: None }).await,
+        1 => {
+            crate::account::passcode_for_ios(&cli.data_dir, &cli.socket, crate::PasscodeAction::Set { device: None })
+                .await
+        }
         2 => {
-            crate::passcode(&cli.data_dir, &cli.socket, crate::PasscodeAction::Clear { device: None, all: false }).await
+            crate::account::passcode_for_ios(
+                &cli.data_dir,
+                &cli.socket,
+                crate::PasscodeAction::Clear { device: None, all: false },
+            )
+            .await
         }
         _ => Ok(()),
     }
 }
 
-/// Asks for a notification channel. Returns whether the file changed, and the settings to test if there are any
+/// Asks for a notification channel (iOS: the Android daemon sends none). Returns whether the file changed, and the
+/// settings to test if there are any
 fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option<ictl_daemon::config::NotifyConfig>)> {
     let bark = env.get(ictl_daemon::protocol::env::BARK_KEY);
     let tg = env.get(ictl_daemon::protocol::env::TG_BOT_TOKEN).zip(env.get(ictl_daemon::protocol::env::TG_CHAT_ID));
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "  重签失败、Apple ID 会话过期、手机离线、重启后要输密码时推送提醒。",
-            "  Alerts when re-signing fails, the Apple ID session expires, the phone goes offline or needs its passcode after a restart."
-        )
-    );
+    println!("{}", notify_intro(Platform::Ios));
     if !force && (bark.is_some() || tg.is_some()) {
         println!("{}", ictl_l10n::tr!("  已配置", "  Already configured"));
         return Ok((false, None));
@@ -560,11 +707,32 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
     ))
 }
 
-async fn notify_step(cli: &Cli, env: &mut EnvFile, force: bool) -> anyhow::Result<()> {
+/// What the notifications are for, on `platform`. The Android daemon sends none yet (ruling R16): the step is
+/// skipped there, with this line
+fn notify_intro(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Ios => ictl_l10n::tr!(
+            "  重签失败、Apple ID 会话过期、手机离线、重启后要输密码时推送提醒。",
+            "  Alerts when re-signing fails, the Apple ID session expires, the phone goes offline or needs its passcode after a restart."
+        ),
+        Platform::Android => ictl_l10n::tr!(
+            "  Android 手机还不会推送离线提醒：这一步跳过。",
+            "  Offline alerts aren't sent for Android phones yet: this step is skipped."
+        ),
+    }
+}
+
+/// The notification step: on Android, one line saying it is skipped ([`notify_intro`]); on iOS a channel asked for
+/// ([`notifications`]), the daemon restarted when it changed, and a test sent
+async fn notify_step(cli: &Cli, env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<()> {
+    if platform == Platform::Android {
+        println!("{}", notify_intro(platform));
+        return Ok(());
+    }
     let (changed, test) = notifications(env, force)?;
     if changed {
         env.save()?;
-        daemon(cli, true).await?;
+        daemon(cli, true, platform).await?;
     }
     if let Some(t) = test {
         send_test(&t).await;
@@ -728,6 +896,247 @@ mod tests {
         let socket = tmp.path().join("absent.sock");
         let cli = Cli::parse_from(["iphone-control", "--socket", socket.to_str().unwrap(), "setup"]);
         offer_wifi(&cli, "test-phone".to_owned()).await.unwrap();
+    }
+
+    fn env_in(dir: &tempfile::TempDir) -> EnvFile {
+        EnvFile::open(&dir.path().join("env")).unwrap()
+    }
+
+    /// Android is written as `ICTL_PLATFORM=android`; iOS clears the key and, for a file that never had one, changes
+    /// nothing at all
+    #[test]
+    fn the_platform_question_writes_android_and_clears_ios() {
+        const KEY: &str = ictl_daemon::protocol::env::PLATFORM;
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = env_in(&dir);
+        assert!(set_platform(&mut env, Platform::Android).unwrap());
+        assert_eq!(env.get(KEY).as_deref(), Some("android"));
+        assert!(!set_platform(&mut env, Platform::Android).unwrap(), "the same answer changes nothing");
+        env.save().unwrap();
+        assert_eq!(env_in(&dir).get(KEY).as_deref(), Some("android"));
+        assert!(set_platform(&mut env, Platform::Ios).unwrap());
+        assert_eq!(env.get(KEY), None);
+        env.save().unwrap();
+        assert_eq!(env_in(&dir).get(KEY), None);
+        assert_eq!(Platform::from_setting(env_in(&dir).get(KEY).as_deref()), Ok(Platform::Ios));
+        // a file that never named a platform stays byte for byte as it was
+        let other = tempfile::tempdir().unwrap();
+        let mut fresh = env_in(&other);
+        assert!(!set_platform(&mut fresh, Platform::Ios).unwrap());
+        fresh.save().unwrap();
+        let blank = tempfile::tempdir().unwrap();
+        env_in(&blank).save().unwrap();
+        assert_eq!(std::fs::read(other.path().join("env")).unwrap(), std::fs::read(blank.path().join("env")).unwrap());
+    }
+
+    /// Plain `setup` asks on either platform, with the one in use offered first; the answer is what the rest of the
+    /// run goes by (an Android machine that chooses iPhone gets the iOS steps, passcode included)
+    #[test]
+    fn the_platform_question_is_asked_on_both_platforms_and_its_answer_holds() {
+        const KEY: &str = ictl_daemon::protocol::env::PLATFORM;
+        for (current, offered) in [(Platform::Ios, 0), (Platform::Android, 1)] {
+            for (answer, chosen) in [(0, Platform::Ios), (1, Platform::Android)] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut env = env_in(&dir);
+                set_platform(&mut env, current).unwrap();
+                let mut default = None;
+                let (platform, changed) = platform_step_with(&mut env, current, |d| {
+                    default = Some(d);
+                    Ok(answer)
+                })
+                .unwrap();
+                assert_eq!(
+                    (default, platform, changed),
+                    (Some(offered), chosen, chosen != current),
+                    "{current} {answer}"
+                );
+                assert_eq!(env.get(KEY).as_deref(), (chosen == Platform::Android).then_some("android"));
+            }
+        }
+        // Android to iPhone: the steps that follow are the iOS ones, the passcode among them, and the passcode step
+        // is not stopped by the platform the run began with
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = env_in(&dir);
+        set_platform(&mut env, Platform::Android).unwrap();
+        let (platform, _) = platform_step_with(&mut env, Platform::Android, |_| Ok(0)).unwrap();
+        assert!(full_steps(platform).contains(&Step::Passcode));
+        assert!(crate::account::refuse_on_android(Platform::Ios, "passcode").is_ok());
+        let refused = crate::account::refuse_on_android(Platform::Android, "passcode").unwrap_err();
+        assert!(refused.to_string().contains("passcode"), "{refused}");
+        // a question that is cancelled answers nothing and writes nothing
+        let before = env.get(KEY);
+        let cancelled = platform_step_with(&mut env, Platform::Ios, |_| Err(terminal::Cancelled::Escape.into()));
+        assert!(cancelled.unwrap_err().is::<terminal::Cancelled>());
+        assert_eq!(env.get(KEY), before);
+    }
+
+    /// The iOS setup is what it was after the platform question: the same steps in the same order with the same
+    /// headings, and the same `--reconfigure` menu
+    #[test]
+    fn ios_setup_steps_are_unchanged() {
+        let headings: Vec<_> = full_steps(Platform::Ios).into_iter().map(Step::heading).collect();
+        assert_eq!(
+            headings,
+            [
+                ("语言 / Language", "Language / 语言"),
+                ("代理", "Proxy"),
+                ("后台服务", "Background service"),
+                ("手机", "Phone"),
+                ("自动解锁（可选）", "Auto-unlock (optional)"),
+                ("通知（可选）", "Notifications (optional)"),
+                ("注册 MCP", "MCP registration"),
+            ]
+        );
+        let menu = |lang| ictl_l10n::with_lang(lang, || reconfigure_items(Platform::Ios));
+        let en: Vec<_> = menu(Lang::En).into_iter().map(|(_, label)| label).collect();
+        assert_eq!(
+            en,
+            [
+                "All of it",
+                "Language",
+                "Proxy",
+                "Background service",
+                "Apple ID (sign in again and re-sign WDA)",
+                "Phone (pairing, Developer Mode, WDA)",
+                "Auto-unlock passcode",
+                "Notifications",
+                "MCP registration (Claude Code, Codex)",
+            ]
+        );
+        let zh: Vec<_> = menu(Lang::Zh).into_iter().map(|(_, label)| label).collect();
+        assert_eq!(
+            zh,
+            [
+                "全部重新走一遍",
+                "语言",
+                "代理",
+                "后台服务",
+                "Apple ID（重新登录并重签 WDA）",
+                "手机（配对、开发者模式、安装 WDA）",
+                "自动解锁密码",
+                "通知",
+                "注册 MCP（Claude Code、Codex）",
+            ]
+        );
+        let items: Vec<_> = menu(Lang::En).into_iter().map(|(item, _)| item).collect();
+        assert_eq!(
+            items,
+            [
+                Item::All,
+                Item::Language,
+                Item::Proxy,
+                Item::Service,
+                Item::AppleId,
+                Item::Phone,
+                Item::Passcode,
+                Item::Notify,
+                Item::Mcp
+            ]
+        );
+    }
+
+    #[test]
+    fn android_setup_has_no_apple_or_passcode_step() {
+        assert_eq!(
+            full_steps(Platform::Android),
+            [Step::Language, Step::Proxy, Step::Service, Step::Phone, Step::Notify, Step::Mcp]
+        );
+        let items = reconfigure_items(Platform::Android);
+        assert_eq!(
+            items.iter().map(|(item, _)| *item).collect::<Vec<_>>(),
+            [Item::All, Item::Language, Item::Proxy, Item::Service, Item::Phone, Item::Mcp]
+        );
+        for lang in [Lang::En, Lang::Zh] {
+            ictl_l10n::with_lang(lang, || {
+                for (_, label) in reconfigure_items(Platform::Android) {
+                    for word in ["Apple", "passcode", "WDA", "密码", "Developer Mode"] {
+                        assert!(!label.contains(word), "{label}");
+                    }
+                }
+                for step in full_steps(Platform::Android) {
+                    let (zh, en) = step.heading();
+                    assert!(!zh.contains("解锁") && !en.contains("Auto-unlock"), "{en}");
+                }
+            });
+        }
+    }
+
+    /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no
+    /// notification channel to pick and no Bark "iPhone app"; the proxy is for what goes out on Android (the
+    /// program's updates, nothing downloaded for the phone); and the hint once set up points to `status`, since
+    /// `doctor` is refused on Android
+    #[test]
+    fn android_setup_text_promises_only_what_android_does() {
+        for lang in [Lang::En, Lang::Zh] {
+            ictl_l10n::with_lang(lang, || {
+                let notify = notify_intro(Platform::Android);
+                let proxy = proxy_reason(Platform::Android);
+                let hint = closing_hint(Platform::Android);
+                for text in [notify, proxy, hint] {
+                    for word in ["Bark", "iPhone", "Android agent", "doctor"] {
+                        assert!(!text.contains(word), "{lang:?} {word}: {text}");
+                    }
+                }
+                assert!(!proxy.contains("notification") && !proxy.contains("通知"), "{proxy}");
+                assert!(proxy.contains("iphone-control update"), "{proxy}");
+                assert!(hint.contains("iphone-control status"), "{hint}");
+            });
+        }
+        let en = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::En, || f(Platform::Android));
+        assert_eq!(en(notify_intro), "  Offline alerts aren't sent for Android phones yet: this step is skipped.");
+        assert_eq!(
+            en(proxy_reason),
+            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+        );
+        assert_eq!(
+            en(closing_hint),
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
+        );
+        let zh = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::Zh, || f(Platform::Android));
+        assert_eq!(zh(notify_intro), "  Android 手机还不会推送离线提醒：这一步跳过。");
+        assert_eq!(
+            zh(proxy_reason),
+            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。"
+        );
+        assert_eq!(
+            zh(closing_hint),
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure"
+        );
+        // nothing to set up again either
+        assert!(!reconfigure_items(Platform::Android).iter().any(|(item, _)| *item == Item::Notify));
+        for text in [en(notify_intro), en(proxy_reason), en(closing_hint)] {
+            assert!(
+                !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || "（），：；。".contains(c)),
+                "{text}"
+            );
+        }
+    }
+
+    /// The iOS setup's words are what they were
+    #[test]
+    fn ios_setup_text_is_unchanged() {
+        let ios = |lang, f: fn(Platform) -> &'static str| ictl_l10n::with_lang(lang, || f(Platform::Ios));
+        assert_eq!(
+            ios(Lang::En, notify_intro),
+            "  Alerts when re-signing fails, the Apple ID session expires, the phone goes offline or needs its passcode after a restart."
+        );
+        assert_eq!(ios(Lang::Zh, notify_intro), "  重签失败、Apple ID 会话过期、手机离线、重启后要输密码时推送提醒。");
+        assert_eq!(
+            ios(Lang::En, proxy_reason),
+            "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
+        );
+        assert_eq!(
+            ios(Lang::Zh, proxy_reason),
+            "下载开发者镜像和 WebDriverAgent、登录 Apple ID、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。"
+        );
+        assert_eq!(
+            ios(Lang::En, closing_hint),
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
+        );
+        assert_eq!(
+            ios(Lang::Zh, closing_hint),
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure"
+        );
     }
 
     #[test]

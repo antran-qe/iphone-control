@@ -26,7 +26,7 @@ use ictl_protocol::{DeviceState, Response, StatusData};
 use crate::core::{Inner, describe_state};
 use crate::dev::Dev;
 use crate::dispatch::agent_unavailable;
-use crate::unlock::ensure_unlocked;
+use crate::unlock::ensure_unlocked_for_look;
 
 /// The profile used for a maker that has none of its own
 const GENERIC: &str = "generic";
@@ -152,7 +152,7 @@ pub(crate) async fn screenshot(
     region: Option<(f64, f64, f64, f64)>,
     max_age: Duration,
 ) -> Result<Response, Failure> {
-    ensure_unlocked(g).await?;
+    ensure_unlocked_for_look(g).await?;
     let unlocked_now = g.unlock.took.is_some();
     // a screen woken just now may still be black as it comes on: not said to be protected
     let woke = g.unlock.woke;

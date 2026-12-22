@@ -1,4 +1,5 @@
 use super::*;
+use ictl_protocol::platform::Platform;
 
 /// 服务说明（发给客户端的 instructions）：toolkit 的那段，加上自动解锁范围、多设备的说明
 pub fn instructions() -> &'static str {
@@ -579,6 +580,23 @@ then 在全部做完(或停下)后返回一次界面。", "Run several steps in 
             acting(ictl_l10n::tr!("批量操作", "Batch"), true, false),
         ),
     ]
+}
+
+/// The server's instructions for a daemon on `p`: [`instructions`] for iOS, word for word
+pub fn instructions_for(p: Platform) -> &'static str {
+    match p {
+        Platform::Ios => instructions(),
+        Platform::Android => crate::android_text::instructions(),
+    }
+}
+
+/// The tools for a daemon on `p` ([`tools_with`] for iOS, word for word): on Android the same tools, parameters and
+/// annotations in Android's words, `back` and `recents` among the buttons, and no web developer tools
+pub fn tools_for(p: Platform, dev: bool) -> Vec<Tool> {
+    match p {
+        Platform::Ios => tools_with(dev),
+        Platform::Android => crate::android_text::tools(dev),
+    }
 }
 
 #[cfg(test)]
