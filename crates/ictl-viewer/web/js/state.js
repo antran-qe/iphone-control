@@ -42,8 +42,10 @@ const picW = () => onCanvas() ? cv.width : live.naturalWidth;
 const picH = () => onCanvas() ? cv.height : live.naturalHeight;
 /* WDA 的画面（本机编码的 H.264、MJPEG）不在手机上转正：WDA 逐帧旋转、重新编码会让 CPU 超出 iOS 的上限，WDA 被杀。
  * iPhone 横屏时帧还是竖的、内容侧着，这里按界面方向转正（同手机自己的视频）；iPad 的帧横屏时本来就是横的，不转。
- * 转屏后视图 id 会变，页面重连画面，所以按出帧时的方向判断就够了 */
+ * 转屏后视图 id 会变，页面重连画面，所以按出帧时的方向判断就够了。
+ * Android 的画面（UiAutomator2 的截图）本来就是当前方向，不转 */
 function wdaTurn(w, h) {
+  if (S.platform === 'android') return 0;
   const r = S.display?.rotation;
   return (r === 90 || r === 270) && w < h ? r : 0;
 }

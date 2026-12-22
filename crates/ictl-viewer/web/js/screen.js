@@ -4,7 +4,8 @@ function dims() {
   const { width, height, rotation } = S.display;
   if (!(width > 0 && height > 0) || ![0, 90, 180, 270].includes(rotation)) return null;
   if (V.device && V.frameRotation !== rotation) return null;
-  const land = rotation === 90 || rotation === 270;
+  // iOS publishes the portrait size and a rotation; Android publishes the size in the orientation it is in now
+  const land = S.platform !== 'android' && (rotation === 90 || rotation === 270);
   const W = land ? height : width, H = land ? width : height;
   return Math.abs(picW() / picH() / (W / H) - 1) <= 0.01 ? { W, H } : null;
 }
