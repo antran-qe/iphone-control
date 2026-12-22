@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 
 use ictl_android::fake::{FakeDevice, stdout};
 use ictl_android::identity::DeviceId;
-use ictl_behavior::Swiped;
+use ictl_android::ops::ShellOutput;
+use ictl_behavior::fake::{Method, tree_of};
+use ictl_behavior::{Failure, Swiped};
 use ictl_protocol::{ActionFailure, Data, Delivery, DeviceState, FailureStage, Request, Response, instance};
-use ictl_tasks::Task;
+use ictl_tasks::{Target, Task};
 use ictl_ui::{ScreenSize, Tree};
 
 use crate::core::{CallCtx, Current, Daemon};
@@ -502,4 +504,191 @@ async fn a_mismatch_on_an_auto_step_keeps_typed_text_out_of_the_log() {
     let all = events(&task).await;
     assert!(!all.iter().any(|e| e.contains("hello") || e.contains("world")), "{all:?}");
     assert!(all.iter().any(|e| e.contains("“••••••”")), "{all:?}");
+}
+
+const CHROME: &str = "com.android.chrome";
+const PERMISSIONS: &str = "com.google.android.permissioncontroller";
+const URL: &str = "https://example.com/a";
+/// What finds the app that opens a link ([`crate::tools::apps::url_handler`])
+const URL_HANDLER: &str = "cmd package resolve-activity --brief -a android.intent.action.VIEW";
+
+fn open_url() -> Request {
+    Request::OpenUrl { url: URL.into() }
+}
+
+/// What `cmd package resolve-activity --brief` prints when it finds `component`
+fn resolved(component: &str) -> ShellOutput {
+    stdout(&format!("priority=0 preferredOrder=0 match=0x208000 specificIndex=-1 isDefault=true\n{component}\n"))
+}
+
+/// The screen of the app that opened a link, drawn: the link is answered at once
+fn drawn() -> Tree {
+    tree_of(SCREEN, &[("Button", "Search", (0.0, 100.0, 400.0, 60.0))])
+}
+
+/// A system dialog: a permission prompt
+fn permission_prompt() -> Tree {
+    tree_of(SCREEN, &[("Alert", "Allow Example to send notifications?", (20.0, 300.0, 360.0, 200.0))])
+}
+
+/// `req` sent for the task, until the user is asked: the request on its way and the question (`confirm: ` event)
+async fn asked(r: &Rig, task: &Task, token: &str, req: Request) -> (tokio::task::JoinHandle<Response>, String) {
+    let d = r.d.clone();
+    let ctx = with_token(token);
+    let sending =
+        tokio::spawn(async move { ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(req, Instant::now(), ctx)).await });
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(q) = events(task).await.into_iter().find(|e| e.starts_with("confirm: ")) {
+            return (sending, q);
+        }
+        assert!(Instant::now() < deadline, "the user wasn't asked");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The user's answer to the task's question, then the answer of the request that waited for it
+async fn answer(r: &Rig, task: &Task, approve: bool, sending: tokio::task::JoinHandle<Response>) -> Response {
+    let control = Request::TaskControl {
+        id: task.id().to_owned(),
+        action: "confirm".into(),
+        step: None,
+        approve,
+        by: Some("test".into()),
+        for_pid: None,
+        text: None,
+    };
+    assert_eq!(text(r.call(control, CallCtx::default()).await), "ok");
+    tokio::time::timeout(WAIT, sending).await.unwrap().unwrap()
+}
+
+fn asked_nothing(all: &[String]) -> bool {
+    !all.iter().any(|e| e.starts_with("confirm: "))
+}
+
+/// R16: a link in a scoped task is about the app that opens it on this phone, never Safari
+#[tokio::test]
+async fn url_in_a_scoped_task_asks_about_the_app_that_opens_it() {
+    let r =
+        rig(device().with_shell(URL_HANDLER, resolved("com.android.chrome/com.google.android.apps.chrome.Main"))).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let (sending, question) = asked(&r, &task, &token, open_url()).await;
+    assert!(question.contains("Open an app outside the task's scope: com.android.chrome"), "{question}");
+    assert!(!question.contains("Safari"), "{question}");
+    let (message, failure) = error(answer(&r, &task, false, sending).await);
+    assert!(message.starts_with("The user didn't allow going outside the task's scope"), "{message}");
+    assert_eq!(failure, PREFLIGHT);
+    assert_eq!(r.ops().await, [format!("shell({URL_HANDLER} -d '{URL}')")], "only looked up, nothing opened");
+}
+
+#[tokio::test]
+async fn url_opened_by_an_app_in_scope_is_not_asked() {
+    let d = device()
+        .with_shell(URL_HANDLER, resolved("com.android.chrome/com.google.android.apps.chrome.Main"))
+        .with_surface(|s| s.with_foregrounds([Some(LAUNCHER), Some(CHROME)]).with_trees([drawn()]));
+    let r = rig(d).await;
+    let (task, token) = r.open(&[CHROME]).await;
+    let opened = text(r.call(open_url(), with_token(&token)).await);
+    assert_eq!(opened, format!("Opened {URL} (foreground {CHROME})"));
+    assert!(asked_nothing(&events(&task).await));
+}
+
+/// No app found for the link, or the system's chooser (several could): which app opens it isn't known, asked every
+/// time, and the scope stays as it is
+#[tokio::test]
+async fn url_with_no_handler_or_a_chooser_always_asks_in_a_scoped_task() {
+    for found in [resolved("android/com.android.internal.app.ResolverActivity"), stdout("No activity found\n")] {
+        let r = rig(device().with_shell(URL_HANDLER, found)).await;
+        let (task, token) = r.open(&["com.example"]).await;
+        let (sending, question) = asked(&r, &task, &token, open_url()).await;
+        assert!(question.contains(r#""action":"Open a link""#), "{question}");
+        assert!(question.contains(URL) && question.contains("Which app opens it isn't known"), "{question}");
+        assert!(!question.contains("Safari"), "{question}");
+        let (message, failure) = error(answer(&r, &task, false, sending).await);
+        assert!(message.starts_with("The user didn't allow this action (Open a link)"), "{message}");
+        assert_eq!(failure, PREFLIGHT);
+        assert!(!task.within_scope(&Target::Launch("android".into())));
+    }
+}
+
+#[tokio::test]
+async fn approving_a_url_adds_the_handler_not_safari() {
+    let d = device()
+        .with_shell(URL_HANDLER, resolved("com.android.chrome/com.google.android.apps.chrome.Main"))
+        .with_surface(|s| s.with_foregrounds([Some(LAUNCHER), Some(CHROME)]).with_trees([drawn()]));
+    let r = rig(d).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let (sending, _) = asked(&r, &task, &token, open_url()).await;
+    assert_eq!(text(answer(&r, &task, true, sending).await), format!("Opened {URL} (foreground {CHROME})"));
+    assert!(task.within_scope(&Target::Foreground(CHROME.into())), "the handler joined the scope");
+    let safari = Target::Foreground("com.apple.mobilesafari".into());
+    assert!(!task.within_scope(&safari), "Safari is no app of this phone");
+}
+
+#[tokio::test]
+async fn url_in_an_unscoped_task_is_not_asked() {
+    let r =
+        rig(device().with_surface(|s| s.with_foregrounds([Some(LAUNCHER), Some(CHROME)]).with_trees([drawn()]))).await;
+    let (task, token) = r.open(&[]).await;
+    let opened = text(r.call(open_url(), with_token(&token)).await);
+    assert_eq!(opened, format!("Opened {URL} (foreground {CHROME})"));
+    assert!(asked_nothing(&events(&task).await));
+    assert!(!r.ops().await.iter().any(|o| o.starts_with(&format!("shell({URL_HANDLER}"))), "not looked up");
+}
+
+/// As iOS, where SpringBoard's alerts are in every scope: a system dialog in front (a dialog package's window
+/// showing an `Alert`) is the system's, not an app out of scope
+#[tokio::test]
+async fn permission_dialog_in_front_is_in_scope_of_a_scoped_task() {
+    let d = device().with_surface(|s| s.with_foregrounds([Some(PERMISSIONS)]).with_trees([permission_prompt()]));
+    let r = rig(d).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let tapped = text(r.call(tap(), with_token(&token)).await);
+    assert!(tapped.starts_with("Tapped (10,20)"), "{tapped}");
+    assert_eq!(r.ops().await, ["tap_count(10,20, 1)"]);
+    assert!(asked_nothing(&events(&task).await));
+}
+
+/// Settings › Permissions is the permission controller's page, no dialog: an app out of scope, asked about
+#[tokio::test]
+async fn permissions_settings_page_is_still_out_of_scope() {
+    let page = tree_of(SCREEN, &[("Button", "Allow only while using the app", (0.0, 200.0, 400.0, 60.0))]);
+    let r = rig(device().with_surface(|s| s.with_foregrounds([Some(PERMISSIONS)]).with_trees([page]))).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let (sending, question) = asked(&r, &task, &token, tap()).await;
+    assert!(question.contains(&format!("Act in an app outside the task's scope: {PERMISSIONS}")), "{question}");
+    error(answer(&r, &task, false, sending).await);
+    assert!(r.ops().await.is_empty());
+}
+
+/// A dialog package in front whose tree can't be read: it may be the page, so it is asked about as any app
+#[tokio::test]
+async fn dialog_tree_unreadable_asks_as_before() {
+    let d = device().with_surface(|s| {
+        s.with_foregrounds([Some(PERMISSIONS)]).with_trees([permission_prompt()]).fail_on(
+            Method::Tree,
+            1,
+            Failure::msg("no tree"),
+        )
+    });
+    let r = rig(d).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let (sending, question) = asked(&r, &task, &token, tap()).await;
+    assert!(question.contains(&format!("Act in an app outside the task's scope: {PERMISSIONS}")), "{question}");
+    error(answer(&r, &task, false, sending).await);
+    assert!(r.ops().await.is_empty());
+}
+
+/// The app's own screen when the action is looked at, its permission prompt once the action holds the device
+#[tokio::test]
+async fn recheck_accepts_a_permission_dialog_that_appeared_after_the_gate() {
+    let d = device().with_surface(|s| {
+        s.with_foregrounds([Some("com.example"), Some(PERMISSIONS)]).with_trees([permission_prompt()])
+    });
+    let r = rig(d).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let tapped = text(r.call(tap(), with_token(&token)).await);
+    assert!(tapped.starts_with("Tapped (10,20)"), "{tapped}");
+    assert_eq!(r.ops().await, ["tap_count(10,20, 1)"]);
+    assert!(asked_nothing(&events(&task).await));
 }

@@ -46,8 +46,10 @@ pub(crate) struct Unlock {
 /// The phone unlocked before a tool looks or acts. Not locked: `None`. Locked: woken (`WAKEUP`), its keyguard
 /// dismissed, and asked again until it is surely gone: `Some(took)`. A keyguard that stays (or can't be told gone)
 /// has a passcode: refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] a phone still locked is
-/// refused without being woken again. A lock state that can't be told for sure (`uncertain`) before anything was
-/// sent goes ahead, as on iOS. Not locked but dark: woken ([`wake_dark`])
+/// refused without being woken again. A lock state that can't be told for sure (`uncertain`) isn't taken as unlocked:
+/// the phone is woken and its keyguard dismissed once, then read again ([`dismiss`]); sure it is unlocked, it goes
+/// ahead (`None`: it may not have been locked), still not sure, refused before anything of the tool is sent, as a
+/// passcode is. Not locked but dark: woken ([`wake_dark`])
 pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, Failure> {
     g.unlock.woke = false;
     if g.unlock.unlocked_at.is_some_and(|t| t.elapsed() < UNLOCK_CACHE_TTL) {
@@ -58,12 +60,24 @@ pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, F
     let why = agent_unavailable(&g.state);
     let Some(dev) = g.surface() else { return Err(Failure::preflight(why)) };
     let check = dev.lock_state().await.map_err(not_sent)?;
+    if check.uncertain {
+        // minor 3 of the 3a final review: a keyguard the dump can't confirm gone may still take the tap
+        if !dismiss(dev).await? {
+            return Err(passcode_refusal());
+        }
+        g.unlock.unlocked_at = Some(Instant::now());
+        g.unlock.passcode_at = None;
+        // woken: a picture taken now may still be black as the screen comes on, and what was read may be the lock
+        // screen
+        g.unlock.woke = true;
+        g.cache.elements = None;
+        g.cache.screenshot = None;
+        return Ok(None);
+    }
     if !check.locked {
         let woke = wake_dark(dev).await?;
-        if !check.uncertain {
-            g.unlock.unlocked_at = Some(Instant::now());
-            g.unlock.passcode_at = None;
-        }
+        g.unlock.unlocked_at = Some(Instant::now());
+        g.unlock.passcode_at = None;
         if woke {
             g.unlock.woke = true;
             // what was read was a dark screen
@@ -78,10 +92,7 @@ pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, F
         if !passcode_lately {
             g.unlock.passcode_at = Some(Instant::now());
         }
-        return Err(Failure::preflight(ictl_l10n::tr!(
-            "手机已锁定且设有锁屏密码，安卓版暂不支持自动解锁；请手动解锁",
-            "The phone is locked with a passcode; automatic unlock isn't available on Android yet, unlock it by hand"
-        )));
+        return Err(passcode_refusal());
     }
     let took = t0.elapsed();
     tracing::info!(
@@ -93,6 +104,15 @@ pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, F
     g.cache.elements = None;
     g.cache.screenshot = None;
     Ok(Some(took))
+}
+
+/// A phone that stays locked once woken and dismissed: it has a passcode (or its lock can't be told gone), refused
+/// before anything of the tool is sent
+fn passcode_refusal() -> Failure {
+    Failure::preflight(ictl_l10n::tr!(
+        "手机已锁定且设有锁屏密码，安卓版暂不支持自动解锁；请手动解锁",
+        "The phone is locked with a passcode; automatic unlock isn't available on Android yet, unlock it by hand"
+    ))
 }
 
 /// Wakes the phone and dismisses its keyguard; whether it went within [`UNLOCK_WAIT`]. Only a read that is sure the

@@ -17,6 +17,7 @@ use ictl_behavior::{Caches, Failure, Surface};
 use ictl_protocol::{AppData, Data, Delivery, FailureStage};
 use tokio::time::Instant;
 
+use super::alert::SYSTEM;
 use super::{device, profile};
 use crate::apps::{
     Installed, LIST_PACKAGES, LIST_THIRD_PARTY, is_package_id, looks_like_package, parse_packages, resolve_app,
@@ -33,6 +34,8 @@ pub(crate) const PM_TIMEOUT: Duration = Duration::from_secs(10);
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// What finds an app's activity for the home screen, before its package id
 const RESOLVE_ACTIVITY: &str = "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER";
+/// What finds the app that opens a link ([`url_handler`]), before the link
+const URL_HANDLER: &str = "cmd package resolve-activity --brief -a android.intent.action.VIEW -d";
 /// How long a launched app or a link may take to come to the front (the iOS daemon's 8 s)
 const LAUNCH_WAIT: Duration = Duration::from_secs(8);
 /// Between two looks at the app in front while an app launches (the iOS daemon's `launch_app`)
@@ -126,8 +129,8 @@ fn quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// The component [`RESOLVE_ACTIVITY`] prints on its last line (`pkg/.Activity`); `None` when it found none (`No
-/// activity found`) or prints something a shell line can't take as it is
+/// The component [`RESOLVE_ACTIVITY`] (or [`URL_HANDLER`]) prints on its last line (`pkg/.Activity`); `None` when it
+/// found none (`No activity found`) or prints something a shell line can't take as it is
 fn launcher_activity(out: &str) -> Option<String> {
     let last = out.lines().map(str::trim).rfind(|l| !l.is_empty())?;
     let component = last.contains('/') && last.chars().all(|c| c.is_ascii_alphanumeric() || "._/$".contains(c));
@@ -276,6 +279,20 @@ pub(crate) async fn terminate_app(g: &mut Inner, app: &str) -> Result<String, Fa
         )));
     }
     Ok(ictl_l10n::trf!("已结束 {pkg}", "Terminated {pkg}"))
+}
+
+/// The app that opens `url` on this phone, as [`open_url`]'s `VIEW` intent would (ruling R16): the package of the
+/// component [`URL_HANDLER`] prints on its last line. `None` when that isn't known: no app opens it, the system's
+/// chooser would ask which one (`android/com.android.internal.app.ResolverActivity`: the system's package, never an
+/// app that opens one), or the look-up failed. A look only: nothing is opened
+pub(crate) async fn url_handler(g: &mut Inner, url: &str) -> Option<String> {
+    let out = device(g).ok()?.shell(&format!("{URL_HANDLER} {}", quote(url)), PM_TIMEOUT).await.ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let component = launcher_activity(&out.text())?;
+    let (pkg, _) = component.split_once('/')?;
+    (pkg != SYSTEM && is_package_id(pkg)).then(|| pkg.to_owned())
 }
 
 /// Opens `url` (a web address or an app's link) with a `VIEW` intent, the url one quoted argument, the phone unlocked
