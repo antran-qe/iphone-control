@@ -4,6 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Android 的老版本：每天夜里跑一次 API 30，也可以手动选 api。fork 上 schedule 默认不开，要在 Actions 页签里启用
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      api:
+        description: "Android API level of the emulator image (android-emulator job)"
+        required: false
+        default: "30"
 
 permissions:
   contents: read
@@ -23,6 +32,7 @@ jobs:
       pull-requests: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
+      android: ${{ steps.android.outputs.android }}
     steps:
       - uses: dorny/paths-filter@v4
         id: filter
@@ -34,8 +44,26 @@ jobs:
               - '!**/*.md'
               - '!docs/**'
               - '!website/**'
+      # 动到 Android 这一侧（或它的真机脚本）的 PR 才起模拟器。默认量词（some）：任何一个路径命中就算
+      - uses: dorny/paths-filter@v4
+        id: android
+        with:
+          filters: |
+            android:
+              - 'crates/ictl-android/**'
+              - 'crates/ictl-android-daemon/**'
+              - 'crates/ictl-behavior/**'
+              - 'crates/ictl-ui/**'
+              - 'crates/ictl-mcp/**'
+              - 'crates/ictl-protocol/**'
+              - 'apps/iphone-control/**'
+              - 'tests/device/**'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
 
   rust:
+    # 夜间和手动触发（schedule / workflow_dispatch）只跑 android-emulator；audit 照常夜里也查一遍
+    if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -104,7 +132,7 @@ jobs:
   macos:
     needs: [changes]
     # changes 在 main 的推送上会跳过，这时照样跑
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -119,10 +147,74 @@ jobs:
       - run: cargo test --workspace --all-features --locked
       - run: cargo clippy --workspace --all-targets --all-features --locked --target x86_64-apple-darwin -- -D warnings
 
+  # Android 设备场景在模拟器上跑一遍（tests/device/android_ci.sh）：守护进程、MCP 和任务的 Android 路径。
+  # 和 macos 一样不在 main 规则集的必过检查里，起步阶段先观察稳定性；动了上面 filter 里的路径的 PR 合入前要看它是绿的。
+  # push/PR 用 API 34，夜间和手动触发用 API 30（schedule 只在默认分支上跑）
+  android-emulator:
+    needs: [changes]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.android == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('[{0}]', github.event.inputs.api || '30') || '[34]') }}
+    env:
+      ARTIFACT_DIR: ${{ github.workspace }}/android-artifacts
+    steps:
+      - uses: actions/checkout@v7
+      # 模拟器要 KVM：runner 上默认没给当前用户权限
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator
+      - run: cargo build --locked -p iphone-control
+      - name: Python test dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -r tests/device/requirements.txt
+      # 代理 APK 的版本和哈希写在 agent.rs 里；缓存按版本分，升级版本后自然换新
+      - name: Agent version
+        id: agent
+        run: |
+          v=$(grep -oE 'AGENT_VERSION: &str = "[0-9]+[.][0-9]+[.][0-9]+"' crates/ictl-android/src/agent.rs | grep -oE '[0-9]+[.][0-9]+[.][0-9]+')
+          test -n "$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-${{ matrix.api }}-x86_64-google_apis
+      - uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/ictl-agent-apks
+          key: u2-agent-${{ steps.agent.outputs.version }}
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          avd-name: ictl-ci
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot-save
+          script: bash tests/device/android_ci.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-emulator-api${{ matrix.api }}
+          path: android-artifacts
+          if-no-files-found: ignore
+
   # 安装方式能用：deb 打得出、装得上；用临时签名发行包校验 install.sh；Homebrew formula 能生成
   packages:
     needs: [changes]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
+    if: ${{ !cancelled() && github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' && (github.event_name != 'pull_request' || needs.changes.outputs.code == 'true') }}
     # 和发布的二进制同一个系统（glibc 2.35）
     runs-on: ubuntu-22.04
     steps:
@@ -162,6 +254,7 @@ jobs:
 
   # Cargo.toml 声明的最低版本（rust-version）要真能编译
   msrv:
+    if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -170,6 +263,7 @@ jobs:
       - run: cargo check --workspace --all-features --locked
 
   secrets:
+    if: ${{ github.event_name != 'schedule' && github.event_name != 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

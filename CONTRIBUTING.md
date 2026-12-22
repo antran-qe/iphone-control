@@ -33,7 +33,7 @@ node --test tests/viewer/*.test.mjs
 # headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
 node tests/viewer/smoke.mjs --binary target/debug/iphone-control
 # vendor/ is upstream code and isn't formatted; check only this repository's packages:
-for p in ictl-types ictl-imaging ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-daemon ictl-mcp ictl-protocol ictl-tasks ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
+for p in ictl-types ictl-imaging ictl-ax ictl-fs ictl-ui ictl-l10n ictl-webinspector ictl-device ictl-wda ictl-sign ictl-unlock ictl-behavior ictl-android ictl-android-daemon ictl-daemon ictl-mcp ictl-protocol ictl-tasks ictl-video ictl-update ictl-viewer iphone-control; do cargo fmt -p $p -- --check; done
 ```
 
 Or, without Rust installed:
@@ -145,6 +145,31 @@ ICTL_ANDROID_SERIAL=emulator-5554 cargo test -p ictl-android-daemon --test emula
 
 `eighteen_tools_on_emulator` sends every tool through the control socket and prints each answer with its time, then uninstalls and reinstalls the agent's test APK and waits for the agent again. `mcp_on_emulator` does `iphone_list_elements` and `iphone_tap_element` through `iphone-control mcp --local`. `carries_on_emulator` prints what a held swipe, a tap sequence and Unicode typing did; it locks the screen only with `ICTL_TEST_LOCK=1`, on an emulator without a screen lock (one with a PIN stays locked until someone types it). The tests leave the emulator at the home screen with the agent running.
 
+## Testing on an Android emulator
+
+The device scripts above run against Android with `--platform android` (or `ICTL_PLATFORM=android`; `iphone-control daemon` reads the same variable): `run.py`, `scenarios.py`, `tasks.py`, `instances.py` and `compare.py --targets android`. They use the Android apps by package id (Clock `com.google.android.deskclock`, Settings `com.android.settings`, Chrome `com.android.chrome`) and a launcher, so the image needs Clock and Settings; Google's `google_apis` images have them. Start an emulator (an AVD with no screen lock: the scripts never type a PIN), then:
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r tests/device/requirements.txt
+# the UiAutomator2 agent's two APKs: version and SHA-256 come from crates/ictl-android/src/agent.rs; it prints the two variables
+python3 tests/device/fetch_agent_apks.py /tmp/ictl-apks      # add `>> "$GITHUB_ENV"` in CI
+export ICTL_U2_SERVER_APK=/tmp/ictl-apks/appium-uiautomator2-server-v10.6.6.apk
+export ICTL_U2_TEST_APK=/tmp/ictl-apks/appium-uiautomator2-server-debug-androidTest.apk
+cargo build -p iphone-control
+ICTL_PLATFORM=android IPHONE_UDID=emulator:<AVD name> \
+  target/debug/iphone-control --socket /tmp/ictl-a.sock --data-dir /tmp/ictl-a daemon &     # as in the section above
+export ICTL_BIN="$PWD/target/debug/iphone-control --socket /tmp/ictl-a.sock --data-dir /tmp/ictl-a"
+export MCP_CMD="$ICTL_BIN mcp --local" ICTL_SOCKET=/tmp/ictl-a.sock
+.venv/bin/python tests/device/scenarios.py --platform android
+.venv/bin/python tests/device/tasks.py --platform android
+```
+
+`tests/device/android_ci.sh` does all of that in one go, the way the CI job `android-emulator` does: it fetches the APKs (the hashes are checked), builds the binary if it isn't there, starts the Android daemon on a socket and data directory of its own, waits up to 180 s for it, runs `scenarios.py` and `tasks.py` with `--platform android`, keeps the logs and `shots/` in `$ARTIFACT_DIR` and stops the daemon it started, by its PID. It prints which of the apps above the image has, and fails at once when Clock or Settings is missing. Run it from the repository root with the emulator the only device `adb devices` lists; `ICTL_CI_AVD` is the AVD's name (default `ictl-ci`, the name CI gives it). It leaves out the `lock` scenario, which locks the screen and would leave an emulator with a PIN locked; `ICTL_CI_LOCK=1` adds it, on an emulator without one.
+
+The scripts are harmless (Home, Settings, Clock, screenshots), but they do drive the device: never run them on a phone with your accounts on it. Whatever the pull request touches, give the emulator's AVD name or the phone's model, the API level and the host in the template. Because the emulator is slower than a phone, timings only mean something against the same emulator on `main` (`run.py --repeat 5 --json` and `compare.py --targets android`).
+
+CI runs the same script in the job `android-emulator` (API 34 on pushes and pull requests; API 30 every night, and on demand from the Actions tab with the `api` input; on a fork the scheduled run has to be enabled in the Actions tab first). It starts for a pull request that touches `crates/ictl-android`, `crates/ictl-android-daemon`, `crates/ictl-behavior`, `crates/ictl-ui`, `crates/ictl-mcp`, `crates/ictl-protocol`, `apps/iphone-control`, `tests/device`, `Cargo.lock` or the workflow itself. **It is not a required check yet** (like `macos`), but a pull request that touches those paths has to show it green before it is merged. The job's artifacts hold the logs and the last screenshot.
+
 ## Rules of thumb
 
 - **Pin exact versions** (`=x.y.z`) and keep `Cargo.lock` committed; upgrade dependencies in separate commits ([D9](docs/decisions.md)).
@@ -183,6 +208,7 @@ Needed when the change touches code that talks to a phone or changes what it doe
 - **No slower, no less stable:** on the same device, run the default steps once more on `main` (or the latest release), and paste both outputs; `run.py --repeat 5 --json` on each and `tests/device/compare.py` do the comparison for you. A step that became clearly slower (more than about 20 %, or by more than 0.5 s) needs a reason. A change that could affect long-running behaviour (WDA start-up and recovery, reconnecting, unlocking, the live picture, timers) also needs a longer run: repeat the default steps for at least an hour, e.g. `for i in $(seq 12); do .venv/bin/python tests/device/run.py || break; sleep 300; done`, and report failures and how the times developed.
 - **What you changed:** also run steps that exercise the change itself (pass them as a JSON list) and paste the output.
 - **The right hardware:** when the change concerns iPad, landscape, an iOS version or a platform, test on that. Changes to macOS-only code go through [docs/dev/macos-verification.md](docs/dev/macos-verification.md).
+- **Which device, by what the change touches:** iOS paths (`crates/ictl-daemon`, `ictl-device`, `ictl-wda`, `ictl-ax`, `ictl-sign`, `ictl-unlock`, `ictl-webinspector`, `ictl-video`) need an iPhone or iPad, as above. Code only the Android daemon uses (`crates/ictl-android`, `ictl-android-daemon`, `ictl-behavior`) needs `tests/device/android_ci.sh` on an emulator ([Testing on an Android emulator](#testing-on-an-android-emulator)); `scenarios.py` and `tasks.py` with `--platform android` is the same thing by hand. Code both platforms use (`crates/ictl-protocol`, `ictl-mcp`, `ictl-update`, `ictl-ui`, `apps/`) needs both: the iPhone steps above and the Android script, and iOS output must not change. Anything an emulator can't show (a cable, a screen lock with a PIN, a maker's own permission dialogs) is tested on an Android phone, or says it wasn't.
 - **In the pull request:** device model, iOS version, Linux or macOS, and the outputs (the `===` lines and the last line are enough; remove private data).
 
 ### 3. Regression cases — every pull request
@@ -201,13 +227,14 @@ Part 2 checks that a change doesn't break what already works; this part shows th
 - **Bug fix: before and after.** Reproduce the bug on `main` (or the release that has it) and show it gone with your branch, on the same device and with the same steps. If the bug can only be reproduced under conditions you can't create, say what you did instead and why.
 - **Feature: end to end.** Exercise the new behaviour the way a user or an agent would (the MCP tool call, the CLI command, the action on the Viewer page), including the error and edge cases it is meant to handle (refused, not trusted, locked, disconnected, landscape, …).
 - **The right hardware and conditions:** the iOS version, device kind (iPhone, iPad), orientation and host OS (Linux, macOS) the change is about. If you don't have them, say which part is untested; the maintainers test it before merging, or the pull request waits.
+- **Android changes:** the proof is an Android emulator or phone, not an iPhone: the same before-and-after or end-to-end steps, with `--platform android`, and the AVD name or phone model, the Android API level and the host in the pull request ([template](.github/PULL_REQUEST_TEMPLATE.md)). A change to a shared crate needs the iPhone proof too.
 - **Attach the results** in the pull request: device model, iOS version, host OS, the exact steps, and their output (tool or command output, `run.py` lines, relevant daemon log lines, a screenshot or recording for anything visible). Remove private data.
 
 ## Pull requests
 
 - Keep them focused; describe what changed and why.
 - The tests above pass and are reported in the template ([Required tests](#required-tests)). Bug fixes and features without real-device results are not merged.
-- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings` (both `--all-features` and default features), rustdoc (`-D warnings`, public and private items), regression-case and device-helper checks, unit tests (Linux CI installs `ffmpeg` with `ICTL_TEST_REQUIRE_FFMPEG=1` so video tests never silently skip), headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
+- Required CI checks (`rust`, `msrv`, `secrets`, `packages`) must pass: format, clippy with `-D warnings` (both `--all-features` and default features), rustdoc (`-D warnings`, public and private items), regression-case and device-helper checks, unit tests (Linux CI installs `ffmpeg` with `ICTL_TEST_REQUIRE_FFMPEG=1` so video tests never silently skip), headless Chrome viewer smoke tests and terminal-menu PTY tests on Linux, the MSRV check, gitleaks, and package checks (`.deb`, `install.sh`, the Homebrew formula). PRs also run `audit` (`cargo audit` dependency advisory check) and, when they touch the Android paths listed in [Testing on an Android emulator](#testing-on-an-android-emulator), `android-emulator` (the Android device scenarios on an emulator; not required yet, but it has to be green for those paths); `macos` (clippy, tests, and `x86_64-apple-darwin` check) is reported on PRs as a non-blocking check so GitHub macOS runner queues don't block merges; if it fails, check whether the failure is real before merging code changes.
 - User-visible changes get a line in [CHANGELOG.md](CHANGELOG.md) and [CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md) under *Unreleased* (a Chinese line is welcome but optional for outside contributors; maintainers add it before release). See [Changelog entries](#changelog-entries).
 
 ### Changelog entries

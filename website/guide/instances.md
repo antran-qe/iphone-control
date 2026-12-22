@@ -31,6 +31,20 @@ iphone-control instance add ipad --device <另一台的 UDID>
 - 设置目录用默认的 `~/.config/iphone-control`，数据目录用默认的 `~/.local/share/iphone-control`（不支持改过的 `XDG_CONFIG_HOME`、`XDG_DATA_HOME` 或 `ICTL_DATA_DIR`）；
 - 登录过 Apple ID 时，Anisette 状态要先确认来源：旧版本生成的状态没有记录，`instance add` 会提示先运行 `iphone-control login --reprovision-anisette`（确知就是现在配置的地址生成的，也可以 `--confirm-anisette-origin`）。
 
+## Android 实例 {#android}
+
+Android 手机或模拟器用同样的办法加实例，多一个 `--platform android`。设备写 Android 守护进程用的 id：手机是序列号（`ro.serialno`），模拟器是 `emulator:<AVD 名>`（不是 `emulator-5554`，它会随启动顺序变）。
+
+```bash
+iphone-control instance add pixel --platform android --device <序列号>
+iphone-control instance add emu --platform android --device emulator:<AVD 名>
+```
+
+- 登记写在 `~/.config/iphone-control/instances-android/pixel.env`，和 iPhone 的 `instances/` 并排。命名实例的平台就是它登记在哪个目录；shell 里或实例自己设置里的 `ICTL_PLATFORM` 改不了它。默认实例仍然按 `ICTL_PLATFORM`。
+- 一个名字只属于一个平台：两边的登记里任何一边已有它（或有没做完的 `.pending`），`instance add` 就拒绝。`instance list`、`remove`、`check`、`update` 两边都看。
+- 主机要有 `adb` 并且它的服务在运行（`adb start-server`），手机要允许 USB 调试，UiAutomator2 代理的两个 APK 要放到位；`iphone-control setup`（会问你控制哪个平台）会说放在哪、去哪下载。不需要签名，也不涉及 Apple ID。
+- App 按包名（`com.android.settings`）或包名的唯一一段找，按显示名找还没有。只有 iPhone 才有的功能（Wi-Fi 控制、Safari 网页检查器、实时画面）会答「Not available on Android」。
+
 ## 使用
 
 ```bash

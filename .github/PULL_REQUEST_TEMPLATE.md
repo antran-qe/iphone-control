@@ -16,6 +16,8 @@
 ### 2. Real-device regression
 
 - Device, iOS version, host (Linux / macOS): <!-- e.g. iPhone 15 Pro Max, iOS 27.0.1, Debian 12 -->
+- Android (when the change touches the Android side): <!-- device model or AVD name, API level, host; e.g. Pixel 8a, API 36, Debian 12; or an emulator, API 34, macOS -->
+- [ ] Android: `tests/device/android_ci.sh` (or `scenarios.py` and `tasks.py` with `--platform android`) passes on this branch; the `android-emulator` check is green if the change touches its paths (CONTRIBUTING.md, "Testing on an Android emulator")
 - [ ] `tests/device/run.py` default steps pass on this branch (exit code 0)
 - [ ] `tests/device/scenarios.py` passes on this branch: <!-- which scenarios; `lock` / `url` if the change concerns them -->
 - [ ] The same steps on `main` or the latest release, same device, for comparison (`run.py --repeat 5 --json`, `compare.py`); no step clearly slower, or why:
@@ -43,6 +45,7 @@ main / latest release:
 <!-- Required for every bug fix and every new feature; without it the pull request is not merged. 所有 bug 修复和新功能都必须附真机测试结果，否则不予合并。Unit tests, mocks, simulated states and headless browsers don't count here. -->
 
 - Device, iOS version, host (Linux / macOS):
+- Android, if the proof is on Android: model or AVD name, API level, host:
 - [ ] Bug fix: reproduced on `main` / the release, gone with this branch, same device and steps
 - [ ] Feature: exercised end to end (MCP tool, CLI command or Viewer action), including the error and edge cases it handles
 - Untested conditions (device kind, iOS version, orientation, host OS), if any:

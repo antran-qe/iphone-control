@@ -31,6 +31,20 @@ Before adding:
 - the settings directory is the default `~/.config/iphone-control` and the data directory the default `~/.local/share/iphone-control` (a changed `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `ICTL_DATA_DIR` isn't supported);
 - if you signed in to an Apple ID, the anisette state's origin must be known: an older version didn't record it, and `instance add` asks you to run `iphone-control login --reprovision-anisette` first (or `--confirm-anisette-origin` if you know it came from the address configured now).
 
+## Android instances {#android}
+
+An Android phone or emulator gets an instance the same way, with `--platform android`. The device is the id the Android daemon uses: a phone's serial number (`ro.serialno`), an emulator's `emulator:<AVD name>` (not `emulator-5554`, which changes with the start order).
+
+```bash
+iphone-control instance add pixel --platform android --device <serial>
+iphone-control instance add emu --platform android --device emulator:<AVD name>
+```
+
+- The registration goes to `~/.config/iphone-control/instances-android/pixel.env`, next to `instances/` for iPhones. The platform of a named instance is the directory it is registered in; an `ICTL_PLATFORM` in your shell or in the instance's own settings doesn't change it. The default instance still follows `ICTL_PLATFORM`.
+- A name belongs to one platform: if either registry already holds it (or an unfinished `.pending`), `instance add` refuses it. `instance list`, `remove`, `check` and `update` look at both.
+- The host needs `adb` with its server running (`adb start-server`), the phone must have allowed USB debugging, and the UiAutomator2 agent's two APKs must be in place; `iphone-control setup` (it asks which platform you control) says where they go and where to download them. Nothing is signed and no Apple ID is involved.
+- Apps are named by package id (`com.android.settings`) or a unique part of one; lookup by display name isn't there yet. The tools that exist only on an iPhone (Wi-Fi control, the Safari web inspector, the live picture) answer "Not available on Android".
+
 ## Use
 
 ```bash

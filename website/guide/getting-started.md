@@ -17,6 +17,10 @@ description: "在 Linux 或 macOS 上安装 iphone-control、配对真实 iPhone
 不要同时运行两份 iphone-control，或其他基于 usbmuxd 的工具（go-ios、pymobiledevice3 等）连同一部手机。
 :::
 
+::: tip Android
+真实的 Android 手机或模拟器也可以控制，走 adb 和 UiAutomator2 代理：运行 `iphone-control setup` 选 Android（或用 `ICTL_PLATFORM=android` 启动守护进程）。主机上要有 `adb`，手机要打开 USB 调试；不需要签名，也不涉及 Apple ID。安装方式和下面一样；`setup` 会说明代理的两个 APK 文件放在哪、去哪下载（它不会自动下载）。本页其余部分讲 iPhone 和 iPad。多台设备同时用见[多实例](./instances#android)。
+:::
+
 ## 1. 安装 {#install}
 
 三种方式任选一种，均以普通用户安装（不要用 root 或 `sudo` 运行 `iphone-control`）。不知道选哪种时可先看下表：
