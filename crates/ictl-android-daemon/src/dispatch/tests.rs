@@ -692,3 +692,34 @@ async fn recheck_accepts_a_permission_dialog_that_appeared_after_the_gate() {
     assert_eq!(r.ops().await, ["tap_count(10,20, 1)"]);
     assert!(asked_nothing(&events(&task).await));
 }
+
+/// Fix round 1: "Open a link" approved for a link no app is known to open: it is opened, and nothing joins the scope
+#[tokio::test]
+async fn approving_a_link_whose_app_is_unknown_opens_it_and_adds_nothing() {
+    let d = device()
+        .with_shell(URL_HANDLER, stdout("No activity found\n"))
+        .with_surface(|s| s.with_foregrounds([Some(LAUNCHER), Some(CHROME)]).with_trees([drawn()]));
+    let r = rig(d).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let (sending, question) = asked(&r, &task, &token, open_url()).await;
+    assert!(question.contains(r#""action":"Open a link""#), "{question}");
+    assert_eq!(text(answer(&r, &task, true, sending).await), format!("Opened {URL} (foreground {CHROME})"));
+    assert!(r.ops().await.contains(&format!("shell(am start -a android.intent.action.VIEW -d '{URL}')")));
+    let opened = events(&task).await.remove(0);
+    let apps = format!(r#""apps":["com.example","{LAUNCHER}","com.android.launcher3","com.android.systemui"]"#);
+    assert!(opened.contains(&apps), "{opened}");
+    assert!(!task.within_scope(&Target::Foreground(CHROME.into())), "nothing joined the scope");
+    assert!(!task.within_scope(&Target::Foreground("android".into())));
+}
+
+/// Fix round 1: the phone can't be asked which app opens the link (the command didn't run): said so, nobody asked
+#[tokio::test]
+async fn a_link_whose_look_up_fails_is_refused_not_asked() {
+    let r = rig(device().fail_op("shell", Failure::msg("device offline"))).await;
+    let (task, token) = r.open(&["com.example"]).await;
+    let (message, failure) = error(r.call(open_url(), with_token(&token)).await);
+    assert!(message.contains("device offline"), "{message}");
+    assert_eq!(failure, PREFLIGHT);
+    assert!(asked_nothing(&events(&task).await));
+    assert_eq!(r.ops().await, [format!("shell({URL_HANDLER} -d '{URL}')")], "nothing opened");
+}

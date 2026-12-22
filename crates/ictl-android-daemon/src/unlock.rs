@@ -38,6 +38,10 @@ pub(crate) struct Unlock {
     /// The phone was unlocked for the request being answered, which took this long (the answer says so,
     /// [`with_unlock_note`])
     pub(crate) took: Option<Duration>,
+    /// When the phone was last woken and dismissed for a lock state that can't be told for sure (`uncertain`) and
+    /// stayed so; `None` once it is seen unlocked. Within [`PASSCODE_RECHECK`] such a phone is only looked at, not
+    /// woken and dismissed again (its PIN screen raised at every call). Not a passcode: the status doesn't say one
+    pub(crate) uncertain_at: Option<Instant>,
     /// The last [`ensure_unlocked`] woke a dark screen with no keyguard: a picture taken now may still be black as it
     /// comes on
     pub(crate) woke: bool,
@@ -46,38 +50,75 @@ pub(crate) struct Unlock {
 /// The phone unlocked before a tool looks or acts. Not locked: `None`. Locked: woken (`WAKEUP`), its keyguard
 /// dismissed, and asked again until it is surely gone: `Some(took)`. A keyguard that stays (or can't be told gone)
 /// has a passcode: refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] a phone still locked is
-/// refused without being woken again. A lock state that can't be told for sure (`uncertain`) isn't taken as unlocked:
-/// the phone is woken and its keyguard dismissed once, then read again ([`dismiss`]); sure it is unlocked, it goes
-/// ahead (`None`: it may not have been locked), still not sure, refused before anything of the tool is sent, as a
-/// passcode is. Not locked but dark: woken ([`wake_dark`])
+/// refused without being woken again. Not locked but dark: woken ([`wake_dark`]).
+///
+/// A lock state that can't be told for sure (`uncertain`) isn't taken as unlocked before input: the phone is woken
+/// and its keyguard dismissed once, then read again ([`dismiss`]); sure it is unlocked, it goes ahead (`None`: it
+/// may not have been locked), still not sure, refused before anything of the tool is sent, as a passcode is, and for
+/// [`PASSCODE_RECHECK`] ([`Unlock::uncertain_at`]) only read again, not woken. Within a passcode's
+/// [`PASSCODE_RECHECK`] it is refused at once. A look goes on whatever: [`ensure_unlocked_for_look`]
 pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, Failure> {
+    ensure(g, Use::Input).await
+}
+
+/// [`ensure_unlocked`] before a tool that only looks (a screenshot, the element tree, a wait): a lock state still
+/// uncertain once woken and dismissed (or within the cooldowns) doesn't refuse it; it goes on as before phase 3b, a
+/// dark screen woken, and nothing is kept as unlocked
+pub(crate) async fn ensure_unlocked_for_look(g: &mut Inner) -> Result<Option<Duration>, Failure> {
+    ensure(g, Use::Look).await
+}
+
+/// What the phone is unlocked for ([`ensure`])
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Use {
+    /// A tool that only looks
+    Look,
+    /// A tool that sends input (taps, keys, text, launches)
+    Input,
+}
+
+async fn ensure(g: &mut Inner, to: Use) -> Result<Option<Duration>, Failure> {
     g.unlock.woke = false;
     if g.unlock.unlocked_at.is_some_and(|t| t.elapsed() < UNLOCK_CACHE_TTL) {
         return Ok(None);
     }
     let t0 = Instant::now();
     let passcode_lately = g.unlock.passcode_at.is_some_and(|t| t.elapsed() < PASSCODE_RECHECK);
+    let uncertain_lately = g.unlock.uncertain_at.is_some_and(|t| t.elapsed() < PASSCODE_RECHECK);
     let why = agent_unavailable(&g.state);
     let Some(dev) = g.surface() else { return Err(Failure::preflight(why)) };
     let check = dev.lock_state().await.map_err(not_sent)?;
     if check.uncertain {
-        // minor 3 of the 3a final review: a keyguard the dump can't confirm gone may still take the tap
-        if !dismiss(dev).await? {
+        // minor 3 of the 3a final review: a keyguard the dump can't confirm gone may still take the tap. Woken and
+        // dismissed once, then only read for a while: never the PIN screen raised at every call
+        let round = !passcode_lately && !uncertain_lately;
+        let sure = round && dismiss(dev).await?;
+        // a look goes on, as before; a dark screen is woken (no dismiss: no PIN screen raised)
+        let woke = !round && to == Use::Look && wake_dark(dev).await?;
+        if sure {
+            g.unlock.unlocked_at = Some(Instant::now());
+            g.unlock.passcode_at = None;
+            g.unlock.uncertain_at = None;
+        } else if round {
+            g.unlock.uncertain_at = Some(Instant::now());
+        }
+        if !sure && to == Use::Input {
             return Err(passcode_refusal());
         }
-        g.unlock.unlocked_at = Some(Instant::now());
-        g.unlock.passcode_at = None;
-        // woken: a picture taken now may still be black as the screen comes on, and what was read may be the lock
-        // screen
-        g.unlock.woke = true;
-        g.cache.elements = None;
-        g.cache.screenshot = None;
+        // woken (a look after the round, too): a picture taken now may still be black as the screen comes on, and
+        // what was read may be the lock screen
+        if round || woke {
+            g.unlock.woke = true;
+            g.cache.elements = None;
+            g.cache.screenshot = None;
+        }
         return Ok(None);
     }
     if !check.locked {
         let woke = wake_dark(dev).await?;
         g.unlock.unlocked_at = Some(Instant::now());
         g.unlock.passcode_at = None;
+        g.unlock.uncertain_at = None;
         if woke {
             g.unlock.woke = true;
             // what was read was a dark screen
@@ -99,7 +140,7 @@ pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, F
         "{}",
         ictl_l10n::log_trf!("已自动解锁(用时 {:.1} 秒)", "Unlocked automatically ({:.1} s)", took.as_secs_f64())
     );
-    g.unlock = Unlock { unlocked_at: Some(Instant::now()), passcode_at: None, took: Some(took), woke: false };
+    g.unlock = Unlock { unlocked_at: Some(Instant::now()), took: Some(took), ..Unlock::default() };
     // what was read was the lock screen
     g.cache.elements = None;
     g.cache.screenshot = None;

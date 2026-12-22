@@ -282,17 +282,19 @@ pub(crate) async fn terminate_app(g: &mut Inner, app: &str) -> Result<String, Fa
 }
 
 /// The app that opens `url` on this phone, as [`open_url`]'s `VIEW` intent would (ruling R16): the package of the
-/// component [`URL_HANDLER`] prints on its last line. `None` when that isn't known: no app opens it, the system's
-/// chooser would ask which one (`android/com.android.internal.app.ResolverActivity`: the system's package, never an
-/// app that opens one), or the look-up failed. A look only: nothing is opened
-pub(crate) async fn url_handler(g: &mut Inner, url: &str) -> Option<String> {
-    let out = device(g).ok()?.shell(&format!("{URL_HANDLER} {}", quote(url)), PM_TIMEOUT).await.ok()?;
+/// component [`URL_HANDLER`] prints on its last line. `Ok(None)` when the phone says no app is known: none opens it,
+/// the system's chooser would ask which one (`android/com.android.internal.app.ResolverActivity`: the system's
+/// package, never an app that opens one), or the look-up printed nothing usable. `Err` when the phone can't be asked
+/// (no agent, the command didn't run): nothing was sent. A look only: nothing is opened
+pub(crate) async fn url_handler(g: &mut Inner, url: &str) -> Result<Option<String>, Failure> {
+    let cmd = format!("{URL_HANDLER} {}", quote(url));
+    let out = device(g)?.shell(&cmd, PM_TIMEOUT).await.map_err(|f| Failure::preflight(f.message))?;
     if out.code != 0 {
-        return None;
+        return Ok(None);
     }
-    let component = launcher_activity(&out.text())?;
-    let (pkg, _) = component.split_once('/')?;
-    (pkg != SYSTEM && is_package_id(pkg)).then(|| pkg.to_owned())
+    let Some(component) = launcher_activity(&out.text()) else { return Ok(None) };
+    let pkg = component.split_once('/').map_or("", |(pkg, _)| pkg);
+    Ok((pkg != SYSTEM && is_package_id(pkg)).then(|| pkg.to_owned()))
 }
 
 /// Opens `url` (a web address or an app's link) with a `VIEW` intent, the url one quoted argument, the phone unlocked

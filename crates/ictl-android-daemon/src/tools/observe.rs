@@ -11,7 +11,7 @@ use ictl_protocol::{Data, ElementSelector, ScrollCollect};
 
 use super::{device, parts};
 use crate::core::Inner;
-use crate::unlock::ensure_unlocked;
+use crate::unlock::{ensure_unlocked, ensure_unlocked_for_look};
 
 /// How far from the left and right edges a scroll collection swipes, in dp: with gesture navigation a swipe from an
 /// edge is the system's back gesture, not a scroll
@@ -37,7 +37,7 @@ pub(crate) async fn list_elements(
             )));
         }
     } else {
-        ensure_unlocked(g).await?;
+        ensure_unlocked_for_look(g).await?;
     }
     let (dev, cache) = parts(g)?;
     run::list_elements(dev, cache, filter, limit, max_age).await
@@ -59,7 +59,7 @@ pub(crate) async fn wait_for(
     disappeared: bool,
     may_continue: &mut (dyn FnMut() -> bool + Send),
 ) -> Result<String, Failure> {
-    ensure_unlocked(g).await?;
+    ensure_unlocked_for_look(g).await?;
     let dev = device(g)?;
     run::wait_for(dev, text, selector, timeout, disappeared, may_continue).await
 }

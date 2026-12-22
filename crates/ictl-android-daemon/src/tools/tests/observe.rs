@@ -19,6 +19,7 @@ const SETTINGS: &str = "com.android.settings";
 const PERMISSIONS: &str = "com.google.android.permissioncontroller";
 const LOCKED: LockCheck = LockCheck { locked: true, uncertain: false };
 const UNLOCKED: LockCheck = LockCheck { locked: false, uncertain: false };
+const UNCERTAIN: LockCheck = LockCheck { locked: false, uncertain: true };
 const PASSCODE: &str =
     "The phone is locked with a passcode; automatic unlock isn't available on Android yet, unlock it by hand";
 const UNLOCK_NOTE: &str = " (the phone was locked and was unlocked first, which took ";
@@ -344,4 +345,19 @@ async fn systemui_dialog_is_an_alert_but_its_shade_is_not() {
     let r = rig(device().with_surface(|s| s.with_foregrounds([systemui]).with_trees([dialog, shade]))).await;
     assert!(alert_of(&r).await.1.is_some());
     assert_eq!(alert_of(&r).await, (String::new(), None));
+}
+
+/// Fix round 1: a lock state still uncertain once woken and dismissed refuses input alone. A screenshot and the
+/// element tree go on as before phase 3b (nothing kept as unlocked); a tap is refused and nothing is sent
+#[tokio::test(start_paused = true)]
+async fn an_uncertain_lock_refuses_input_but_not_a_look() {
+    let r = rig(device().with_surface(|s| s.with_locks([UNCERTAIN]).with_pngs([blue()]))).await;
+    caption(call(&r, shot(0)).await);
+    text(call(&r, list(false)).await);
+    assert!(r.d.inner.lock().await.unlock.unlocked_at.is_none(), "not kept as unlocked");
+    let (message, failure) = error(call(&r, Request::Tap { x: 10.0, y: 20.0, count: 1 }).await);
+    assert_eq!((message.as_str(), failure), (PASSCODE, PREFLIGHT));
+    let ops = r.d.inner.lock().await.surface().expect("a device").fake().ops();
+    let sent: Vec<_> = ops.iter().filter(|o| !o.starts_with("shell(dumpsys power)")).collect();
+    assert_eq!(sent, ["key(224)", "shell(wm dismiss-keyguard)"], "woken and dismissed once, nothing tapped");
 }

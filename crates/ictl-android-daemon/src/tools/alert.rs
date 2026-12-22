@@ -41,9 +41,7 @@ pub(crate) async fn alert_check(g: &mut Inner) -> Result<(String, Option<String>
         return Ok((String::new(), None));
     }
     let tree = dev.tree().await?;
-    if !system_dialog_up(profile, &owner, &tree) {
-        return Ok((String::new(), None));
-    }
+    // [`system_dialog_up`]: the owner is a dialog's (above) and the tree shows one
     let Some(dialog) = tree.alert() else { return Ok((String::new(), None)) };
     let text = [&dialog.label, &dialog.name].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or(owner);
     Ok((alert_msg(&text), Some(text)))

@@ -17,7 +17,7 @@ use ictl_tasks::{Admission, Check, Target, Task, scope_check};
 use tokio::sync::MutexGuard;
 
 use crate::core::{Daemon, Inner};
-use crate::dispatch::{Gone, Waiting, acquire};
+use crate::dispatch::{Gone, Waiting, acquire, failure_response};
 use crate::tools;
 use crate::tools::alert::{dialog_owner, system_dialog_up};
 
@@ -100,7 +100,8 @@ impl Daemon {
             Check::AlwaysWhenScoped { action, detail } => Target::AlwaysWhenScoped { action, detail },
             Check::Url(u) => {
                 let mut g = self.lock_counted(gone, endpoint).await?;
-                url_target(tools::apps::url_handler(&mut g, &u).await, &u)
+                // the phone can't be asked: said so, nobody is asked about a link that can't be opened anyway
+                url_target(tools::apps::url_handler(&mut g, &u).await.map_err(failure_response)?, &u)
             }
             // web pages are iOS's alone (refused before here)
             Check::Page => return Ok(Gated::default()),
