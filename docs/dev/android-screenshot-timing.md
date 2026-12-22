@@ -1,6 +1,6 @@
 # Android 截图的耗时分布
 
-`iphone_screenshot` 在 Android 上从调用到返回，时间花在哪几段。给控制台画面的决定（D32，见实施计划 `docs/superpowers/plans/2026-12-22-android-viewer-v1.md`）选方案用的基线：先知道一张截图慢在哪，才知道控制台逐帧取图时哪一段要绕开。
+`iphone_screenshot` 在 Android 上从调用到返回，时间花在哪几段。给控制台画面的决定（[D32](../decisions.md#d32android-控制台的画面转发-uiautomator2-自带的-mjpeg不逐帧截图2026-12-22)，见实施计划 `docs/superpowers/plans/2026-12-22-android-viewer-v1.md`）选方案用的基线：先知道一张截图慢在哪，才知道控制台逐帧取图时哪一段要绕开。
 
 ## 怎么测的
 
@@ -15,7 +15,7 @@
 | `encode` | `imaging::answer_decoded`：缩放并编成 JPEG |
 | `total` | 从进入 `screenshot` 到图片编好的总时间（不含 MCP 往返和回包的 base64） |
 
-复用上一张图（`max_age_ms`）时没有 `agent` 和 `decode`，这两项记 0。下面的数字都是不复用的整屏截图。
+复用上一张图（`max_age_ms`）时没有 `agent` 和 `decode`，这两项记 0。截图失败（读不到屏幕、代理报错）时不打这一行，日志里没有它不代表没有截图请求。下面的数字都是不复用的整屏截图。
 
 打开日志：守护进程的日志过滤器读 `ICTL_LOG`（`apps/iphone-control/src/main.rs`），不读 `RUST_LOG`：
 
@@ -53,7 +53,7 @@ ICTL_LOG=ictl_android_daemon::timing=debug ICTL_PLATFORM=android IPHONE_UDID=emu
 
 只写数字直接指出的地方，这次没有改任何东西。
 
-- **`agent` 是大头。** release 下占 `total` 的约 89%（650.5 / 728.8），其余几段加起来不到 70 毫秒。要缩短一张截图的时间，只有这一段值得动。这一段里 UiAutomator2 自己编 PNG、经 adb 转发的 HTTP 传输、base64 解码各占多少，现在的日志分不开；要往下优化，先把这一段再拆开量。
+- **`agent` 是大头。** release 下占 `total` 的约 89%（650.5 / 728.8）。量到的其余几段（`unlock_check`、`display`、`decode`、`encode`）加起来约 63 毫秒，另有约 15 毫秒是各段之间的零碎开销。要缩短一张截图的时间，只有这一段值得动。这一段里 UiAutomator2 自己编 PNG、经 adb 转发的 HTTP 传输、base64 解码各占多少，现在的日志分不开；要往下优化，先把这一段再拆开量。
 - **解码和编码在 release 下各约 19 毫秒**，合计 39 毫秒，约 5%。不值得为它改结构。
 - **`display` 约 25 毫秒**，每次截图都要读一次尺寸和旋转，约 3%。截图用的旋转是读这一次得到的，所以不能随便省；真要省也只省这 25 毫秒。
 - **`unlock_check` 问一次 40～80 毫秒**，1.5 秒缓存内是 0。连续取图（控制台）本来就落在缓存内，不用管；间隔超过 1.5 秒的单次截图每次付这一笔。
