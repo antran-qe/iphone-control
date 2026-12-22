@@ -84,8 +84,13 @@ trap 'exit 143' TERM
 # ---- the emulator
 say "adb devices"
 adb devices | tee "$ARTIFACT_DIR/adb-devices.txt"
-adb wait-for-device
-n=$(adb devices | awk 'NR > 1 && $2 == "device"' | wc -l | tr -d ' ')
+# a bounded wait (about 300 s; macOS has no `timeout`)
+n=0
+for _ in $(seq 150); do
+  n=$(adb devices | awk 'NR > 1 && $2 == "device"' | wc -l | tr -d ' ')
+  [ "$n" -ge 1 ] && break
+  sleep 2
+done
 [ "$n" = 1 ] || die "adb lists $n devices; this script needs the emulator to be the only one"
 for _ in $(seq 120); do
   [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break
@@ -143,7 +148,8 @@ ready=0
 start=$SECONDS
 while [ $((SECONDS - start)) -lt "$READY_SECS" ]; do
   kill -0 "$DAEMON_PID" 2>/dev/null || { tail -n 40 "$ARTIFACT_DIR/daemon.log" >&2; die "the daemon exited before it was ready"; }
-  if ctl status > "$ARTIFACT_DIR/status.txt" 2>&1 && grep -q 'Ready' "$ARTIFACT_DIR/status.txt"; then
+  if ctl status > "$ARTIFACT_DIR/status.txt" 2>&1 && grep -Eq '^State +Ready$' "$ARTIFACT_DIR/status.txt" \
+     && grep -Eq '^Agent ready: yes$' "$ARTIFACT_DIR/status.txt"; then
     ready=1
     break
   fi

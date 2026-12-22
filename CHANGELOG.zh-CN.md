@@ -15,8 +15,6 @@
 - Android 实例：`iphone-control instance add <名字> --platform android` 给一台 Android 手机或模拟器单独一个守护进程，和 iPhone 的实例并存（`instance list`、`remove`、`check`、`update` 两边都看）；`setup` 会问控制哪个平台，并带你走 Android 手机的步骤。
 - Android 输入：`\n` 之后的文字打进 Return 之后有焦点的输入框，任务记录里不显示打了什么字。
 - 守护进程是 Android 的，MCP 服务就对 agent 讲 Android：说明和每个工具的描述都说 Android、包名、`back`、`recents`，iPhone 的文字逐字节不变；iPhone 上的 `back`、`recents` 在发出前就被拒绝。App 按包名或包名的唯一一段找，按显示名找还没有。
-- 真机测试脚本（`run.py`、`scenarios.py`、`tasks.py`、`instances.py`、`compare.py`）支持 `--platform android`；`fetch_agent_apks.py` 下载并校验 UiAutomator2 代理的 APK。
-- CI 在模拟器上跑 Android 的真机场景（任务 `android-emulator`、`tests/device/android_ci.sh`），PR 动了 Android 代码时才跑，暂时不是必过检查。
 
 ## [0.5.1] - 2026-12-12
 

@@ -11,8 +11,9 @@ on:
     inputs:
       api:
         description: "Android API level of the emulator image (android-emulator job)"
-        required: false
-        default: "30"
+        type: choice
+        options: ["30", "31", "32", "33", "34", "35", "36"]
+        default: "34"
 
 permissions:
   contents: read
@@ -20,7 +21,7 @@ permissions:
 # 同一个 PR 推了新提交，就取消旧提交还没跑完的那次：macOS runner 少，旧运行会占着队列，
 # 后面的排到超时被取消。main 上的每次推送都跑完
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -44,7 +45,9 @@ jobs:
               - '!**/*.md'
               - '!docs/**'
               - '!website/**'
-      # 动到 Android 这一侧（或它的真机脚本）的 PR 才起模拟器。默认量词（some）：任何一个路径命中就算
+      # 动到 Android 这一侧（或它的真机脚本）的 PR 才起模拟器。路径是 ictl-android-daemon、ictl-android、ictl-mcp 和 apps/iphone-control
+      # 经 Cargo.toml 的 path 依赖传递依赖的工作区 crate（不含只给 iOS 用的 ictl-daemon、ictl-device、ictl-wda、ictl-ax、ictl-sign、
+      # ictl-unlock、ictl-webinspector、ictl-video）；加了新的依赖要同步这里。默认量词（some）：任何一个路径命中就算
       - uses: dorny/paths-filter@v4
         id: android
         with:
@@ -53,9 +56,16 @@ jobs:
               - 'crates/ictl-android/**'
               - 'crates/ictl-android-daemon/**'
               - 'crates/ictl-behavior/**'
-              - 'crates/ictl-ui/**'
+              - 'crates/ictl-fs/**'
+              - 'crates/ictl-imaging/**'
+              - 'crates/ictl-l10n/**'
               - 'crates/ictl-mcp/**'
               - 'crates/ictl-protocol/**'
+              - 'crates/ictl-tasks/**'
+              - 'crates/ictl-types/**'
+              - 'crates/ictl-ui/**'
+              - 'crates/ictl-update/**'
+              - 'crates/ictl-viewer/**'
               - 'apps/iphone-control/**'
               - 'tests/device/**'
               - 'Cargo.lock'
@@ -185,12 +195,8 @@ jobs:
           v=$(grep -oE 'AGENT_VERSION: &str = "[0-9]+[.][0-9]+[.][0-9]+"' crates/ictl-android/src/agent.rs | grep -oE '[0-9]+[.][0-9]+[.][0-9]+')
           test -n "$v"
           echo "version=$v" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-${{ matrix.api }}-x86_64-google_apis
+      # 没有 AVD 缓存：android-emulator-runner 默认每次重建 AVD（force-avd-creation），再加上 -no-snapshot-save 不留快照，
+      # 缓存下来的几个 GB 从来用不上；要缓存得先有一步在缓存未命中时生成快照，等稳定了再说
       - uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/ictl-agent-apks
