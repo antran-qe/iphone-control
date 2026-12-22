@@ -152,37 +152,88 @@ pub(crate) async fn screenshot(
     region: Option<(f64, f64, f64, f64)>,
     max_age: Duration,
 ) -> Result<Response, Failure> {
+    let started = Instant::now();
     ensure_unlocked_for_look(g).await?;
+    let unlock_check = started.elapsed();
     let unlocked_now = g.unlock.took.is_some();
     // a screen woken just now may still be black as it comes on: not said to be protected
     let woke = g.unlock.woke;
     let note = |thumb: &[u8]| if woke { "" } else { secure_note(thumb) };
     let (dev, cache) = parts(g)?;
     // the picture is taken in the rotation this reads ([`Surface::screenshot_png`])
+    let stage = Instant::now();
     let screen = dev.screen().await?;
+    let display = stage.elapsed();
     if let Some(shot) = reusable_shot(&cache.screenshot, max_age, unlocked_now) {
         let (img, thumb, via) = (Arc::clone(&shot.img), shot.thumb.clone(), shot.via);
+        let stage = Instant::now();
         let (jpeg, caption, geometry) =
             on_blocking_thread(move || imaging::answer_decoded(&img, screen, region, via)).await?;
+        log_timing(Timing {
+            unlock_check,
+            display,
+            encode: stage.elapsed(),
+            total: started.elapsed(),
+            ..Timing::default()
+        });
         let caption = caption + note(&thumb);
         cache.seen.saw_thumb(thumb);
         return Ok(Response::image(encode(&jpeg), caption, Some(geometry)));
     }
+    let stage = Instant::now();
     let png = dev.screenshot_png().await?;
+    let agent = stage.elapsed();
     let at = Instant::now();
     let png_len = png.len();
     // `imaging::answer`, keeping the decoded picture for the next request within its `max_age_ms`
-    let (img, jpeg, caption, geometry, thumb) = on_blocking_thread(move || {
+    let (img, jpeg, caption, geometry, thumb, decode, resize) = on_blocking_thread(move || {
+        let stage = Instant::now();
         let (img, thumb) = imaging::decode_with_thumb(&png)?;
+        let decode = stage.elapsed();
+        let stage = Instant::now();
         let (jpeg, caption, geometry) = imaging::answer_decoded(&img, screen, region, SHOT_VIA)?;
-        Ok((img, jpeg, caption, geometry, thumb))
+        Ok((img, jpeg, caption, geometry, thumb, decode, stage.elapsed()))
     })
     .await?;
+    log_timing(Timing { unlock_check, display, agent, decode, encode: resize, total: started.elapsed() });
     let caption = caption + note(&thumb);
     // a region is the whole screen's picture too: the next action is compared with all of it
     cache.seen.saw_thumb(thumb.clone());
     cache.screenshot = Some(CachedShot { at, img: Arc::new(img), thumb, png_len, via: SHOT_VIA });
     Ok(Response::image(encode(&jpeg), caption, Some(geometry)))
+}
+
+/// Where a screenshot's time went, by stage. A stage a request did not run (the agent and the decoding, when a kept
+/// picture is used again) is zero
+#[derive(Default)]
+struct Timing {
+    /// `ensure_unlocked_for_look`
+    unlock_check: Duration,
+    /// `Surface::screen`
+    display: Duration,
+    /// `Surface::screenshot_png`: the agent's HTTP call and the base64
+    agent: Duration,
+    /// `imaging::decode_with_thumb`
+    decode: Duration,
+    /// `imaging::answer_decoded`: the resize and the JPEG
+    encode: Duration,
+    total: Duration,
+}
+
+/// One line for each screenshot, in milliseconds to a tenth; shown with `ICTL_LOG=ictl_android_daemon::timing=debug`
+/// (`docs/dev/android-screenshot-timing.md`)
+fn log_timing(t: Timing) {
+    let ms = |d: Duration| (d.as_secs_f64() * 10_000.0).round() / 10.0;
+    tracing::debug!(
+        target: "ictl_android_daemon::timing",
+        unlock_check = ms(t.unlock_check),
+        display = ms(t.display),
+        agent = ms(t.agent),
+        decode = ms(t.decode),
+        encode = ms(t.encode),
+        total = ms(t.total),
+        "screenshot"
+    );
 }
 
 /// The picture kept, when the caller takes one up to `max_age` old (0: never) and the phone wasn't unlocked for this
