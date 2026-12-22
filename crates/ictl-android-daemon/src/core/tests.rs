@@ -253,6 +253,84 @@ async fn default_instance_leaves_a_device_reserved_by_a_named_android_instance()
     adb.finish().await;
 }
 
+/// The named Android instance `x`, registered for `udid` beside the default instance of `cfg`
+fn register_x(cfg: &Config, udid: &str) {
+    let android = registry::android_registry_dir(cfg);
+    std::fs::create_dir_all(&android).unwrap();
+    let root = cfg.data_dir.parent().unwrap();
+    let named = instance::Registered {
+        name: "x".into(),
+        managed: instance::Managed {
+            socket: root.join("x.sock"),
+            data_dir: root.join("x"),
+            udid: udid.into(),
+            port: 8801,
+            id: "id-x".into(),
+        },
+        settings: vec![],
+    };
+    instance::write_file(&android, "x.env", instance::render(&named).unwrap().as_bytes()).unwrap();
+}
+
+/// C1: the default instance doesn't select a device a named Android instance has, by its id or its name, with the
+/// iOS daemon's words (`may_take`); nothing is written and its lease isn't taken. A registry that can't be read
+/// refuses as well
+#[tokio::test]
+async fn default_instance_refuses_to_select_a_device_reserved_by_a_named_android_instance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    register_x(&cfg, "emulator:Pixel_9a");
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    let select = |device: &str| {
+        let req = Request::SelectDevice { device: device.into(), source: Some("cli".into()) };
+        ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(req, std::time::Instant::now(), CallCtx::default()))
+    };
+    for q in ["emulator:Pixel_9a", "Pixel_9a"] {
+        assert_eq!(
+            crate::dispatch::tests::error(select(q).await).0,
+            "This device is registered to the instance x; the default instance can't control it",
+            "{q}"
+        );
+    }
+    // ahead, offline, a device an instance is being added for (`instance add` under way): the same
+    let p = instance::Pending { name: "y".into(), udid: "emulator:Gone".into(), port: 8802, started: 0 };
+    let android = registry::android_registry_dir(&d.cfg);
+    instance::write_file(&android, "y.pending", serde_json::to_string(&p).unwrap().as_bytes()).unwrap();
+    assert_eq!(
+        crate::dispatch::tests::error(select("emulator:Gone").await).0,
+        "This device is registered to the instance y; the default instance can't control it"
+    );
+    assert_eq!(state::Saved::load_checked(&d.cfg.state_file()).unwrap().selected, None, "nothing written");
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none(), "not taken");
+    assert_eq!(d.snapshot().state, DeviceState::NeedsSelection);
+    // a registry that can't be read: no switch
+    std::fs::write(android.join("z.env"), "not a registration").unwrap();
+    let e = crate::dispatch::tests::error(select("emulator:Other").await).0;
+    assert!(e.starts_with("The instance registry can't be read (") && e.ends_with("; not switched"), "{e}");
+    adb.finish().await;
+}
+
+/// C1: a selection saved before the device was given to a named instance (or by an older version) doesn't make the
+/// default instance control it: it needs another selection
+#[tokio::test]
+async fn a_saved_selection_of_a_reserved_device_is_not_controlled() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    Saved { selected: Some("emulator:Pixel_9a".into()) }.save(&cfg.state_file()).unwrap();
+    register_x(&cfg, "emulator:Pixel_9a");
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!((s.state, s.device), (DeviceState::NeedsSelection, None));
+    assert!(holder(&d.cfg, &id("emulator:Pixel_9a")).is_none(), "not taken");
+    adb.finish().await;
+}
+
 #[tokio::test]
 async fn a_selected_device_away_keeps_its_lease_an_automatic_one_lets_go() {
     let tmp = tempfile::tempdir().unwrap();

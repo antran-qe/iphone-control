@@ -25,6 +25,37 @@ pub fn restricted(cfg: &Config) -> bool {
     cfg.instance.is_none() && instance::scan(&android_registry_dir(cfg)).map(|s| s.any()).unwrap_or(true)
 }
 
+/// For the default instance, what the Android registry holds now: the devices named instances have or are getting
+/// ([`instance::Scan::reserved_by`]). `None` for a named instance (its device is its registration's), or a registry
+/// that can't be read (then [`restricted`] holds the default instance to its selection)
+pub fn reservations(cfg: &Config) -> Option<instance::Scan> {
+    cfg.instance.is_none().then(|| instance::scan(&android_registry_dir(cfg)).ok()).flatten()
+}
+
+/// The default instance may not take a device a named Android instance has or is getting, the iOS daemon's
+/// `may_take` and its words. Read now, every time (an instance may be under way); a registry that can't be read
+/// refuses. A named instance may (its device is its registration's)
+pub fn may_take(cfg: &Config, udid: &str) -> Result<(), String> {
+    if cfg.instance.is_some() {
+        return Ok(());
+    }
+    let registry = android_registry_dir(cfg);
+    let scan = instance::scan(&registry).map_err(|e| {
+        ictl_l10n::trf!(
+            "读不了实例登记（{}）：{e}；没有切换",
+            "The instance registry can't be read ({}): {e}; not switched",
+            registry.display()
+        )
+    })?;
+    match scan.reserved_by(udid) {
+        Some(n) => Err(ictl_l10n::trf!(
+            "这台设备登记给了实例 {n}，默认实例不能控制它",
+            "This device is registered to the instance {n}; the default instance can't control it"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// With an anchor, the registry and data root this process works out for itself must be its: a process whose
 /// `XDG_CONFIG_HOME` or `XDG_DATA_HOME` differs would miss the registry and the shared records. `registry`: the iOS
 /// registry as this process sees it ([`Config::registry`]); `root`: the data directory of the default instance as it

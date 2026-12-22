@@ -32,7 +32,8 @@ pub enum Pick {
 /// The device to control among those `found`.
 ///
 /// - `pinned` (`IPHONE_UDID`): that one and no other; not there, [`Pick::Offline`].
-/// - Else `selected` (saved), the same way.
+/// - Else `selected` (saved), the same way; one `reserved` by another instance (a named one has it or is getting it,
+///   [`crate::registry::reservations`]) is not, [`Pick::NeedsSelection`].
 /// - Else `restricted` (the default instance beside named ones, [`crate::registry::restricted`]): only the one
 ///   controlled now (`current`) while it is there, else [`Pick::NeedsSelection`].
 /// - Else the one controlled now while it is there, else the first one found.
@@ -42,10 +43,13 @@ pub fn pick(
     selected: Option<&str>,
     current: Option<&DeviceId>,
     restricted: bool,
+    reserved: &dyn Fn(&DeviceId) -> bool,
 ) -> Pick {
     let present = |id: &DeviceId| found.iter().any(|d| &d.id == id);
     if let Some(fixed) = pinned.or(selected) {
         return match DeviceId::parse(fixed.trim()) {
+            // a selection of a device another instance has isn't this one's to control: another one is to be selected
+            Some(id) if pinned.is_none() && reserved(&id) => Pick::NeedsSelection,
             Some(id) if present(&id) => Pick::Device(id),
             Some(id) => Pick::Offline(id),
             // nothing that names a device: none other is taken in its place
@@ -245,53 +249,79 @@ mod tests {
         DeviceId::parse(text).unwrap()
     }
 
+    /// No device reserved by another instance
+    fn free(_: &DeviceId) -> bool {
+        false
+    }
+
     #[test]
     fn pick_pinned_never_falls_back() {
         let found = [emulator("B", "emulator-5554")];
-        assert_eq!(pick(&found, Some("emulator:A"), None, None, false), Pick::Offline(id("emulator:A")));
+        assert_eq!(pick(&found, Some("emulator:A"), None, None, false, &free), Pick::Offline(id("emulator:A")));
         // nor to the device held, nor when the instance is restricted
         let b = id("emulator:B");
-        assert_eq!(pick(&found, Some("emulator:A"), None, Some(&b), true), Pick::Offline(id("emulator:A")));
+        assert_eq!(pick(&found, Some("emulator:A"), None, Some(&b), true, &free), Pick::Offline(id("emulator:A")));
         // an adb serial is never an id: the emulator on that port isn't taken for it
-        assert_eq!(pick(&found, Some("emulator-5554"), None, None, false), Pick::Offline(id("emulator-5554")));
+        assert_eq!(pick(&found, Some("emulator-5554"), None, None, false, &free), Pick::Offline(id("emulator-5554")));
         // the AVD name as written, not another case of it
-        assert_eq!(pick(&found, Some("emulator:b"), None, None, false), Pick::Offline(id("emulator:b")));
-        assert_eq!(pick(&found, Some("emulator:B"), None, None, false), Pick::Device(b));
+        assert_eq!(pick(&found, Some("emulator:b"), None, None, false, &free), Pick::Offline(id("emulator:b")));
+        assert_eq!(pick(&found, Some("emulator:B"), None, None, false, &free), Pick::Device(b));
         // nothing named, nothing taken
-        assert_eq!(pick(&found, Some(""), None, None, false), Pick::Waiting);
+        assert_eq!(pick(&found, Some(""), None, None, false, &free), Pick::Waiting);
     }
 
     #[test]
     fn pick_selected_like_pinned_and_pinned_first() {
         let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
-        assert_eq!(pick(&found, None, Some("emulator:B"), None, false), Pick::Device(id("emulator:B")));
-        assert_eq!(pick(&found, None, Some("emulator:C"), None, false), Pick::Offline(id("emulator:C")));
-        assert_eq!(pick(&found, Some("emulator:A"), Some("emulator:B"), None, false), Pick::Device(id("emulator:A")));
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, false, &free), Pick::Device(id("emulator:B")));
+        assert_eq!(pick(&found, None, Some("emulator:C"), None, false, &free), Pick::Offline(id("emulator:C")));
+        assert_eq!(
+            pick(&found, Some("emulator:A"), Some("emulator:B"), None, false, &free),
+            Pick::Device(id("emulator:A"))
+        );
         // a selection is what lets the restricted default instance control a device
-        assert_eq!(pick(&found, None, Some("emulator:B"), None, true), Pick::Device(id("emulator:B")));
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &free), Pick::Device(id("emulator:B")));
     }
 
     #[test]
     fn pick_keeps_current_while_connected() {
         let b = id("emulator:B");
         let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
-        assert_eq!(pick(&found, None, None, Some(&b), false), Pick::Device(b.clone()));
+        assert_eq!(pick(&found, None, None, Some(&b), false, &free), Pick::Device(b.clone()));
         // gone: the first one found
         let found = [emulator("A", "emulator-5554")];
-        assert_eq!(pick(&found, None, None, Some(&b), false), Pick::Device(id("emulator:A")));
-        assert_eq!(pick(&[], None, None, Some(&b), false), Pick::Waiting);
-        assert_eq!(pick(&[], None, None, None, false), Pick::Waiting);
+        assert_eq!(pick(&found, None, None, Some(&b), false, &free), Pick::Device(id("emulator:A")));
+        assert_eq!(pick(&[], None, None, Some(&b), false, &free), Pick::Waiting);
+        assert_eq!(pick(&[], None, None, None, false, &free), Pick::Waiting);
     }
 
     #[test]
     fn restricted_default_needs_selection() {
         let a = id("emulator:A");
         let found = [emulator("A", "emulator-5554")];
-        assert_eq!(pick(&found, None, None, None, true), Pick::NeedsSelection);
-        assert_eq!(pick(&[], None, None, None, true), Pick::NeedsSelection);
+        assert_eq!(pick(&found, None, None, None, true, &free), Pick::NeedsSelection);
+        assert_eq!(pick(&[], None, None, None, true, &free), Pick::NeedsSelection);
         // the one controlled now is kept while it is there
-        assert_eq!(pick(&found, None, None, Some(&a), true), Pick::Device(a.clone()));
-        assert_eq!(pick(&[], None, None, Some(&a), true), Pick::NeedsSelection);
+        assert_eq!(pick(&found, None, None, Some(&a), true, &free), Pick::Device(a.clone()));
+        assert_eq!(pick(&[], None, None, Some(&a), true, &free), Pick::NeedsSelection);
+    }
+
+    /// C1: a selection of a device a named instance has (registered, or getting it) is not the default instance's
+    /// to control: it needs another selection, as with none. The pinned device and the one controlled now are not
+    /// affected (a named instance's own device is pinned; the default instance is the only one told of reservations)
+    #[test]
+    fn a_selected_device_reserved_by_another_instance_is_not_picked() {
+        let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
+        let b_reserved = |d: &DeviceId| d == &id("emulator:B");
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &b_reserved), Pick::NeedsSelection);
+        // nor kept because it is the one controlled now
+        let b = id("emulator:B");
+        assert_eq!(pick(&found, None, Some("emulator:B"), Some(&b), true, &b_reserved), Pick::NeedsSelection);
+        // away as well: not waited for as this instance's
+        assert_eq!(pick(&found[..1], None, Some("emulator:B"), None, true, &b_reserved), Pick::NeedsSelection);
+        // another device selected is picked as before
+        assert_eq!(pick(&found, None, Some("emulator:A"), None, true, &b_reserved), Pick::Device(id("emulator:A")));
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &free), Pick::Device(b));
     }
 
     #[test]
@@ -310,9 +340,9 @@ mod tests {
         let (devices, warnings) = identity::group(vec![same("emulator-5554"), same("emulator-5556")]);
         assert!(devices.is_empty());
         assert_eq!(warnings.len(), 1);
-        assert_eq!(pick(&devices, None, None, None, false), Pick::Waiting);
+        assert_eq!(pick(&devices, None, None, None, false, &free), Pick::Waiting);
         assert_eq!(
-            pick(&devices, Some("emulator:Pixel_9a"), None, None, false),
+            pick(&devices, Some("emulator:Pixel_9a"), None, None, false, &free),
             Pick::Offline(id("emulator:Pixel_9a"))
         );
         // the warning in the state's reason: `crate::state` (`warnings_are_in_the_reason`) and the round

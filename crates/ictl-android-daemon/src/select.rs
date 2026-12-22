@@ -6,8 +6,8 @@
 //! Selecting a device: its lease taken first (someone else holding it is an error naming them, and nothing changes),
 //! then the selection written (failing which the new lease goes and nothing changes), then the old lease let go of and
 //! the new device controlled. A device not connected can be selected ahead, by its id: it is taken once it comes.
-//! Beside named instances the default one may select a device but not go back to automatic (ruling R11: no check of
-//! the devices registered to them; their leases keep them theirs).
+//! Beside named instances the default one may select a device but not go back to automatic (ruling R11), and not a
+//! device one of them has or is getting ([`registry::may_take`], the iOS daemon's words).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -138,6 +138,8 @@ impl Daemon {
                 ),
             });
         }
+        // the default instance beside named ones: not a device one of them has or is getting
+        registry::may_take(&self.cfg, &target.udid)?;
         let label = device_label(&target);
         let held = g.lease.as_ref().is_some_and(|l| l.is_for(&id));
         if online && (held || g.current.as_ref().is_some_and(|c| c.id == id)) {
