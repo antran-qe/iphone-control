@@ -273,7 +273,7 @@ async fn open_switches_transport_then_service() {
     })
     .await;
 
-    let mut stream = server.adb().open("S1", "shell,v2,raw:echo hi").await.unwrap();
+    let mut stream = server.adb().open(&"S1".into(), "shell,v2,raw:echo hi").await.unwrap();
     assert_eq!(rx.recv().await.unwrap(), "host:transport:S1");
     assert_eq!(rx.recv().await.unwrap(), "shell,v2,raw:echo hi");
 
@@ -295,8 +295,78 @@ async fn open_reports_a_failed_transport_switch() {
         conn.fail("device 'S1' not found").await;
     })
     .await;
-    let err = server.adb().open("S1", "shell:true").await.err().unwrap();
+    let err = server.adb().open(&"S1".into(), "shell:true").await.err().unwrap();
     assert!(matches!(&err, AdbError::Failed(m) if m == "device 'S1' not found"), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn open_by_transport_id_sends_host_transport_id() {
+    let server = FakeAdb::start(|mut conn| async move {
+        assert_eq!(conn.read_request().await, "host:transport-id:2");
+        conn.okay().await;
+        assert_eq!(conn.read_request().await, "shell:true");
+        conn.okay().await;
+    })
+    .await;
+    let target = AdbTarget::new("emulator-5554", Some(2));
+    assert_eq!(target, AdbTarget::Transport { id: 2, serial: "emulator-5554".into() });
+    assert_eq!(target.service_prefix(), "host:transport-id:2");
+    // the serial names the device in messages, it is never what reaches it
+    assert_eq!(target.serial(), "emulator-5554");
+    server.adb().open(&target, "shell:true").await.unwrap();
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn open_without_a_transport_id_uses_the_serial() {
+    let server = FakeAdb::start(|mut conn| async move {
+        assert_eq!(conn.read_request().await, "host:transport:emulator-5554");
+        conn.okay().await;
+        assert_eq!(conn.read_request().await, "shell:true");
+        conn.okay().await;
+    })
+    .await;
+    let target = AdbTarget::new("emulator-5554", None);
+    assert_eq!(target, AdbTarget::from("emulator-5554"));
+    assert_eq!(target.service_prefix(), "host:transport:emulator-5554");
+    assert_eq!(target.serial(), "emulator-5554");
+    server.adb().open(&target, "shell:true").await.unwrap();
+    server.finish().await;
+}
+
+/// An endpoint adb listed with a transport id is reached by it; one listed without (an older adb) by its serial.
+#[test]
+fn an_endpoint_is_reached_by_its_transport_id_when_adb_gives_one() {
+    let endpoint = |transport_id| Endpoint {
+        serial: "emulator-5554".into(),
+        state: EndpointState::Device,
+        transport_id,
+        model: None,
+        usb: false,
+    };
+    assert_eq!(AdbTarget::from(&endpoint(Some(7))), AdbTarget::Transport { id: 7, serial: "emulator-5554".into() });
+    assert_eq!(AdbTarget::from(&endpoint(None)), AdbTarget::Serial("emulator-5554".into()));
+}
+
+/// adb refuses a transport id it no longer has in words of its own; the error says it as for a serial, and no
+/// service is asked for. Any other refusal (offline, unauthorized) is passed on as it is.
+#[tokio::test]
+async fn a_gone_transport_id_is_device_not_found() {
+    let server = FakeAdb::start(|mut conn| async move {
+        match conn.read_request().await.as_str() {
+            "host:transport-id:2" => conn.fail("no device with transport id '2'").await,
+            "host:transport-id:3" => conn.fail("device offline").await,
+            other => panic!("unexpected {other}"),
+        }
+    })
+    .await;
+    let gone = AdbTarget::Transport { id: 2, serial: "emulator-5554".into() };
+    let err = server.adb().open(&gone, "shell:true").await.err().unwrap();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "device 'emulator-5554' not found"), "{err:?}");
+    let offline = AdbTarget::Transport { id: 3, serial: "emulator-5554".into() };
+    let err = server.adb().open(&offline, "shell:true").await.err().unwrap();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "device offline"), "{err:?}");
     server.finish().await;
 }
 
@@ -309,7 +379,7 @@ async fn open_reports_a_failed_service() {
         conn.fail("closed").await;
     })
     .await;
-    let err = server.adb().open("S1", "tcp:6790").await.err().unwrap();
+    let err = server.adb().open(&"S1".into(), "tcp:6790").await.err().unwrap();
     assert!(matches!(&err, AdbError::Failed(m) if m == "closed"), "{err:?}");
     server.finish().await;
 }
@@ -510,24 +580,36 @@ pub(crate) fn packet(id: u8, data: &[u8]) -> Vec<u8> {
 /// Accept `host:transport:<serial>` and the service, returning the service request. The client's
 /// close-stdin packet that follows a `shell,v2` service is left unread.
 async fn accept_service_raw(conn: &mut FakeConn) -> String {
-    assert!(conn.read_request().await.starts_with("host:transport:"));
+    accept_service_raw_on(conn).await.1
+}
+
+/// [`accept_service_raw`], and the request that chose the device (`host:transport:<serial>` or
+/// `host:transport-id:<id>`).
+async fn accept_service_raw_on(conn: &mut FakeConn) -> (String, String) {
+    let transport = conn.read_request().await;
+    assert!(transport.starts_with("host:transport:") || transport.starts_with("host:transport-id:"), "{transport}");
     conn.okay().await;
     let service = conn.read_request().await;
     conn.okay().await;
-    service
+    (transport, service)
 }
 
 /// [`accept_service_raw`], and for a `shell,v2` service also read the close-stdin packet the
 /// client sends at once. A fake that hangs up with those bytes unread makes the client see a
 /// connection reset (macOS) instead of the end of the stream, and the test flakes.
 pub(crate) async fn accept_service(conn: &mut FakeConn) -> String {
-    let service = accept_service_raw(conn).await;
+    accept_service_on(conn).await.1
+}
+
+/// [`accept_service`], and the request that chose the device ([`AdbTarget::service_prefix`]).
+pub(crate) async fn accept_service_on(conn: &mut FakeConn) -> (String, String) {
+    let (transport, service) = accept_service_raw_on(conn).await;
     if service.starts_with("shell,v2") {
         let mut close = [0u8; 5];
         conn.stream.read_exact(&mut close).await.expect("close-stdin packet");
         assert_eq!(close, [4, 0, 0, 0, 0]);
     }
-    service
+    (transport, service)
 }
 
 /// Read until the client closes its side, what a handler does to wait for a dropped stream.
@@ -1168,7 +1250,7 @@ async fn install_times_out_a_push_that_never_gets_an_answer_and_still_cleans_up(
         }
     })
     .await;
-    let err = server.adb().install_bounded("S1", &apk.0, Duration::from_millis(300)).await.unwrap_err();
+    let err = server.adb().install_bounded(&"S1".into(), &apk.0, Duration::from_millis(300)).await.unwrap_err();
     assert!(matches!(&err, AdbError::Io(e) if e.kind() == io::ErrorKind::TimedOut), "{err:?}");
     {
         let services = services.lock().unwrap();

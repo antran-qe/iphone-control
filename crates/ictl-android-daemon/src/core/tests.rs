@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ictl_android::adb::AdbTarget;
 use ictl_android::identity::DeviceId;
 use ictl_protocol::{Data, DeviceState, Link, Request, Response, StatusData, instance};
 
@@ -463,10 +464,10 @@ async fn a_start_ended_for_a_device_gone_is_dropped() {
     let gate = Arc::new(Notify::new());
     let launch: supervise::Launch = Arc::new({
         let gate = gate.clone();
-        move |_, serial, _| {
+        move |_, target: AdbTarget, _| {
             let gate = gate.clone();
             Box::pin(async move {
-                if serial == "emulator-5554" {
+                if target.serial() == "emulator-5554" {
                     gate.notified().await;
                     return Err("A's agent".to_string());
                 }
@@ -485,6 +486,63 @@ async fn a_start_ended_for_a_device_gone_is_dropped() {
     let s = d.snapshot();
     assert_eq!(s.device.unwrap().udid, "emulator:B");
     assert_eq!(s.state, DeviceState::WdaStarting { last_error: None });
+    adb.finish().await;
+}
+
+/// The agent is started on the device's adb transport, and its properties were read there: an emulator started again
+/// on the same port has the same serial, and gets nothing meant for the one before
+#[tokio::test]
+async fn the_agent_is_started_on_the_devices_transport_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 7)]).await;
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let launch: supervise::Launch = Arc::new({
+        let targets = targets.clone();
+        move |_, target: AdbTarget, _| {
+            targets.lock().unwrap().push(target);
+            Box::pin(std::future::pending())
+        }
+    });
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [AdbTarget::Transport { id: 7, serial: "emulator-5554".into() }]);
+    assert_eq!(adb.transports(), ["host:transport-id:7"], "the properties, read on the transport");
+    adb.finish().await;
+}
+
+/// Install and uninstall reach the device controlled through adb alone ([`Remote`]), by its transport id. Once the
+/// emulator is started again on the same port (the same serial, transport 2 after 1), what is meant for the device of
+/// before is refused, nothing sent, and never sent by the serial to the device there now
+#[tokio::test]
+async fn remote_install_uses_the_transport_id() {
+    use crate::tools::apps::Remote;
+    use ictl_protocol::{ActionFailure, Delivery, FailureStage};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    let conn = Conn::of(d.inner.lock().await.current.as_ref().unwrap());
+    let remote = Remote::adb(adb.adb(), &conn);
+    let apk = tmp.path().join("app.apk");
+    std::fs::write(&apk, b"not an apk").unwrap();
+
+    // the fake refuses `sync:`, so the push fails and the clean-up after it runs; then a shell of uninstall's
+    let read = adb.transports().len();
+    remote.install(&apk).await.unwrap_err();
+    remote.shell("pm list packages", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(adb.transports()[read..], ["host:transport-id:1"; 3]);
+    assert_eq!(adb.shells(), ["rm -f '/data/local/tmp/ictl-app.apk'", "pm list packages"]);
+
+    adb.set(vec![emulator("emulator-5554", "Pixel_9a", 2)]);
+    let read = adb.transports().len();
+    let install = remote.install(&apk).await.unwrap_err();
+    assert!(install.message.contains("device 'emulator-5554' not found"), "{}", install.message);
+    let shell = remote.shell("pm uninstall com.example.app", Duration::from_secs(5)).await.unwrap_err();
+    assert!(shell.message.contains("device 'emulator-5554' not found"), "{}", shell.message);
+    assert_eq!(shell.action, Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect }));
+    assert_eq!(adb.shells().len(), 2, "nothing ran on the device there now: {:?}", adb.shells());
+    assert!(adb.transports()[read..].iter().all(|t| t == "host:transport-id:1"), "{:?}", adb.transports());
     adb.finish().await;
 }
 

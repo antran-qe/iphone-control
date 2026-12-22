@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ictl_android::adb::{Adb, AdbError};
+use ictl_android::adb::{Adb, AdbError, AdbTarget};
 use ictl_android::ops::{AndroidOps, ShellOutput};
 use ictl_behavior::notes::{TAP_ALERT, TAP_ALERT_EN, blocking};
 use ictl_behavior::{Caches, Failure, Surface};
@@ -376,30 +376,39 @@ pub(crate) async fn uninstall_target(g: &mut Inner, remote: &Remote, app: &str) 
     checked(crate::apps::uninstall_target(&all, app).map_err(Failure::preflight)?)
 }
 
-/// The device as install and uninstall reach it, without the device lock nor the agent: adb, on the serial of the
-/// device controlled. In this crate's tests, always the daemon's `FakeRemote`: no test reaches an adb server
+/// The device as install and uninstall reach it, without the device lock nor the agent: adb, on the connection of the
+/// device controlled ([`Conn::target`]: its transport id when adb gave one). In this crate's tests, the daemon's
+/// `FakeRemote`, but for the test of [`Remote::adb`] itself, which reaches the fake adb server alone
 #[derive(Clone)]
 pub(crate) enum Remote {
-    #[cfg_attr(test, allow(dead_code, reason = "tests reach the fake alone"))]
-    Adb { adb: Adb, serial: String },
+    Adb {
+        adb: Adb,
+        target: AdbTarget,
+    },
     #[cfg(test)]
     Fake(Arc<FakeRemote>),
 }
 
 impl Remote {
+    /// adb, on `conn`: by its transport id when adb gave one, so a serial reused by another device (an emulator
+    /// started again on the same port) gets nothing meant for this one
+    pub(crate) fn adb(adb: Adb, conn: &Conn) -> Self {
+        Remote::Adb { adb, target: conn.target() }
+    }
+
     /// `cmd` in the device's shell, given up after `timeout`
     pub(crate) async fn shell(&self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
         match self {
-            Remote::Adb { adb, serial } => adb.shell(serial, cmd, timeout).await.map_err(|e| shell_failure(cmd, e)),
+            Remote::Adb { adb, target } => adb.shell(target, cmd, timeout).await.map_err(|e| shell_failure(cmd, e)),
             #[cfg(test)]
             Remote::Fake(f) => Ok(f.shell(cmd)),
         }
     }
 
     /// `pm`'s refusal in its own words, as [`AndroidOps::install`]
-    async fn install(&self, apk: &Path) -> Result<(), Failure> {
+    pub(crate) async fn install(&self, apk: &Path) -> Result<(), Failure> {
         match self {
-            Remote::Adb { adb, serial } => adb.install(serial, apk).await.map_err(|e| match e {
+            Remote::Adb { adb, target } => adb.install(target, apk).await.map_err(|e| match e {
                 AdbError::Failed(text) => Failure::msg(text),
                 other => Failure::msg(other),
             }),
@@ -464,11 +473,12 @@ impl Daemon {
                 describe_state(&g.state)
             )));
         };
+        let conn = Conn::of(c);
         #[cfg(not(test))]
-        let remote = Remote::Adb { adb: self.cfg.adb.clone(), serial: c.serial.clone() };
+        let remote = Remote::adb(self.cfg.adb.clone(), &conn);
         #[cfg(test)]
         let remote = Remote::Fake(Arc::clone(&self.fake_remote));
-        Ok((remote, Conn::of(c)))
+        Ok((remote, conn))
     }
 
     /// Installs the APK at `path` (on this machine; [`missing_apk`] checked) on `conn`, without the device lock:

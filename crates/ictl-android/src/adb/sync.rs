@@ -6,7 +6,7 @@
 //! device answers `OKAY`, or `FAIL` with a length and a message.
 
 use super::shell::sh_quote;
-use super::{Adb, AdbError, AdbStream};
+use super::{Adb, AdbError, AdbStream, AdbTarget};
 use std::io;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
@@ -28,10 +28,17 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 const FAIL_REASON_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Adb {
-    /// Copy the local file `local` to `remote` on the device `serial`, with permission bits `mode`
+    /// Copy the local file `local` to `remote` on the device `target`, with permission bits `mode`
     /// (`0o644`) and the local file's mtime. A device that refuses (`FAIL`, say a read-only file
     /// system) gives [`AdbError::Failed`] with its message.
-    pub async fn push(&self, serial: &str, local: &Path, remote: &str, mode: u32) -> Result<(), AdbError> {
+    pub async fn push(
+        &self,
+        target: impl Into<AdbTarget>,
+        local: &Path,
+        remote: &str,
+        mode: u32,
+    ) -> Result<(), AdbError> {
+        let target = target.into();
         // Before connecting: a missing file or a path that cannot be sent is not an adb problem.
         let mut file = File::open(local).await?;
         let mtime = file.metadata().await?.modified().ok().map_or(0, |t| {
@@ -43,7 +50,7 @@ impl Adb {
             return Err(AdbError::Protocol(format!("remote path of {} bytes is too long to send", remote.len())));
         }
 
-        let mut stream = self.open(serial, "sync:").await?;
+        let mut stream = self.open(&target, "sync:").await?;
         if let Err(e) = send_file(&mut stream, &mut file, &request, mtime).await {
             // A device that refuses stops reading, which breaks our writes: its reason is in the
             // stream, and worth more than "broken pipe".
@@ -70,35 +77,35 @@ impl Adb {
     ///
     /// The push is bounded by the same 120 s as `pm`, so a frozen adbd cannot hold this call (and
     /// the cleanup after it) forever. A caller that drops the future itself skips the cleanup.
-    pub async fn install(&self, serial: &str, apk: &Path) -> Result<(), AdbError> {
-        self.install_bounded(serial, apk, INSTALL_TIMEOUT).await
+    pub async fn install(&self, target: impl Into<AdbTarget>, apk: &Path) -> Result<(), AdbError> {
+        self.install_bounded(&target.into(), apk, INSTALL_TIMEOUT).await
     }
 
     /// [`Adb::install`] with the limit on the push as a parameter, so a test need not wait 120 s.
     pub(super) async fn install_bounded(
         &self,
-        serial: &str,
+        target: &AdbTarget,
         apk: &Path,
         push_timeout: Duration,
     ) -> Result<(), AdbError> {
         let name = apk.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "app.apk".into());
         let remote = format!("/data/local/tmp/ictl-{name}");
 
-        let pushed = tokio::time::timeout(push_timeout, self.push(serial, apk, &remote, 0o644))
+        let pushed = tokio::time::timeout(push_timeout, self.push(target, apk, &remote, 0o644))
             .await
             .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()));
         let result = match pushed {
-            Ok(()) => self.pm_install(serial, &remote).await,
+            Ok(()) => self.pm_install(target, &remote).await,
             Err(e) => Err(e),
         };
         // Best effort: a failing `rm` must not hide why the install did not work.
-        let _ = self.shell(serial, &format!("rm -f {}", sh_quote(&remote)), CLEANUP_TIMEOUT).await;
+        let _ = self.shell(target, &format!("rm -f {}", sh_quote(&remote)), CLEANUP_TIMEOUT).await;
         result
     }
 
-    async fn pm_install(&self, serial: &str, remote: &str) -> Result<(), AdbError> {
+    async fn pm_install(&self, target: &AdbTarget, remote: &str) -> Result<(), AdbError> {
         let cmd = format!("pm install -r -g {}", sh_quote(remote));
-        let out = self.shell(serial, &cmd, INSTALL_TIMEOUT).await?;
+        let out = self.shell(target, &cmd, INSTALL_TIMEOUT).await?;
         let stdout = out.text();
         let stderr = String::from_utf8_lossy(&out.stderr).replace('\r', "");
         let text =

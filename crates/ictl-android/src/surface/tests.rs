@@ -9,7 +9,7 @@ use ictl_behavior::Caches;
 use ictl_behavior::run::{self, TapTarget};
 use ictl_protocol::ElementSelector;
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 
@@ -85,17 +85,7 @@ impl FakeDevice {
     /// A surface on the emulator's portrait display, in the session of `session.json`, with
     /// Gboard as its keyboard.
     fn surface(&self) -> AndroidSurface {
-        let adb = self.server.adb();
-        AndroidSurface {
-            client: in_session(adb.clone(), SERIAL),
-            adb,
-            serial: SERIAL.into(),
-            display: Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap(),
-            view_rotation: None,
-            ime: Some("com.google.android.inputmethod.latin".into()),
-            profile: oem::profiles().iter().find(|p| p.name == "google").unwrap(),
-            props: BTreeMap::from([("ro.build.version.release".to_string(), "16".to_string())]),
-        }
+        surface_on(self.server.adb(), SERIAL.into())
     }
 
     fn shells(&self) -> Vec<String> {
@@ -115,6 +105,20 @@ impl FakeDevice {
 
     async fn finish(self) {
         self.server.finish().await;
+    }
+}
+
+/// [`FakeDevice::surface`] on `target` of the adb server `adb`.
+fn surface_on(adb: Adb, target: AdbTarget) -> AndroidSurface {
+    AndroidSurface {
+        client: in_session(adb.clone(), &target),
+        adb,
+        target,
+        display: Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap(),
+        view_rotation: None,
+        ime: Some("com.google.android.inputmethod.latin".into()),
+        profile: oem::profiles().iter().find(|p| p.name == "google").unwrap(),
+        props: BTreeMap::from([("ro.build.version.release".to_string(), "16".to_string())]),
     }
 }
 
@@ -917,4 +921,63 @@ async fn alive_is_false_when_the_session_is_gone() {
     .await;
     assert!(!dev.surface().alive().await);
     dev.finish().await;
+}
+
+/// An emulator started again on the same port lists the same serial on another transport (3 after 2). A surface
+/// opened on transport 2 reaches nothing any more: a key (the shell) and a tap (the agent) are refused, not sent,
+/// with adb's words for a device that isn't there, and never sent again by the serial, which is another device now.
+#[tokio::test]
+async fn stale_transport_id_is_refused_not_sent_to_the_reused_serial() {
+    // the transport `SERIAL` is listed on now
+    let listed = Arc::new(AtomicU64::new(2));
+    // every connection: the request that chose the device, and the service started on it (none when refused)
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let server = FakeAdb::start({
+        let (listed, seen) = (listed.clone(), seen.clone());
+        move |mut conn: FakeConn| {
+            let (listed, seen) = (listed.clone(), seen.clone());
+            async move {
+                let transport = conn.read_request().await;
+                let now = listed.load(Ordering::SeqCst);
+                if transport != format!("host:transport-id:{now}") && transport != format!("host:transport:{SERIAL}") {
+                    let gone = transport.strip_prefix("host:transport-id:").expect("a transport id or the serial");
+                    conn.fail(&format!("no device with transport id '{gone}'")).await;
+                    seen.lock().unwrap().push((transport, None));
+                    return;
+                }
+                conn.okay().await;
+                let service = conn.read_request().await;
+                conn.okay().await;
+                seen.lock().unwrap().push((transport, Some(service.clone())));
+                if service.starts_with("shell,v2") {
+                    let mut close = [0u8; 5];
+                    tokio::io::AsyncReadExt::read_exact(&mut conn.stream, &mut close).await.unwrap();
+                    conn.stream.write_all(&packet(3, &[0])).await.unwrap();
+                } else {
+                    assert_eq!(service, "tcp:6790");
+                    read_http(&mut conn.stream).await;
+                    respond(&mut conn.stream, ok_null()).await;
+                }
+            }
+        }
+    })
+    .await;
+    let mut s = surface_on(server.adb(), AdbTarget::Transport { id: 2, serial: SERIAL.into() });
+    s.shell("input keyevent 4", Duration::from_secs(5)).await.unwrap();
+    s.tap((100.0, 100.0)).await.unwrap();
+
+    listed.store(3, Ordering::SeqCst);
+    let key = en(s.shell("input keyevent 4", Duration::from_secs(5))).await.unwrap_err();
+    let tap = en(s.tap((100.0, 100.0))).await.unwrap_err();
+    for err in [key, tap] {
+        let not_sent = ictl_protocol::ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect };
+        assert_eq!(err.action, Some(not_sent), "{}", err.message);
+        assert!(err.message.contains("device 'emulator-5554' not found"), "{}", err.message);
+    }
+    server.finish().await;
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().all(|(transport, _)| transport == "host:transport-id:2"), "never by the serial: {seen:?}");
+    let sent: Vec<_> = seen.iter().filter_map(|(_, service)| service.as_deref()).collect();
+    assert_eq!(sent, ["shell,v2,raw:input keyevent 4", "tcp:6790"], "only before the restart: {seen:?}");
+    assert_eq!(seen.len(), 4, "{seen:?}");
 }

@@ -3,9 +3,9 @@
 //! A request is 4 hex digits of length followed by that many bytes; the answer starts with
 //! `OKAY` or `FAIL` (then 4 hex digits of length and a message). `host:` requests carry a
 //! length-prefixed payload after `OKAY`. A service request (`shell,v2,raw:...`, `tcp:6790`)
-//! sent after `host:transport:<serial>` turns the connection into a raw byte stream once the
-//! server answers `OKAY`: that is [`Adb::open`], which later layers build shell, sync and the
-//! device agent's HTTP on.
+//! sent after `host:transport-id:<id>` or `host:transport:<serial>` ([`AdbTarget`]) turns the
+//! connection into a raw byte stream once the server answers `OKAY`: that is [`Adb::open`], which
+//! later layers build shell, sync and the device agent's HTTP on.
 
 mod devices;
 mod shell;
@@ -42,6 +42,89 @@ pub enum AdbError {
     Protocol(String),
 }
 
+/// The device a request goes to: by adb's transport id when adb gave one, else by its serial.
+///
+/// A serial can be reused: an emulator started again on the same port gets the same
+/// `emulator-5554` and a new transport id. Addressed by the transport id, a request meant for the
+/// device of before reaches no other device; the serial is kept to name the device in messages.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AdbTarget {
+    /// By the serial alone: an adb that lists no `transport_id:`.
+    Serial(String),
+    /// By the transport adb listed the device on; `serial` only names it.
+    Transport { id: u64, serial: String },
+}
+
+impl AdbTarget {
+    /// The target of a device adb listed with `serial` and, if it said, `transport_id`.
+    pub fn new(serial: impl Into<String>, transport_id: Option<u64>) -> Self {
+        let serial = serial.into();
+        match transport_id {
+            Some(id) => AdbTarget::Transport { id, serial },
+            None => AdbTarget::Serial(serial),
+        }
+    }
+
+    /// The request that switches a connection to the device: `host:transport-id:<id>` or
+    /// `host:transport:<serial>`.
+    pub fn service_prefix(&self) -> String {
+        match self {
+            AdbTarget::Serial(serial) => format!("host:transport:{serial}"),
+            AdbTarget::Transport { id, .. } => format!("host:transport-id:{id}"),
+        }
+    }
+
+    /// The serial, to name the device in messages: never to reach it.
+    pub fn serial(&self) -> &str {
+        match self {
+            AdbTarget::Serial(serial) | AdbTarget::Transport { serial, .. } => serial,
+        }
+    }
+
+    /// adb's refusal of a transport id it no longer has (`no device with transport id '2'`) in the
+    /// words it uses for a serial, `device '<serial>' not found`; any other error as it is.
+    fn not_found(&self, e: AdbError) -> AdbError {
+        match (self, e) {
+            (AdbTarget::Transport { serial, .. }, AdbError::Failed(m))
+                if m.starts_with("no device with transport id") =>
+            {
+                AdbError::Failed(format!("device '{serial}' not found"))
+            }
+            (_, e) => e,
+        }
+    }
+}
+
+impl From<&str> for AdbTarget {
+    fn from(serial: &str) -> Self {
+        AdbTarget::Serial(serial.to_string())
+    }
+}
+
+impl From<String> for AdbTarget {
+    fn from(serial: String) -> Self {
+        AdbTarget::Serial(serial)
+    }
+}
+
+impl From<&String> for AdbTarget {
+    fn from(serial: &String) -> Self {
+        AdbTarget::Serial(serial.clone())
+    }
+}
+
+impl From<&AdbTarget> for AdbTarget {
+    fn from(target: &AdbTarget) -> Self {
+        target.clone()
+    }
+}
+
+impl From<&Endpoint> for AdbTarget {
+    fn from(endpoint: &Endpoint) -> Self {
+        AdbTarget::new(endpoint.serial.clone(), endpoint.transport_id)
+    }
+}
+
 /// The adb server, reached at one address. Each request opens its own connection.
 #[derive(Debug, Clone)]
 pub struct Adb {
@@ -72,11 +155,15 @@ impl Adb {
         Ok(String::from_utf8_lossy(&payload).into_owned())
     }
 
-    /// Switch a connection to the device `serial` and start `service` on it (`shell,v2,raw:ls`,
+    /// Switch a connection to the device `target` and start `service` on it (`shell,v2,raw:ls`,
     /// `tcp:6790`, ...). The stream returned has been answered `OKAY` for both steps and carries
     /// the service's bytes from there on.
-    pub async fn open(&self, serial: &str, service: &str) -> Result<AdbStream, AdbError> {
-        let mut stream = self.request(&format!("host:transport:{serial}")).await?;
+    ///
+    /// A transport id adb no longer has (the device went away, or its serial came back on another
+    /// connection) is refused by the server: that is `device '<serial>' not found`, as for a serial,
+    /// and nothing is sent. It is never tried again by the serial, which may be another device now.
+    pub async fn open(&self, target: &AdbTarget, service: &str) -> Result<AdbStream, AdbError> {
+        let mut stream = self.request(&target.service_prefix()).await.map_err(|e| target.not_found(e))?;
         send(&mut stream, service).await?;
         read_status(&mut stream).await?;
         Ok(AdbStream { inner: stream })

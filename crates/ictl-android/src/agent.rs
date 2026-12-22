@@ -4,7 +4,7 @@
 //! The APKs are not part of this crate: a caller passes their paths. This module reads no
 //! environment variables either.
 
-use crate::adb::{Adb, AdbError, ShellChild, sh_quote};
+use crate::adb::{Adb, AdbError, AdbTarget, ShellChild, sh_quote};
 use crate::http::HttpError;
 use crate::u2::{U2Client, U2Error};
 use sha2::{Digest, Sha256};
@@ -56,8 +56,8 @@ pub fn verify_apk(path: &Path, expected_sha256: &str) -> Result<(), String> {
 /// The `versionName` of the agent's server package on the device, or `None` when it is not
 /// installed. This is information, not the test for [`ensure_installed`]: a version says nothing
 /// about the test package (its `versionName` is `null`) and not whether an upgrade finished.
-pub async fn installed_version(adb: &Adb, serial: &str) -> Result<Option<String>, AdbError> {
-    let out = adb.shell(serial, &format!("dumpsys package {SERVER_PACKAGE}"), SHELL_TIMEOUT).await?;
+pub async fn installed_version(adb: &Adb, target: impl Into<AdbTarget>) -> Result<Option<String>, AdbError> {
+    let out = adb.shell(target, &format!("dumpsys package {SERVER_PACKAGE}"), SHELL_TIMEOUT).await?;
     if out.code != 0 {
         return Err(AdbError::Failed(format!(
             "`dumpsys package {SERVER_PACKAGE}` exited with {}: {}",
@@ -75,13 +75,13 @@ pub async fn installed_version(adb: &Adb, serial: &str) -> Result<Option<String>
 
 /// SHA-256 of the installed `base.apk` of `package`, lower case; `None` when the package is not
 /// installed or the hash cannot be had (then the caller treats the device as not current).
-async fn package_hash(adb: &Adb, serial: &str, package: &str) -> Result<Option<String>, AdbError> {
-    let out = adb.shell(serial, &format!("pm path {package}"), SHELL_TIMEOUT).await?;
+async fn package_hash(adb: &Adb, target: &AdbTarget, package: &str) -> Result<Option<String>, AdbError> {
+    let out = adb.shell(target, &format!("pm path {package}"), SHELL_TIMEOUT).await?;
     let Some(path) = (out.code == 0).then(|| base_apk_path(&out.text())).flatten() else {
         return Ok(None);
     };
     // Never `sha256sum` with an empty path: it would hash stdin and "succeed".
-    let out = adb.shell(serial, &format!("sha256sum {}", sh_quote(&path)), SHELL_TIMEOUT).await?;
+    let out = adb.shell(target, &format!("sha256sum {}", sh_quote(&path)), SHELL_TIMEOUT).await?;
     if out.code != 0 {
         return Ok(None);
     }
@@ -105,20 +105,25 @@ fn base_apk_path(pm_path: &str) -> Option<String> {
 /// hashes first and are not read at all when the device is current. The test package goes in
 /// before the server, so a half-finished install shows in the server version too. `true` means
 /// it installed.
-pub async fn ensure_installed(adb: &Adb, serial: &str, server_apk: &Path, test_apk: &Path) -> Result<bool, String> {
-    ensure_installed_expecting(adb, serial, (server_apk, SERVER_APK_SHA256), (test_apk, TEST_APK_SHA256)).await
+pub async fn ensure_installed(
+    adb: &Adb,
+    target: impl Into<AdbTarget>,
+    server_apk: &Path,
+    test_apk: &Path,
+) -> Result<bool, String> {
+    ensure_installed_expecting(adb, &target.into(), (server_apk, SERVER_APK_SHA256), (test_apk, TEST_APK_SHA256)).await
 }
 
 /// [`ensure_installed`] with the hashes as parameters, so a test need not have the real APKs.
 async fn ensure_installed_expecting(
     adb: &Adb,
-    serial: &str,
+    target: &AdbTarget,
     (server_apk, server_sha): (&Path, &str),
     (test_apk, test_sha): (&Path, &str),
 ) -> Result<bool, String> {
     let fail = |e: AdbError| e.to_string();
-    let server_now = package_hash(adb, serial, SERVER_PACKAGE).await.map_err(fail)?;
-    let test_now = package_hash(adb, serial, TEST_PACKAGE).await.map_err(fail)?;
+    let server_now = package_hash(adb, target, SERVER_PACKAGE).await.map_err(fail)?;
+    let test_now = package_hash(adb, target, TEST_PACKAGE).await.map_err(fail)?;
     let is = |now: &Option<String>, sha: &str| now.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(sha.trim()));
     if is(&server_now, server_sha) && is(&test_now, test_sha) {
         return Ok(false);
@@ -129,8 +134,8 @@ async fn ensure_installed_expecting(
         // Hashing a few MB is quick, but it is still blocking work.
         tokio::task::spawn_blocking(move || verify_apk(&apk, &sha)).await.map_err(|e| e.to_string())??;
     }
-    adb.install(serial, test_apk).await.map_err(fail)?;
-    adb.install(serial, server_apk).await.map_err(fail)?;
+    adb.install(target, test_apk).await.map_err(fail)?;
+    adb.install(target, server_apk).await.map_err(fail)?;
     Ok(true)
 }
 
@@ -141,9 +146,10 @@ async fn ensure_installed_expecting(
 /// device's output; if the agent dies, `wait` returns and [`ShellChild::output_tail`] says why.
 /// Dropping or [`ShellChild::kill`]ing it does not stop the agent (observed on an emulator: the
 /// agent kept answering); `am force-stop` of both packages does, and the next `start` does that.
-pub async fn start(adb: &Adb, serial: &str) -> Result<ShellChild, AdbError> {
+pub async fn start(adb: &Adb, target: impl Into<AdbTarget>) -> Result<ShellChild, AdbError> {
+    let target = target.into();
     for package in [TEST_PACKAGE, SERVER_PACKAGE] {
-        let out = adb.shell(serial, &format!("am force-stop {package}"), SHELL_TIMEOUT).await?;
+        let out = adb.shell(&target, &format!("am force-stop {package}"), SHELL_TIMEOUT).await?;
         if out.code != 0 {
             return Err(AdbError::Failed(format!(
                 "`am force-stop {package}` exited with {}: {}",
@@ -152,7 +158,7 @@ pub async fn start(adb: &Adb, serial: &str) -> Result<ShellChild, AdbError> {
             )));
         }
     }
-    adb.shell_spawn(serial, INSTRUMENT).await
+    adb.shell_spawn(target, INSTRUMENT).await
 }
 
 /// Poll `/status` every 200 ms until it says ready, and return how long that took. Each poll is
@@ -209,7 +215,7 @@ async fn alive_within(client: &U2Client, within: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adb::tests::{FakeAdb, accept_service, packet, read_sync_upload};
+    use crate::adb::tests::{FakeAdb, accept_service, accept_service_on, packet, read_sync_upload};
     use crate::u2::tests::{Answer, FakeU2, SESSION_ID, SOURCE, STATUS};
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
@@ -491,7 +497,7 @@ mod tests {
         async fn ensure(&self, adb: &Adb) -> Result<bool, String> {
             ensure_installed_expecting(
                 adb,
-                SERIAL,
+                &SERIAL.into(),
                 (&self.server, &sha256_hex(Self::SERVER)),
                 (&self.test, &sha256_hex(Self::TEST)),
             )
@@ -550,7 +556,7 @@ mod tests {
         let gone = std::path::Path::new("/nonexistent/agent.apk");
         let ok = ensure_installed_expecting(
             &server.adb(),
-            SERIAL,
+            &SERIAL.into(),
             (gone, &sha256_hex(Apks::SERVER)),
             (gone, &sha256_hex(Apks::TEST)),
         )
@@ -650,6 +656,34 @@ mod tests {
                     .to_string(),
             ]
         );
+    }
+
+    /// The force-stops and the instrumentation all go to the device's transport, never to its serial: an emulator
+    /// started again on the same port is another transport, and gets none of them.
+    #[tokio::test]
+    async fn agent_start_addresses_the_device_by_transport_id() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let server = FakeAdb::start({
+            let seen = seen.clone();
+            move |mut conn| {
+                let seen = seen.clone();
+                async move {
+                    let (transport, service) = accept_service_on(&mut conn).await;
+                    seen.lock().unwrap().push(transport);
+                    if service.contains("force-stop") {
+                        conn.stream.write_all(&packet(3, &[0])).await.unwrap();
+                    }
+                    let mut rest = Vec::new();
+                    let _ = conn.stream.read_to_end(&mut rest).await;
+                }
+            }
+        })
+        .await;
+        let target = AdbTarget::Transport { id: 2, serial: SERIAL.into() };
+        let child = start(&server.adb(), &target).await.unwrap();
+        child.kill();
+        server.finish().await;
+        assert_eq!(*seen.lock().unwrap(), ["host:transport-id:2"; 3]);
     }
 
     #[tokio::test]

@@ -66,7 +66,7 @@ async fn main() -> Result<(), String> {
     let installed = timed("ensure_installed", agent::ensure_installed(&adb, &serial, &server_apk, &test_apk)).await?;
     println!("installed now: {installed}");
     let mut child = timed("start", agent::start(&adb, &serial)).await.map_err(|e| e.to_string())?;
-    let client = U2Client::new(adb.clone(), serial.clone());
+    let client = U2Client::new(adb.clone(), serial.clone().into());
     let ready = timed("wait_ready", async {
         tokio::select! {
             ready = agent::wait_ready(&client, Duration::from_secs(30)) => ready.map_err(|e| e.to_string()),
@@ -89,7 +89,7 @@ async fn main() -> Result<(), String> {
 }
 
 async fn probe(adb: Adb, serial: String, tap: Option<&str>) -> Result<(), String> {
-    let mut s = timed("connect", AndroidSurface::connect(adb, serial)).await?;
+    let mut s = timed("connect", AndroidSurface::connect(adb, serial.into())).await?;
     let mut c = Caches::default();
     let (list, _) = timed("list_elements", run::list_elements(&mut s, &mut c, "", 30, Duration::ZERO))
         .await

@@ -75,8 +75,8 @@ pub(crate) async fn respond(stream: &mut TcpStream, answer: Answer) {
 
 /// A client of the agent on `serial` through `adb` that already holds the session of
 /// `session.json`.
-pub(crate) fn in_session(adb: Adb, serial: &str) -> U2Client {
-    let client = U2Client::new(adb, serial.into());
+pub(crate) fn in_session(adb: Adb, target: impl Into<AdbTarget>) -> U2Client {
+    let client = U2Client::new(adb, target.into());
     *client.session.lock().unwrap() = Some(SESSION_ID.into());
     client
 }

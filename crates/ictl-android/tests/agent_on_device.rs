@@ -28,7 +28,7 @@ async fn start_agent(adb: &Adb, serial: &str) -> ictl_android::adb::ShellChild {
     let (server_apk, test_apk) = (PathBuf::from(var("ICTL_U2_SERVER_APK")), PathBuf::from(var("ICTL_U2_TEST_APK")));
     agent::ensure_installed(adb, serial, &server_apk, &test_apk).await.unwrap();
     let mut child = agent::start(adb, serial).await.unwrap();
-    let client = U2Client::new(adb.clone(), serial.to_string());
+    let client = U2Client::new(adb.clone(), serial.into());
     let ready = tokio::select! {
         ready = agent::wait_ready(&client, Duration::from_secs(60)) => ready,
         exit = child.wait() => panic!("the agent exited with {exit:?}: {}", child.output_tail()),
@@ -72,7 +72,7 @@ async fn ops_on_emulator() {
     assert!(serial.starts_with("emulator-"), "{serial} is not an emulator: this test types into its Settings");
     let adb = Adb::default();
     let child = start_agent(&adb, &serial).await;
-    let mut s = AndroidSurface::connect(adb.clone(), serial.clone()).await.unwrap();
+    let mut s = AndroidSurface::connect(adb.clone(), serial.clone().into()).await.unwrap();
     assert!(s.device_props().contains_key("ro.boot.qemu.avd_name"));
     assert_eq!(s.geometry().rotation, 0, "the emulator is upright");
 
@@ -149,7 +149,7 @@ async fn agent_starts_and_reads_on_device() {
 
     let started = std::time::Instant::now();
     let mut child = agent::start(&adb, &serial).await.unwrap();
-    let client = U2Client::new(adb.clone(), serial.clone());
+    let client = U2Client::new(adb.clone(), serial.clone().into());
     let ready = tokio::select! {
         ready = agent::wait_ready(&client, Duration::from_secs(30)) => ready,
         // `am instrument` ending now means the agent did not start; its last words say why.

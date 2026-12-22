@@ -5,7 +5,7 @@
 //! many bytes of data. `1` is stdout, `2` is stderr, `3` is the exit code (one byte). The device
 //! also understands `0` (stdin) and `4` (close stdin) coming the other way.
 
-use super::{Adb, AdbError, AdbStream};
+use super::{Adb, AdbError, AdbStream, AdbTarget};
 use std::collections::BTreeMap;
 use std::io;
 use std::time::Duration;
@@ -122,9 +122,15 @@ impl Adb {
     /// Run `cmd` through the device's shell (service `shell,v2,raw:`). Fails with an `Io` error of
     /// kind `TimedOut` when it has not exited after `timeout`, connecting included. A command that
     /// exits non-zero is not an error here: see [`ShellOutput::code`].
-    pub async fn shell(&self, serial: &str, cmd: &str, timeout: Duration) -> Result<ShellOutput, AdbError> {
+    pub async fn shell(
+        &self,
+        target: impl Into<AdbTarget>,
+        cmd: &str,
+        timeout: Duration,
+    ) -> Result<ShellOutput, AdbError> {
+        let target = target.into();
         tokio::time::timeout(timeout, async {
-            let mut stream = self.open(serial, &format!("shell,v2,raw:{cmd}")).await?;
+            let mut stream = self.open(&target, &format!("shell,v2,raw:{cmd}")).await?;
             close_stdin(&mut stream).await;
             let mut packets = PacketReader::new(stream);
             let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -143,9 +149,10 @@ impl Adb {
 
     /// Run `cmd` with service `exec:` and read its output, binary and unframed, to the end of the
     /// stream. There is no exit code on this path: `screencap -p` is what it is for.
-    pub async fn exec(&self, serial: &str, cmd: &str, timeout: Duration) -> Result<Vec<u8>, AdbError> {
+    pub async fn exec(&self, target: impl Into<AdbTarget>, cmd: &str, timeout: Duration) -> Result<Vec<u8>, AdbError> {
+        let target = target.into();
         tokio::time::timeout(timeout, async {
-            let mut stream = self.open(serial, &format!("exec:{cmd}")).await?;
+            let mut stream = self.open(&target, &format!("exec:{cmd}")).await?;
             let mut out = Vec::new();
             stream.read_to_end(&mut out).await?;
             Ok(out)
@@ -155,18 +162,18 @@ impl Adb {
     }
 
     /// One system property; empty when it is not set.
-    pub async fn getprop(&self, serial: &str, key: &str) -> Result<String, AdbError> {
-        let out = self.getprop_cmd(serial, &format!("getprop {}", sh_quote(key))).await?;
+    pub async fn getprop(&self, target: impl Into<AdbTarget>, key: &str) -> Result<String, AdbError> {
+        let out = self.getprop_cmd(target.into(), &format!("getprop {}", sh_quote(key))).await?;
         Ok(out.trim_end_matches('\n').to_string())
     }
 
     /// Every system property.
-    pub async fn getprops(&self, serial: &str) -> Result<BTreeMap<String, String>, AdbError> {
-        Ok(parse_getprop(&self.getprop_cmd(serial, "getprop").await?))
+    pub async fn getprops(&self, target: impl Into<AdbTarget>) -> Result<BTreeMap<String, String>, AdbError> {
+        Ok(parse_getprop(&self.getprop_cmd(target.into(), "getprop").await?))
     }
 
-    async fn getprop_cmd(&self, serial: &str, cmd: &str) -> Result<String, AdbError> {
-        let out = self.shell(serial, cmd, Duration::from_secs(10)).await?;
+    async fn getprop_cmd(&self, target: AdbTarget, cmd: &str) -> Result<String, AdbError> {
+        let out = self.shell(target, cmd, Duration::from_secs(10)).await?;
         if out.code != 0 {
             return Err(AdbError::Failed(format!(
                 "`{cmd}` exited with {}: {}",
@@ -181,8 +188,8 @@ impl Adb {
     /// (`am instrument -w ...`). [`ShellChild::wait`] reads its output away so the device never
     /// blocks on a full socket, and keeps the last [`OUTPUT_TAIL`] bytes of it for
     /// [`ShellChild::output_tail`].
-    pub async fn shell_spawn(&self, serial: &str, cmd: &str) -> Result<ShellChild, AdbError> {
-        let mut stream = self.open(serial, &format!("shell,v2,raw:{cmd}")).await?;
+    pub async fn shell_spawn(&self, target: impl Into<AdbTarget>, cmd: &str) -> Result<ShellChild, AdbError> {
+        let mut stream = self.open(&target.into(), &format!("shell,v2,raw:{cmd}")).await?;
         close_stdin(&mut stream).await;
         Ok(ShellChild { packets: PacketReader::new(stream), exit: None, tail: Vec::new() })
     }

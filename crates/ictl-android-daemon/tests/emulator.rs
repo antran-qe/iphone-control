@@ -15,8 +15,8 @@
 //! English or Spanish, and leave the emulator at the home screen with the agent installed and running.
 //!
 //! Other devices may be connected to the same adb server (a real phone). The daemon reaches adb only through a proxy
-//! in this test that lists the emulator alone and refuses to reach any other serial, and it is pinned to the emulator
-//! (`IPHONE_UDID`): nothing is ever sent to another device.
+//! in this test that lists the emulator alone and refuses to reach any other serial or adb transport id, and it is
+//! pinned to the emulator (`IPHONE_UDID`): nothing is ever sent to another device.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -91,16 +91,39 @@ async fn proxied(mut client: TcpStream, real: SocketAddr, serial: String) -> std
                 }
             }
         }
-        _ => match req.strip_prefix("host:transport:") {
-            Some(s) if s == serial => {
-                let mut server = TcpStream::connect(real).await?;
-                server.write_all(&block(&req)).await?;
-                tokio::io::copy_bidirectional(&mut client, &mut server).await.map(|_| ())
+        _ => {
+            let reach = if let Some(s) = req.strip_prefix("host:transport:") {
+                if s == serial { Ok(()) } else { Err(format!("device '{s}' not found")) }
+            } else if let Some(id) = req.strip_prefix("host:transport-id:") {
+                // the emulator's transport now, and no other
+                let now = transport_of(real, &serial).await?;
+                if now.as_deref() == Some(id) { Ok(()) } else { Err(format!("no device with transport id '{id}'")) }
+            } else {
+                Err(format!("not served by the test's proxy: {req}"))
+            };
+            match reach {
+                Ok(()) => {
+                    let mut server = TcpStream::connect(real).await?;
+                    server.write_all(&block(&req)).await?;
+                    tokio::io::copy_bidirectional(&mut client, &mut server).await.map(|_| ())
+                }
+                Err(msg) => client.write_all(&refuse(msg)).await,
             }
-            Some(s) => client.write_all(&refuse(format!("device '{s}' not found"))).await,
-            None => client.write_all(&refuse(format!("not served by the test's proxy: {req}"))).await,
-        },
+        }
     }
+}
+
+/// The adb transport id `serial` is listed on by the real server now; `None` when it isn't listed
+async fn transport_of(real: SocketAddr, serial: &str) -> std::io::Result<Option<String>> {
+    let mut server = TcpStream::connect(real).await?;
+    server.write_all(&block("host:devices-l")).await?;
+    let mut status = [0u8; 4];
+    server.read_exact(&mut status).await?;
+    if &status != b"OKAY" {
+        return Ok(None);
+    }
+    let list = only(&read_block(&mut server).await?, serial);
+    Ok(list.split_whitespace().find_map(|f| f.strip_prefix("transport_id:")).map(str::to_owned))
 }
 
 /// A local adb server that shows `serial` alone, in front of the real one at `real`

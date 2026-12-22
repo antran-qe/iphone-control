@@ -2,8 +2,9 @@
 //! (a real device may be connected to it).
 //!
 //! It answers what the daemon asks of adb while it finds devices: `host:devices-l`, `host:track-devices-l` (the
-//! list again at every [`FakeAdb::set`]) and `getprop` through `host:transport:<serial>` + `shell,v2,raw:getprop`.
-//! Any other shell command fails (exit code 1, nothing printed): the agent isn't on the device.
+//! list again at every [`FakeAdb::set`]) and `getprop` through `host:transport-id:<id>` (or `host:transport:<serial>`)
+//! and then `shell,v2,raw:getprop`. A transport id no longer listed is refused in adb's words. Any other shell command
+//! fails (exit code 1, nothing printed): the agent isn't on the device. Any other service (`sync:`, `tcp:`) is refused.
 //! Every connection reads all the client sends before it ends (macOS turns unread bytes into a reset).
 
 use std::net::SocketAddr;
@@ -82,6 +83,8 @@ struct Shared {
     connections: usize,
     /// The shell commands other than `getprop`, in order
     shells: Vec<String>,
+    /// The requests that chose a device (`host:transport-id:<id>`, `host:transport:<serial>`), in order
+    transports: Vec<String>,
 }
 
 pub(crate) struct FakeAdb {
@@ -144,6 +147,12 @@ impl FakeAdb {
     /// The shell commands run other than `getprop`, in order
     pub(crate) fn shells(&self) -> Vec<String> {
         self.shared.lock().unwrap().shells.clone()
+    }
+
+    /// The requests that chose a device (`host:transport-id:<id>`, `host:transport:<serial>`), refused ones too, in
+    /// order
+    pub(crate) fn transports(&self) -> Vec<String> {
+        self.shared.lock().unwrap().transports.clone()
     }
 
     /// How many connections were made to it
@@ -212,6 +221,36 @@ fn listing(shared: &Mutex<Shared>) -> String {
     shared.lock().unwrap().endpoints.iter().map(FakeEndpoint::line).collect()
 }
 
+/// The device a `host:transport...` request chose
+enum Wanted<'a> {
+    Serial(&'a str),
+    Transport(&'a str),
+}
+
+impl Wanted<'_> {
+    fn is(&self, e: &FakeEndpoint) -> bool {
+        match self {
+            Wanted::Serial(serial) => e.serial == *serial,
+            Wanted::Transport(id) => e.transport.is_some_and(|t| t.to_string() == *id),
+        }
+    }
+
+    /// adb's words when it has no such device
+    fn not_found(&self) -> String {
+        match self {
+            Wanted::Serial(serial) => format!("device '{serial}' not found"),
+            Wanted::Transport(id) => format!("no device with transport id '{id}'"),
+        }
+    }
+}
+
+fn transport_of(req: &str) -> Option<Wanted<'_>> {
+    if let Some(id) = req.strip_prefix("host:transport-id:") {
+        return Some(Wanted::Transport(id));
+    }
+    req.strip_prefix("host:transport:").map(Wanted::Serial)
+}
+
 async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch::Receiver<u64>) {
     let Some(req) = read_request(&mut s).await else { return };
     match req.as_str() {
@@ -238,17 +277,22 @@ async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch:
                 }
             }
         }
-        _ => match req.strip_prefix("host:transport:") {
-            Some(serial) => {
-                let endpoint = shared.lock().unwrap().endpoints.iter().find(|e| e.serial == serial).cloned();
+        _ => match transport_of(&req) {
+            Some(wanted) => {
+                shared.lock().unwrap().transports.push(req.clone());
+                let endpoint = shared.lock().unwrap().endpoints.iter().find(|e| wanted.is(e)).cloned();
                 let Some(endpoint) = endpoint.filter(|e| e.state == "device") else {
-                    let msg = format!("device '{serial}' not found");
+                    let msg = wanted.not_found();
                     s.write_all(&[b"FAIL".to_vec(), block(&msg)].concat()).await.unwrap();
                     return drain(s).await;
                 };
                 s.write_all(b"OKAY").await.unwrap();
                 let service = read_request(&mut s).await.unwrap_or_default();
-                let cmd = service.strip_prefix("shell,v2,raw:").unwrap_or_else(|| panic!("unexpected {service}"));
+                let Some(cmd) = service.strip_prefix("shell,v2,raw:") else {
+                    let msg = format!("unknown service {service}");
+                    s.write_all(&[b"FAIL".to_vec(), block(&msg)].concat()).await.unwrap();
+                    return drain(s).await;
+                };
                 s.write_all(b"OKAY").await.unwrap();
                 // the client closes stdin
                 let mut close = [0u8; 5];

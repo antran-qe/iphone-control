@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ictl_android::adb::{Adb, ShellChild};
+use ictl_android::adb::{Adb, AdbTarget, ShellChild};
 use ictl_android::agent;
 use ictl_android::identity::{self, DeviceId};
 use ictl_android::ops::AndroidOps;
@@ -182,6 +182,12 @@ impl Conn {
     pub(crate) fn of(c: &Current) -> Self {
         Self { id: c.id.clone(), serial: c.serial.clone(), transport_id: c.transport_id }
     }
+
+    /// Where adb reaches the device of this connection: its transport when adb gave one, so nothing meant for it
+    /// goes to another device on the same serial later
+    pub(crate) fn target(&self) -> AdbTarget {
+        AdbTarget::new(self.serial.clone(), self.transport_id)
+    }
 }
 
 /// What a start gives: the surface, in the agent's session, and the shell the agent runs in
@@ -192,12 +198,13 @@ pub(crate) struct Started {
 
 type Boxed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// How the agent is started on a serial, with the APKs: [`bring_up`], or a test's stand-in
-pub(crate) type Launch = Arc<dyn Fn(Adb, String, (PathBuf, PathBuf)) -> Boxed<Result<Started, String>> + Send + Sync>;
+/// How the agent is started on a device ([`Conn::target`]), with the APKs: [`bring_up`], or a test's stand-in
+pub(crate) type Launch =
+    Arc<dyn Fn(Adb, AdbTarget, (PathBuf, PathBuf)) -> Boxed<Result<Started, String>> + Send + Sync>;
 
 /// The real start: [`bring_up`]
 pub(crate) fn real_launch() -> Launch {
-    Arc::new(|adb, serial, apks| Box::pin(bring_up(adb, serial, apks)))
+    Arc::new(|adb, target, apks| Box::pin(bring_up(adb, target, apks)))
 }
 
 /// The agent running on the device controlled
@@ -408,7 +415,7 @@ impl Daemon {
                 android.as_deref().unwrap_or("?")
             )
         );
-        let launch = (self.launch)(self.cfg.adb.clone(), conn.serial.clone(), self.cfg.agent_apks.clone());
+        let launch = (self.launch)(self.cfg.adb.clone(), conn.target(), self.cfg.agent_apks.clone());
         let wake = self.wake.clone();
         let task = tokio::spawn(async move {
             let _maintenance = maintenance;
@@ -424,8 +431,8 @@ impl Daemon {
 /// Installs the agent when the device doesn't hold these APKs (their hashes, [`agent::ensure_installed`]), starts it,
 /// waits until it answers and opens the surface, which opens the agent's session: a session before the first health
 /// check, without which a healthy agent is taken for dead
-async fn bring_up(adb: Adb, serial: String, (server, test): (PathBuf, PathBuf)) -> Result<Started, String> {
-    match agent::ensure_installed(&adb, &serial, &server, &test).await {
+async fn bring_up(adb: Adb, target: AdbTarget, (server, test): (PathBuf, PathBuf)) -> Result<Started, String> {
+    match agent::ensure_installed(&adb, &target, &server, &test).await {
         Ok(true) => tracing::info!(
             "{}",
             ictl_l10n::log_trf!(
@@ -437,10 +444,10 @@ async fn bring_up(adb: Adb, serial: String, (server, test): (PathBuf, PathBuf)) 
         Ok(false) => {}
         Err(e) => return Err(install_error(&e, &server, &test)),
     }
-    let mut child = agent::start(&adb, &serial).await.map_err(|e| {
+    let mut child = agent::start(&adb, &target).await.map_err(|e| {
         ictl_l10n::trf!("启动 UiAutomator2 代理失败：{e}", "Starting the UiAutomator2 agent failed: {e}")
     })?;
-    let client = U2Client::new(adb.clone(), serial.clone());
+    let client = U2Client::new(adb.clone(), target.clone());
     // an agent that exits while it is waited for says why
     let ready = tokio::select! {
         r = agent::wait_ready(&client, AGENT_READY_WAIT) => r.map(|_| ()).map_err(|e| e.to_string()),
@@ -453,7 +460,7 @@ async fn bring_up(adb: Adb, serial: String, (server, test): (PathBuf, PathBuf)) 
     ready.map_err(|e| {
         ictl_l10n::trf!("UiAutomator2 代理没有就绪：{e}", "The UiAutomator2 agent didn't get ready: {e}")
     })?;
-    let surface = AndroidSurface::connect(adb, serial).await?;
+    let surface = AndroidSurface::connect(adb, target).await?;
     Ok(Started { surface, child })
 }
 

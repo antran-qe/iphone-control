@@ -119,11 +119,12 @@ async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Duration) -> 
             continue;
         }
         // without adb's transport id, the serial alone doesn't say it is the same connection (an emulator's port
-        // may now be another AVD's): read every time
+        // may now be another AVD's): read every time. They are read on the transport id when there is one, so what
+        // is kept under it is that connection's
         let key = endpoint.transport_id.map(|t| (endpoint.serial.clone(), Some(t)));
         let read = match key.as_ref().and_then(|k| cache.remove(k)) {
             Some(p) => Ok(p),
-            None => within(limit, adb.getprops(&endpoint.serial)).await.map_err(|e| e.to_string()),
+            None => within(limit, adb.getprops(&endpoint)).await.map_err(|e| e.to_string()),
         };
         let id = read.as_ref().map_err(Clone::clone).and_then(|p| identity::device_id(p, &endpoint.serial));
         if let (Ok(p), Ok(id)) = (read, &id) {
