@@ -58,6 +58,11 @@ PLATFORMS: dict[str, Platform] = {
 }
 
 
+# the apps Settings' search runs in on Android: Settings, and on Google's images the search page, which is another
+# package's. Typing for Settings' search is only done with one of them in front
+SETTINGS_SEARCH_APPS = ("com.android.settings", "com.google.android.settings.intelligence")
+
+
 def platform_arg(ap) -> None:
     """The scripts' `--platform` flag (argparse); read it with `platform_from`"""
     ap.add_argument("--platform", choices=sorted(PLATFORMS), default=None,
@@ -169,6 +174,46 @@ def tabs(text: str, any_kind_selected: bool = False) -> list[Element]:
             if len(group) >= 3 and sum(e.value == "1" for e in group) == 1 and all(e.value in ("0", "1", None) for e in group):
                 candidates.append(group)
     return max(candidates, key=len, default=[])
+
+
+def front_app(status_text: str) -> str:
+    """The app in front, from iphone_status (`Foreground app: …` / `前台 App: …`); empty when it doesn't say"""
+    for ln in status_text.splitlines():
+        head, sep, app = ln.partition(":")
+        if sep and head.strip() in ("Foreground app", "前台 App"):
+            return app.strip()
+    return ""
+
+
+def search_element(text: str) -> "Element | None":
+    """The first element whose label or id says "search" (any case)"""
+    return next((e for e in elements(text) if "search" in e.label.lower() or "search" in e.name.lower()), None)
+
+
+async def open_settings_search(call, pf: Platform) -> str | None:
+    """Opens Settings' search on Android and taps its field: launches Settings, checks that it is in front (Settings
+    or its search page, SETTINGS_SEARCH_APPS), then taps the element whose label or id says "search". `call(name,
+    args)` is an async MCP call returning (is_error, text). Returns None when the field was tapped; else why not,
+    after pressing Home without having tapped or typed anything: a launcher's search bar must never get the text"""
+    err, text = await call("iphone_launch_app", {"app": pf.settings})
+    if err:
+        why = f"launching Settings failed: {text}"
+    else:
+        err, status = await call("iphone_status", {})
+        front = front_app(status)
+        if err or front not in SETTINGS_SEARCH_APPS:
+            why = f"Settings isn't in front ({front or 'unknown'})"
+        else:
+            err, listed = await call("iphone_list_elements", {})
+            search = None if err else search_element(listed)
+            if search is None:
+                why = "Settings shows nothing whose label or id says search"
+            else:
+                # then=elements: the search page slides in, and its field has the focus once the screen has settled
+                await call("iphone_tap", {"x": search.x, "y": search.y, "then": "elements"})
+                return None
+    await call("iphone_press_button", {"button": "home"})
+    return why
 
 
 def clock_tabs(text: str, pf: Platform) -> list[Element]:

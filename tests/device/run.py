@@ -71,7 +71,8 @@ class Runner:
         self.records: list[dict] = []
         self.quiet = False
         self.sizes: list[tuple[int, int] | None] = []  # the pictures in the last answer
-        self.last_status = ""  # 保留准备阶段的原始状态，避免把未取得尺寸的默认值误认为设备返回了 0×0。
+        self.last_status = ""
+        self.last_error = False  # whether the last answer was an error  # 保留准备阶段的原始状态，避免把未取得尺寸的默认值误认为设备返回了 0×0。
 
     def fail(self, name: str, why: str):
         """A check the step's own expectations don't cover"""
@@ -102,6 +103,7 @@ class Runner:
                 out.append(c.text)
         text = "\n".join(o for o in out if not o.startswith("<image "))
         self.sizes = sizes
+        self.last_error = bool(res.is_error)
         wrong = dev.judge(expect, text, bool(res.is_error), dt, sizes)
         if self.quiet:
             if wrong:
@@ -208,15 +210,15 @@ async def android_steps(r: Runner, d: dev.Device):
     if not got or abs(got[0] / got[1] - d.w / 60) > 0.03 * d.w / 60 or got[0] < d.w:
         r.fail("iphone_screenshot", f"the strip's picture is {got}: not an enlarged {d.w:g}x60")
     await r.step("iphone_press_button", {"button": "home"})
-    await r.step("iphone_launch_app", {"app": pf.settings})
-    listed = await r.step("iphone_list_elements")
-    search = next((e for e in dev.elements(listed) if "search" in e.label.lower() or "search" in e.name.lower()), None)
-    if search is None:
-        r.fail("iphone_list_elements", "Settings shows nothing whose label or id says search")
-        await r.step("iphone_press_button", {"button": "home"})
+
+    async def call(name: str, args: dict) -> tuple[bool, str]:
+        text = await r.step(name, args)
+        return r.last_error, text
+
+    # Settings in front, then its search tapped; nothing is typed unless both held (device.open_settings_search)
+    if why := await dev.open_settings_search(call, pf):
+        r.fail("Settings' search", f"{why}: nothing typed")
         return
-    # then=elements: the search page slides in, and its field has the focus once the screen has settled
-    await r.step("iphone_tap", {"x": search.x, "y": search.y, "then": "elements"}, lacks=[dev.UNCHANGED])
     await r.step("iphone_type_text", {"text": "wifi"}, lacks=[dev.NO_KEYBOARD])
     field = await r.step("iphone_list_elements", {"filter": pf.search_kind})
     if dev.spotlight_queries(field) != ["wifi"]:

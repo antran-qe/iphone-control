@@ -171,22 +171,24 @@ class Phone:
 
     async def settings_search(self, case: str) -> bool:
         """Android's Spotlight: Settings' search field, focused. Settings opens on its own page or, when it was left
-        there, on its search page: either way the element whose label or id says "search" is tapped"""
+        there, on its search page: either way the element whose label or id says "search" is tapped. False (a failed
+        check, Home pressed, nothing tapped) when Settings isn't in front or shows no search"""
         await self.home(case)
-        await self.ok(case, "iphone_launch_app", {"app": self.pf.settings})
-        text = await self.ok(case, "iphone_list_elements")
-        search = next((e for e in dev.elements(text) if "search" in e.label.lower() or "search" in e.name.lower()), None)
-        if not check(case, "Settings shows its search", search is not None, text):
-            return False
-        # then=elements: the search page slides in, and its field has the focus once the screen has settled
-        await self.ok(case, "iphone_tap", {"x": search.x, "y": search.y, "then": "elements"})
-        return True
+
+        async def call(name: str, args: dict) -> tuple[bool, str]:
+            err, text, _, _ = await self.call(name, args)
+            return err, text
+
+        why = await dev.open_settings_search(call, self.pf)
+        return check(case, "Settings is in front and shows its search", why is None, why or "")
 
     async def leave_search(self, case: str):
         """Empties Settings' search field and leaves its search page, so that Settings opens on its own page next
-        time (and comes to the foreground at once: the search page is another package's)"""
-        await self.ok(case, "iphone_type_text", {"text": "", "replace": True})
-        await self.ok(case, "iphone_press_button", {"button": "back"})
+        time (and comes to the foreground at once: the search page is another package's). Only after
+        settings_search opened it, and only while Settings is still in front: otherwise just Home"""
+        if dev.front_app(await self.front()) in dev.SETTINGS_SEARCH_APPS:
+            await self.ok(case, "iphone_type_text", {"text": "", "replace": True})
+            await self.ok(case, "iphone_press_button", {"button": "back"})
         await self.home(case)
 
     async def results(self) -> tuple[bool, str, float]:
@@ -217,6 +219,11 @@ async def tools(p: Phone):
         was = next(t for t in tabs if t.value == "1")
         err, text, dt, sizes = await p.call("iphone_tap", {"x": was.x, "y": was.y, "then": "screenshot"})
         check(c, f"then=screenshot returns the screen's picture ({dt:.2f}s)", not err and sizes[:1] == [(round(d.w), round(d.h))], f"{sizes} {text}")
+        if pf.name == "android":
+            # Android's #34: a 1.2 s long press takes about that, not ten (on the selected tab: at most its tooltip)
+            err, text, dt, _ = await p.call("iphone_long_press", {"x": was.x, "y": was.y, "seconds": 1.2, "then": "elements"})
+            check(c, f"#34 a 1.2 s long press takes seconds, not ten ({dt:.2f}s incl. settling)",
+                  not err and dt < LIMITS[pf.name]["long_press"], text.splitlines()[0] if text else "")
     # 区域输出保留原始像素，只有长边不足下限才额外放大；iPad 的 2 倍原图无需再次放大。
     # 检查是否确实大于点数尺寸且保持长宽比，而不是要求所有设备都超过 2 倍。
     rw, rh = round(d.w / 3), 40
@@ -283,10 +290,12 @@ async def typing_android(p: Phone):
     """#143 in Settings' search field: it still holds the word when Settings comes back, and typing the same word
     over it (replace) leaves the field as it was: that counts as typed too"""
     c, word = "typing", "wifi"
+    opened = False  # the search field is open: leave it at the end, never type into anything else
     try:
         for nth in ("first", "second"):
             if not await p.settings_search(c):
                 return
+            opened = True
             before = dev.spotlight_queries((await p.call("iphone_list_elements", {"filter": p.pf.search_kind}))[1])
             args = {"text": word} if nth == "first" else {"text": word, "replace": True}
             err, text, dt, _ = await p.call("iphone_type_text", args)
@@ -298,9 +307,13 @@ async def typing_android(p: Phone):
             check(c, f"…and its results are on screen ({dt:.2f}s)", found, text)
             if nth == "first":
                 await p.home(c)  # Settings keeps its search page, with the word in the field
+                opened = False
         await gives_up(p, c)
     finally:
-        await p.leave_search(c)
+        if opened:
+            await p.leave_search(c)
+        else:
+            await p.home(c)
 
 
 async def editing(p: Phone):
@@ -340,9 +353,9 @@ async def editing(p: Phone):
 async def editing_android(p: Phone):
     """#159 in Settings' search field, as with Spotlight on iOS"""
     c = "editing"
+    if not await p.settings_search(c):
+        return
     try:
-        if not await p.settings_search(c):
-            return
         await p.ok(c, "iphone_type_text", {"text": "wifi"})
         before = await p.ok(c, "iphone_list_elements", {"filter": p.pf.search_kind})
         if not check("#159", "the search field holds wifi before replacement", dev.spotlight_queries(before) == ["wifi"], before):

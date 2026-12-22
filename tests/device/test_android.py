@@ -5,6 +5,7 @@ compare.py's spec targets and fetch_agent_apks.py. No MCP package, phone or netw
 """
 
 import argparse
+import asyncio
 import contextlib
 import hashlib
 import io
@@ -26,6 +27,12 @@ SERIAL = "0A1B2C3D4E5F"
 ANDROID_STATUS = (
     "Daemon: Ready\nAgent ready: True\nLocked: unlocked\nForeground app: com.google.android.apps.nexuslauncher\n"
     "Screen: 411.42857142857144x923.4285714285714 points\nPlatform: Android 16 · Google"
+)
+# Settings' own page on the emulator (list_elements)
+SETTINGS_HOME = (
+    'StaticText "Search Settings" id="search_bar_title" @(146,98) 148x27\n'
+    'ScrollView "main_content_scrollable_container" @(206,525) 411x749\n'
+    'StaticText "Apps" id="title" @(103,448) 46x27'
 )
 
 
@@ -136,6 +143,52 @@ class AndroidTests(unittest.TestCase):
         self.assertFalse(dev.is_selected(text, "Alarms"))
         self.assertEqual(dev.elements(text)[0].name, "tab_menu_alarm")
 
+    def test_front_app_is_read_in_both_languages(self):
+        self.assertEqual(dev.front_app(ANDROID_STATUS), "com.google.android.apps.nexuslauncher")
+        self.assertEqual(dev.front_app("守护进程: 就绪\n前台 App: com.android.settings\n屏幕: 1x1 点"), "com.android.settings")
+        self.assertEqual(dev.front_app("Daemon: Starting the UiAutomator2 agent"), "")
+
+    def run_search(self, front: str, launch_error: bool = False, listed: str = SETTINGS_HOME):
+        """open_settings_search against a fake MCP client: the calls it made, and what it returned"""
+        calls = []
+
+        async def call(name, args):
+            calls.append((name, args))
+            if name == "iphone_launch_app":
+                return launch_error, "Launched com.android.settings"
+            if name == "iphone_status":
+                return False, ANDROID_STATUS.replace("com.google.android.apps.nexuslauncher", front)
+            if name == "iphone_list_elements":
+                return False, listed
+            return False, "ok"
+
+        why = asyncio.run(dev.open_settings_search(call, dev.PLATFORMS["android"]))
+        return [n for n, _ in calls], calls, why
+
+    def test_settings_search_is_tapped_only_with_settings_in_front(self):
+        # Settings, or its search page (another package on Google's images): the search element is tapped
+        for front in ("com.android.settings", "com.google.android.settings.intelligence"):
+            names, calls, why = self.run_search(front)
+            self.assertIsNone(why, front)
+            self.assertEqual(names, ["iphone_launch_app", "iphone_status", "iphone_list_elements", "iphone_tap"])
+            self.assertEqual(calls[-1][1], {"x": 146.0, "y": 98.0, "then": "elements"})
+        # the launcher in front (its own search bar says "search" too): no tap, no typing, Home
+        launcher_search = 'Button "Google search" id="search_container_hotseat" @(206,850) 343x63'
+        names, _, why = self.run_search("com.google.android.apps.nexuslauncher", listed=launcher_search)
+        self.assertIn("isn't in front", why)
+        self.assertIn("com.google.android.apps.nexuslauncher", why)
+        self.assertEqual(names, ["iphone_launch_app", "iphone_status", "iphone_press_button"])
+        # launching failed: nothing else but Home
+        names, _, why = self.run_search("com.android.settings", launch_error=True)
+        self.assertEqual(names, ["iphone_launch_app", "iphone_press_button"])
+        self.assertIn("launching Settings failed", why)
+        # Settings in front without a search element: no tap
+        names, _, why = self.run_search("com.android.settings", listed='StaticText "Apps" id="title" @(103,448) 46x27')
+        self.assertEqual(names, ["iphone_launch_app", "iphone_status", "iphone_list_elements", "iphone_press_button"])
+        self.assertIsNotNone(why)
+        for name in names:
+            self.assertNotIn(name, ("iphone_tap", "iphone_type_text"))
+
     def test_compare_targets_flag_over_and_ok(self):
         def step(tool, args, seconds):
             return {"tool": tool, "args": args, "seconds": seconds, "unlock_seconds": 0, "ok": True}
@@ -229,6 +282,21 @@ class AndroidTests(unittest.TestCase):
                 self.assertEqual(fetch.main(["--agent-rs", str(rs), "--base-url", base, str(dest)]), 0)
             self.assertIn("have ", err.getvalue(), "the test APK was kept")
             self.assertEqual((dest / "appium-uiautomator2-server-v1.2.3.apk").read_bytes(), server)
+
+            # a stale file with another hash is removed even when the download fails too
+            (release / "appium-uiautomator2-server-debug-androidTest.apk").write_bytes(b"tampered")
+            (dest / "appium-uiautomator2-server-debug-androidTest.apk").write_bytes(b"stale")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(fetch.main(["--agent-rs", str(rs), "--base-url", base, str(dest)]), 1)
+            self.assertFalse((dest / "appium-uiautomator2-server-debug-androidTest.apk").exists())
+
+            # only https: (and file:, for tests)
+            for url in ("http://example.invalid/releases", "ftp://example.invalid/x"):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(fetch.main(["--agent-rs", str(rs), "--base-url", url, str(folder / "out3")]), 1)
+                self.assertIn("https:", err.getvalue())
+                self.assertFalse((folder / "out3").exists())
 
 
 if __name__ == "__main__":

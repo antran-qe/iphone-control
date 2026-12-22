@@ -7,7 +7,8 @@ The version and both SHA-256 come from crates/ictl-android/src/agent.rs (`AGENT_
 `TEST_APK_SHA256`), so there is one place to change them. The files come from the `appium/appium-uiautomator2-server`
 release of that version on GitHub. A file already in DIR with the right hash is kept. It prints
 `ICTL_U2_SERVER_APK=<path>` and `ICTL_U2_TEST_APK=<path>`; progress goes to stderr. A download whose hash isn't the
-one agent.rs names is deleted, and the exit code is 1. Standard library only.
+one agent.rs names is deleted (so is a file already in DIR with another hash), and the exit code is 1. Only https:
+(and file:, for tests) addresses are used. Standard library only.
 """
 
 import argparse
@@ -78,9 +79,12 @@ def download(url: str, sha: str, dest: Path) -> Path:
     """`url` into `dest` (a directory) under its own name, unless a file with hash `sha` is there already. Raises
     ValueError, and leaves nothing behind, when the download's hash is another"""
     path = dest / url.rsplit("/", 1)[1]
-    if path.exists() and sha256(path) == sha:
-        print(f"have {path}", file=sys.stderr)
-        return path
+    if path.exists():
+        if sha256(path) == sha:
+            print(f"have {path}", file=sys.stderr)
+            return path
+        # not the APK agent.rs names: never left where the daemon would be pointed at it
+        path.unlink()
     print(f"get  {url}", file=sys.stderr)
     req = urllib.request.Request(url, headers={"User-Agent": "iphone-control-tests"})
     kw = {"context": _context()} if url.startswith("https:") else {}
@@ -105,6 +109,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--agent-rs", type=Path, default=AGENT_RS, help="where the version and hashes are read")
     ap.add_argument("--base-url", default=RELEASES, help="the releases' download address (tests: a file:// URL)")
     a = ap.parse_args(argv)
+    if not a.base_url.startswith(("https:", "file:")):
+        print(f"fetch_agent_apks: --base-url must be https: (or file: in tests), not {a.base_url}", file=sys.stderr)
+        return 1
     try:
         agent = read_agent(a.agent_rs)
         a.dest.mkdir(parents=True, exist_ok=True)

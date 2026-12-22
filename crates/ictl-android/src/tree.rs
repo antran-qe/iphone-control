@@ -346,7 +346,9 @@ fn node(n: &AndroidNode, display: &Display, text: Text) -> Node {
     } else if n.selected && !label.is_empty() {
         // A tab is no checkbox: Clock's bottom tabs are layouts that are never `checkable`, and
         // the one shown is `selected`. It reads as selected the way an iOS tab does. The layouts
-        // inside it are selected too; without a label they stay unlisted.
+        // inside it are selected too; without a label they stay unlisted. Other labelled views
+        // that are `selected` read "1" as well (a marquee TextView, a selected list row), as
+        // iOS gives a selected element its value.
         "1".to_owned()
     } else {
         String::new()
