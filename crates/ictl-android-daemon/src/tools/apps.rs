@@ -54,6 +54,10 @@ const SETTLE_POLL: Duration = Duration::from_millis(100);
 const LAUNCH_MIN: Duration = Duration::from_millis(800);
 /// Between two looks for the maker's installer asking to confirm, while an install runs
 const CONFIRM_POLL: Duration = Duration::from_secs(1);
+/// The longest `terminate_app` waits, after `am force-stop`, for another window to have the focus
+const TERMINATE_WAIT: Duration = Duration::from_secs(2);
+/// Between two looks at the focus while `terminate_app` waits
+const TERMINATE_POLL: Duration = Duration::from_millis(100);
 
 /// The packages installed, sorted: the user's, or with `include_system` every one. Read once, then kept until an
 /// install or an uninstall ([`Installed`])
@@ -265,18 +269,28 @@ async fn settle_launched(dev: &mut Dev, started: Instant) {
     }
 }
 
-/// Stops `app` ([`resolve`]) with `am force-stop`, the phone unlocked first. The iOS daemon's `terminate_app`, its
-/// words
+/// Stops `app` ([`resolve`]) with `am force-stop`, the phone unlocked first, then waits for another window to have
+/// the focus, at most [`TERMINATE_WAIT`]: right after the stop no window may have it yet (the home screen takes it a
+/// moment later), and a look then would find nothing in front. The iOS daemon's `terminate_app` (WDA answers once the
+/// app is gone), its words; the app was stopped either way
 pub(crate) async fn terminate_app(g: &mut Inner, app: &str) -> Result<String, Failure> {
     let pkg = checked(resolve(g, app).await?)?;
     ensure_unlocked(g).await?;
-    let out = device(g)?.shell(&format!("am force-stop {pkg}"), PM_TIMEOUT).await?;
+    let dev = device(g)?;
+    let out = dev.shell(&format!("am force-stop {pkg}"), PM_TIMEOUT).await?;
     if out.code != 0 {
         return Err(Failure::msg(ictl_l10n::trf!(
             "没能结束 {pkg}:`am force-stop` 以 {} 退出",
             "Couldn't terminate {pkg}: `am force-stop` exited with {}",
             out.code
         )));
+    }
+    let deadline = Instant::now() + TERMINATE_WAIT;
+    while Instant::now() < deadline {
+        if matches!(dev.foreground().await, Ok(Some(front)) if front != pkg) {
+            break;
+        }
+        tokio::time::sleep(TERMINATE_POLL).await;
     }
     Ok(ictl_l10n::trf!("已结束 {pkg}", "Terminated {pkg}"))
 }

@@ -190,9 +190,31 @@ async fn a_package_id_that_isnt_one_reaches_no_shell() {
 
 #[tokio::test]
 async fn terminate_force_stops() {
-    let r = rig(device()).await;
+    let r = rig(device().with_surface(|s| s.with_foregrounds([Some(LAUNCHER)]))).await;
     assert_eq!(text(handle(&r, Request::TerminateApp { app: APP.into() }).await), "Terminated com.example.app");
     assert_eq!(r.ops().await, ["shell(am force-stop com.example.app)"]);
+}
+
+/// Right after `am force-stop` no window may have the focus yet (the home screen takes it a moment later: an API 34
+/// emulator in CI): the answer waits for another window in front, as the iOS daemon's answers once the app is gone
+#[tokio::test(start_paused = true)]
+async fn terminate_waits_until_another_window_has_the_focus() {
+    let fronts = [Some(APP), None, None, Some(LAUNCHER)];
+    let r = rig(device().with_surface(|s| s.with_foregrounds(fronts))).await;
+    assert_eq!(text(handle(&r, Request::TerminateApp { app: APP.into() }).await), "Terminated com.example.app");
+    assert_eq!(calls(&r, Method::Foreground).await, 4, "looked until the launcher had the focus");
+    assert_eq!(r.ops().await, ["shell(am force-stop com.example.app)"], "force-stop sent once");
+}
+
+/// Nothing ever takes the focus: the app was stopped all the same, and the answer comes within 2 s
+#[tokio::test(start_paused = true)]
+async fn terminate_with_nothing_in_front_answers_within_2s() {
+    let r = rig(device()).await;
+    let t0 = tokio::time::Instant::now();
+    assert_eq!(text(handle(&r, Request::TerminateApp { app: APP.into() }).await), "Terminated com.example.app");
+    let took = t0.elapsed();
+    assert!(took >= Duration::from_secs(2) && took <= Duration::from_millis(2200), "{took:?}");
+    assert_eq!(r.ops().await, ["shell(am force-stop com.example.app)"], "force-stop sent once");
 }
 
 #[tokio::test(start_paused = true)]
