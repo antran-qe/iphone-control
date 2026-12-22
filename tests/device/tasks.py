@@ -4,6 +4,7 @@
     python tests/device/tasks.py                  # every scenario except `restart`
     python tests/device/tasks.py pause scope      # only these
     python tests/device/tasks.py restart --restart 'systemctl --user restart iphone-control'
+    python tests/device/tasks.py --platform android   # the Android daemon (or ICTL_PLATFORM=android)
 
 It plays an agent platform: opens tasks on the daemon's control socket (holding the lease the way `task run` does),
 starts one MCP server with the task's token (the agent) and one without (anyone else), steers the task with the
@@ -18,6 +19,10 @@ Environment: ICTL_BIN (default `iphone-control`; your branch's build for a pull 
 `$ICTL_BIN mcp`; or MCP_URL for MCP over HTTP, see mcp_http.py), ICTL_SOCKET (default `$XDG_RUNTIME_DIR/iphone-control/ctl.sock`), ICTL_VIEWER (the control page of
 the same build, such as `http://127.0.0.1:8202`; the `self` scenario then also tries the page's API from inside a
 task), ICTL_VIEWER_TOKEN (its login token, `iphone-control viewer token`; also sent to MCP_URL).
+
+With `--platform android`, `run` and `scope` use the Android apps (package ids, device.PLATFORMS) and `scope` checks
+that a link's question names the app that opens it (Chrome). `self`, `remote` and `restart` are skipped there unless
+ICTL_VIEWER is set.
 """
 
 import argparse
@@ -34,6 +39,7 @@ from contextlib import AsyncExitStack
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+import device as dev
 import mcp_http
 
 BIN = shlex.split(os.environ.get("ICTL_BIN", "iphone-control"))
@@ -45,6 +51,7 @@ TOKEN_ENV = "IPHONE_CONTROL_TASK_TOKEN"
 OWNER = "device-test"
 HERE = os.path.dirname(os.path.abspath(__file__))
 VIEWER = os.environ.get("ICTL_VIEWER", "").rstrip("/")
+PF = dev.PLATFORMS["ios"]  # the platform tested: --platform, set in main()
 
 # Run under `task run`: asks the control page to pause the task it runs in, prints the answer
 PAGE_PAUSE = """
@@ -338,6 +345,9 @@ async def self_control(stack):
     """An agent can't answer its own confirmation or pause itself: not with the task's token, nor from a process
     `task run` started without it; the user can, and the log says who"""
     c = "self"
+    if PF.name != "ios" and not VIEWER:
+        print(f"SKIP [{c}] on {PF.name}: set ICTL_VIEWER", flush=True)
+        return
     lease = await Lease.open("真机回归：Agent 不能自己确认")
     stack.callback(lease.close)
     agent = await mcp(stack, lease.token)
@@ -421,15 +431,16 @@ async def run_cmd(stack):
     steps = [
         ["iphone_status", {}],
         ["iphone_press_button", {"button": "home"}],
-        ["iphone_launch_app", {"app": "时钟"}],
+        ["iphone_launch_app", {"app": "时钟" if PF.name == "ios" else PF.clock}],
         ["iphone_list_elements", {"limit": 5}],
         ["iphone_press_button", {"button": "home"}],
     ]
     env = {**os.environ, "MCP_CMD": shlex.join(MCP_CMD), "SHOTS_DIR": tempfile.mkdtemp(prefix="ictl-shots-")}
     env.pop(TOKEN_ENV, None)
+    platform = [] if PF.name == "ios" else ["--platform", PF.name]
     p = await asyncio.create_subprocess_exec(
         *BIN, "task", "run", "--title", title, "--owner", OWNER, "--",
-        sys.executable, os.path.join(HERE, "run.py"), json.dumps(steps, ensure_ascii=False),
+        sys.executable, os.path.join(HERE, "run.py"), *platform, json.dumps(steps, ensure_ascii=False),
         env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     out, _ = await asyncio.wait_for(p.communicate(), 300)
@@ -483,6 +494,9 @@ async def remote(stack):
     has only the task's token, works through /mcp and can't control the task; closing the response abandons it.
     Then `task run --url`, the same from the command line"""
     c = "remote"
+    if PF.name != "ios" and not VIEWER:
+        print(f"SKIP [{c}] on {PF.name}: set ICTL_VIEWER", flush=True)
+        return
     login = os.environ.get("ICTL_VIEWER_TOKEN")
     if not (VIEWER and login and mcp_http.URL):
         print(f"SKIP [{c}] needs ICTL_VIEWER, ICTL_VIEWER_TOKEN and MCP_URL (the branch's viewer)", flush=True)
@@ -672,19 +686,21 @@ async def remote(stack):
 async def scope(stack):
     """#110: a task limited to Settings asks before going elsewhere; approving lets it in, rejecting refuses one step"""
     c = "scope"
-    lease = await Lease.open("真机回归：只在设置里", apps=["设置"])
+    # iOS: the apps' names on a phone in Chinese, resolved by the daemon; Android: package ids
+    settings, clock = ("设置", "时钟") if PF.name == "ios" else (PF.settings, PF.clock)
+    lease = await Lease.open("真机回归：只在设置里", apps=[settings])
     stack.callback(lease.close)
     apps = (await info(lease.id)).get("apps", [])
     if not apps:
         print(f"SKIP [{c}] this daemon has no app scope (feat/task-scope)", flush=True)
         await lease.finish()
         return
-    check(c, "「设置」 resolved to its bundle ID", "com.apple.Preferences" in apps, ", ".join(apps))
+    check(c, f"「{settings}」 resolved to its bundle ID", PF.settings in apps, ", ".join(apps))
     agent = await mcp(stack, lease.token)
     asked = lambda: len(lease.of("confirm"))  # noqa: E731
 
     n = asked()
-    err, text, _ = await call(agent, "iphone_launch_app", {"app": "设置"})
+    err, text, _ = await call(agent, "iphone_launch_app", {"app": settings})
     check(c, "launching Settings doesn't ask", not err and asked() == n, text)
 
     async def outside(name, args, approve):
@@ -701,18 +717,22 @@ async def scope(stack):
             check(c, "…and its step is shown as rejected, not failed", bool(done) and done[-1]["status"] == "rejected", json.dumps(done[-1:], ensure_ascii=False))
         return shown
 
-    shown = await outside("iphone_launch_app", {"app": "时钟"}, False)
-    check(c, "the question names the app", bool(shown) and "mobiletimer" in json.dumps(shown))
+    shown = await outside("iphone_launch_app", {"app": clock}, False)
+    check(c, "the question names the app", bool(shown) and PF.clock.rsplit(".", 1)[-1] in json.dumps(shown))
     check(c, "the task is still running", (await info(lease.id)).get("state") == "running")
     err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
     check(c, "Home (the way back) isn't checked", not err, text)
-    await outside("iphone_launch_app", {"app": "时钟"}, True)
-    check(c, "Clock joined the scope", "com.apple.mobiletimer" in (await info(lease.id)).get("apps", []))
+    await outside("iphone_launch_app", {"app": clock}, True)
+    check(c, "Clock joined the scope", PF.clock in (await info(lease.id)).get("apps", []))
     n = asked()
     err, text, _ = await call(agent, "iphone_tap_element", {"text": "不存在的按钮xyz"})
     check(c, "acting in Clock no longer asks (and taps nothing)", asked() == n, text)
     await outside("iphone_open_url", {"url": "ictl-device-test://nothing"}, False)
-    await outside("iphone_open_url", {"url": "https://example.com"}, False)
+    shown = await outside("iphone_open_url", {"url": "https://example.com"}, False)
+    if PF.name != "ios":
+        # the question names the app that opens the link (the default browser), not Safari
+        check(c, f"the link's question names {PF.browser}", bool(shown) and PF.browser in json.dumps(shown),
+              json.dumps(shown, ensure_ascii=False))
     err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
     await lease.finish()
     check(c, "the task completes (refusals don't make it rejected)", await state_is(lease.id, "completed"))
@@ -759,12 +779,18 @@ async def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("only", nargs="*", help=f"scenarios ({', '.join([*SCENARIOS, 'restart'])}); all but restart if none")
     ap.add_argument("--restart", metavar="CMD", help="shell command that restarts the daemon, for `restart`")
+    dev.platform_arg(ap)
     a = ap.parse_args()
+    global PF
+    PF = dev.platform_from(a.platform)
     names = a.only or list(SCENARIOS)
     unknown = [n for n in names if n not in SCENARIOS and n != "restart"]
+    if "restart" in names and PF.name != "ios" and not VIEWER:
+        print(f"SKIP [restart] on {PF.name}: set ICTL_VIEWER", flush=True)
+        names = [n for n in names if n != "restart"]
     if unknown or ("restart" in names and not a.restart):
         ap.error(f"unknown {unknown}" if unknown else "restart needs --restart CMD")
-    print(f"=== {shlex.join(BIN)} ({SOCKET}), MCP: {shlex.join(MCP_CMD)}", flush=True)
+    print(f"=== {shlex.join(BIN)} ({SOCKET}), MCP: {shlex.join(MCP_CMD)}" + (f", {PF.name}" if PF.name != "ios" else ""), flush=True)
     t0 = time.time()
     for name in names:
         busy = [t for t in await tasks() if t["state"] in ("running", "paused", "takeover", "waiting")]

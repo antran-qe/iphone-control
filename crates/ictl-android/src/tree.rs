@@ -334,6 +334,7 @@ fn node(n: &AndroidNode, display: &Display, text: Text) -> Node {
         return Node { kind: kind.into(), frame, children, ..Node::default() };
     }
     let progress = kind::is_progress(n);
+    let label = if progress { n.content_desc.trim().to_owned() } else { label(n) };
     let value = if kind::FIELDS.contains(&kind) {
         // An empty field shows its hint as its text.
         if n.showing_hint { String::new() } else { n.text.trim().to_owned() }
@@ -342,10 +343,14 @@ fn node(n: &AndroidNode, display: &Display, text: Text) -> Node {
     } else if progress {
         // UiAutomator2 writes a progress bar's current value as its text ("93.0").
         n.text.trim().to_owned()
+    } else if n.selected && !label.is_empty() {
+        // A tab is no checkbox: Clock's bottom tabs are layouts that are never `checkable`, and
+        // the one shown is `selected`. It reads as selected the way an iOS tab does. The layouts
+        // inside it are selected too; without a label they stay unlisted.
+        "1".to_owned()
     } else {
         String::new()
     };
-    let label = if progress { n.content_desc.trim().to_owned() } else { label(n) };
     // A layout's id is no text: a node without a label that does nothing has no name, so it is
     // not listed (spec 5.6 leaves out containers without text). An id still names whatever can be
     // tapped, scrolled, checked or typed into.

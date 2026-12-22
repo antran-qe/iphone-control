@@ -9,6 +9,9 @@
 //!
 //! The `pixel-*` fixtures come from a Pixel 8a (Android 16, gesture navigation, Gboard docked),
 //! scrubbed: the account name is "Test User" and the notification icons say "App notification".
+//!
+//! `clock-tabs.xml` is Clock on its Timers tab (an emulator on API 36), with the carrier's name
+//! replaced by "Carrier".
 
 use ictl_android::display::Display;
 use ictl_android::tree::{self, MapCtx};
@@ -22,7 +25,7 @@ const IME: &str = "com.google.android.inputmethod.latin";
 const SYSTEM_UI: &str = "com.android.systemui";
 /// A row of the Settings search results that the floating keyboard hides completely.
 const UNDER_KEYBOARD: &str = "Only download data on Wi-Fi";
-const ALL: [&str; 13] = [
+const ALL: [&str; 14] = [
     "settings-home",
     "settings-list-scrolled",
     "keyboard-up",
@@ -36,6 +39,7 @@ const ALL: [&str; 13] = [
     "keyboard-landscape",
     "pixel-settings-home",
     "pixel-keyboard-up",
+    "clock-tabs",
 ];
 /// A row of App info scrolled behind the 3-button navigation bar.
 const BEHIND_NAV_BAR: &str = "Remove permissions, delete temporary files, stop notifications, and archive the app";
@@ -308,6 +312,28 @@ fn kinds_are_normalized() {
     assert_eq!(node_named(&source, "list_results").kind, "ScrollView", "a RecyclerView");
     // Keys of the keyboard: a clickable FrameLayout described by its letter.
     assert!(node_labelled(&source, "q").iter().any(|n| n.kind == "Button"));
+}
+
+/// Clock's bottom tabs are layouts that are never `checkable`: the one shown is `selected` (and
+/// not clickable), the others are not. Like iOS, the selected tab reads `value="1"`; the others
+/// keep no value, and kinds and labels stay as they were.
+#[test]
+fn a_selected_tab_reads_as_value_one() {
+    let source = fixture_source("clock-tabs");
+    let tab = |id: &str| {
+        let n = node_named(&source, id);
+        (n.kind.as_str(), n.label.as_str(), n.value.as_str())
+    };
+    assert_eq!(tab("tab_menu_timer"), ("StaticText", "Timers", "1"));
+    for (id, label) in
+        [("tab_menu_alarm", "Alarms"), ("tab_menu_clock", "World Clock"), ("tab_menu_stopwatch", "Stopwatch")]
+    {
+        assert_eq!(tab(id), ("Button", label, ""), "{id}");
+    }
+    let tree = fixture_tree("clock-tabs");
+    let selected: Vec<_> = tree.elements.iter().filter(|e| e.value == "1").map(|e| e.label.as_str()).collect();
+    assert!(selected.iter().all(|l| *l == "Timers"), "only the Timers tab is selected: {selected:?}");
+    assert!(!selected.is_empty());
 }
 
 #[test]
