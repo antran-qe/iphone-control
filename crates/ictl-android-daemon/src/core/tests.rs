@@ -685,9 +685,6 @@ mod display {
         assert!(r.d.snapshot().display.is_some());
         let mut g = r.d.inner.lock().await;
         g.agent.reset();
-        r.d.publish_display(&g);
-        assert_eq!(r.d.snapshot().display, None);
-        // a full publish keeps it that way
         r.d.publish(&g);
         assert_eq!(r.d.snapshot().display, None);
     }
@@ -710,20 +707,5 @@ mod display {
         let shown = r.d.snapshot().display.expect("still there");
         assert_eq!((shown.id.as_str(), shown.rotation), ("2400x1080@420r90", 90));
         assert!((shown.width - 914.29).abs() < 0.01 && (shown.height - 411.43).abs() < 0.01, "{shown:?}");
-    }
-
-    #[tokio::test]
-    async fn the_display_is_sent_only_when_it_changes() {
-        let r = rigs::rig(rigs::device().with_geometry(geometry(0))).await;
-        let mut watching = r.d.snap.subscribe();
-        watching.borrow_and_update();
-        r.d.publish_display(&*r.d.inner.lock().await);
-        assert!(!watching.has_changed().unwrap(), "the same geometry is not sent again");
-        turn(&r, 90).await;
-        r.d.publish_display(&*r.d.inner.lock().await);
-        assert!(watching.has_changed().unwrap(), "a new geometry is");
-        watching.borrow_and_update();
-        r.d.publish_display(&*r.d.inner.lock().await);
-        assert!(!watching.has_changed().unwrap());
     }
 }

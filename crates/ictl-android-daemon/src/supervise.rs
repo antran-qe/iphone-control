@@ -309,7 +309,6 @@ impl Daemon {
                 }
                 _ => {
                     g.agent.running = None;
-                    self.publish_display(g);
                     Health::NotRunning
                 }
             }
@@ -319,7 +318,6 @@ impl Daemon {
             tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", stopped_answering()));
             // gone with it: nothing is sent to an agent that doesn't answer
             g.agent.running = None;
-            self.publish_display(g);
             g.state = DeviceState::WdaStarting { last_error: Some(stopped_answering()) };
         }
         match action {
@@ -376,7 +374,6 @@ impl Daemon {
                 g.agent.running = Some(Agent { conn: conn.clone(), surface: Dev::Agent(surface), drain });
                 g.agent.machine.started();
                 g.state = DeviceState::Ready;
-                self.publish_display(g);
                 true
             }
             Err(e) => {

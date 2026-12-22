@@ -464,20 +464,6 @@ impl Daemon {
             s.display = display;
         });
     }
-
-    /// Publishes the screen's geometry ([`DaemonSnapshot::display`]) alone, and only when it differs from what is
-    /// published: the control page refuses taps until it is there, and its id is what a tap's coordinates are checked
-    /// against. Called where the agent comes up or goes, and after each request that may have turned the screen
-    pub(crate) fn publish_display(&self, g: &Inner) {
-        let display = g.display();
-        self.snap.send_if_modified(|s| {
-            let changed = s.display != display;
-            if changed {
-                s.display = display;
-            }
-            changed
-        });
-    }
 }
 
 /// The device found that `lease` is for
