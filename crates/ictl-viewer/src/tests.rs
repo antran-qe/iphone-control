@@ -1050,6 +1050,55 @@ async fn mjpeg_relays_a_frame_and_ends_on_disconnect() {
     assert!(received.windows(4).any(|frame| frame == b"\xff\xd8\xff\xd9"));
 }
 
+/// The Android agent (UiAutomator2) frames its stream its own way: HTTP/1.0, a lowercase
+/// `Content-type: image/jpg`, and a blank line after each JPEG. The daemon relays those bytes
+/// untouched, so the shared reader has to turn them into the page's `--ictl` parts.
+#[tokio::test]
+async fn uiautomator2_mjpeg_reaches_the_page() {
+    // Two different JPEG-like payloads: the hub drops a frame identical to the one before it.
+    let jpegs: [&[u8]; 2] = [b"\xff\xd8\xff\xe0one\xff\xd9", b"\xff\xd8\xff\xe0second frame\xff\xd9"];
+    let head = b"HTTP/1.0 200 OK\r\nServer: Android Screenshot Socket Server\r\n\
+Content-Type: multipart/x-mixed-replace; boundary=--BoundaryString\r\n\r\n";
+    let frame = |jpeg: &[u8]| {
+        let mut f = format!("--BoundaryString\r\nContent-type: image/jpg\r\nContent-Length: {}\r\n\r\n", jpeg.len())
+            .into_bytes();
+        f.extend_from_slice(jpeg);
+        f.extend_from_slice(b"\r\n\r\n");
+        f
+    };
+    // The page's picture opens a part, and each frame is followed at once by the next part's boundary.
+    const OPEN: &[u8] = b"--ictl\r\nContent-Type: image/jpeg\r\n\r\n";
+    const NEXT: &[u8] = b"\r\n--ictl\r\nContent-Type: image/jpeg\r\n\r\n";
+
+    let (mut phone, agent) = tokio::io::duplex(4096);
+    let (client, mut browser) = tokio::io::duplex(4096);
+    let hub = ictl_video::hub::MjpegHub::with_idle(Duration::from_secs(2));
+    let src = hub.subscribe("A", || async { anyhow::Ok(agent) }).await.unwrap();
+    let drive = async {
+        // The page only keeps the newest frame, so the second goes out after the first has arrived.
+        let mut received = Vec::new();
+        phone.write_all(head).await.unwrap();
+        let mut expected = OPEN.to_vec();
+        for jpeg in jpegs {
+            phone.write_all(&frame(jpeg)).await.unwrap();
+            expected.extend_from_slice(jpeg);
+            expected.extend_from_slice(NEXT);
+            let mut buf = [0; 256];
+            while received.len() < expected.len() {
+                let n = tokio::time::timeout(Duration::from_secs(2), browser.read(&mut buf)).await.unwrap().unwrap();
+                assert!(n > 0, "the page's picture ended before the frame arrived");
+                received.extend_from_slice(&buf[..n]);
+            }
+        }
+        // The agent hangs up, and the page's picture ends with nothing more.
+        drop(phone);
+        browser.read_to_end(&mut received).await.unwrap();
+        (received, expected)
+    };
+    let (_, (received, expected)) = tokio::join!(ictl_video::serve_mjpeg(src, client, Duration::from_secs(2)), drive);
+    assert_eq!(received, expected, "both JPEGs, byte for byte, each in its own --ictl part");
+}
+
 #[tokio::test]
 async fn mjpeg_expires_on_stalled_phone_or_browser() {
     let idle = Duration::from_millis(25);
