@@ -3650,3 +3650,128 @@ async fn open_streams_close_immediately_when_cookie_or_bearer_token_is_renewed_o
     .await;
     assert!(removed_bearer_resp.starts_with("HTTP/1.1 401"), "removed tv bearer must be 401: {removed_bearer_resp}");
 }
+
+/// A snapshot of a daemon on `registry` (`instances-android` is the Android daemon's) controlling one device
+fn platform_snapshot(registry: &str, product_type: &str, product_version: &str) -> ictl_protocol::DaemonSnapshot {
+    serde_json::from_value(json!({
+        "state": { "state": "ready" },
+        "device": { "udid": "0A1B2C3D4E5F", "name": "Test phone", "product_type": product_type, "product_version": product_version },
+        "display": { "id": "d1", "width": 540, "height": 1200, "rotation": 0 },
+        "instance": {
+            "name": "default", "id": "default", "data_dir": "/x", "root": "/x", "registry": registry,
+            "socket": "/x/daemon.sock", "boot_id": "b", "selection_generation": 0
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn android_never_gets_live_touch_or_device_video() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ctx = test_ctx(temp.path(), &temp.path().join("daemon.sock"));
+    assert!(ctx.device_video_allowed);
+    for version in ["16", "27"] {
+        let snap = platform_snapshot("/x/instances-android", "Pixel 8a", version);
+        let info = info_from_snapshot(&ctx, &snap);
+        assert_eq!(info["platform"], "android", "{version}");
+        assert_eq!(info["live_touch"], false, "{version}");
+        assert_eq!(info["device_video"], false, "{version}");
+        assert_eq!(info["display"], json!(snap.display), "{version}: the display goes through as it is");
+        assert_eq!(info["display"]["id"], "d1");
+    }
+}
+
+/// An iOS daemon's answer is what it was before the platform key: every value the same, `platform` the only new key
+#[test]
+fn ios_info_is_unchanged() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ctx = test_ctx(temp.path(), &temp.path().join("daemon.sock"));
+    for (version, touch) in [("27.0", true), ("17.5", false)] {
+        let snap = platform_snapshot("/x/instances", "iPhone17,1", version);
+        let mut info = info_from_snapshot(&ctx, &snap);
+        assert_eq!(info["platform"], "ios", "{version}");
+        info.as_object_mut().unwrap().remove("platform");
+        assert_eq!(
+            info,
+            json!({
+                "display": snap.display,
+                "width": null, "height": null,
+                "udid": "0A1B2C3D4E5F",
+                "link": null, "endpoint_id": null, "handoff": null, "connection_issue": null, "links": null,
+                "live_touch": touch,
+                "device": "Test phone",
+                "model": "iPhone17,1",
+                "model_name": snap.device.as_ref().and_then(|d| d.model_name()),
+                "family": snap.device.as_ref().map_or("unknown", |d| d.family()),
+                "state": "Ready", "state_reason": null,
+                "video": null,
+                "device_video": touch,
+            }),
+            "{version}"
+        );
+    }
+    // a daemon that reports no identity is iOS too
+    let mut snap = platform_snapshot("/x/instances", "iPhone17,1", "27.0");
+    snap.instance = None;
+    assert_eq!(info_from_snapshot(&ctx, &snap)["platform"], "ios");
+}
+
+/// The picture's pointer drives a finger over HID only on an iOS 27+ phone, whatever an Android version reads as
+#[test]
+fn hid_is_off_on_android_whatever_the_version() {
+    let hid = |registry, product_type, version| hid_of(&platform_snapshot(registry, product_type, version));
+    assert!(!hid("/x/instances-android", "Pixel 8a", "16"));
+    assert!(!hid("/x/instances-android", "Pixel 8a", "27"));
+    assert!(hid("/x/instances", "iPhone17,1", "27.0"));
+    assert!(!hid("/x/instances", "iPhone17,1", "17.5"));
+    assert!(!hid_of(&ictl_protocol::DaemonSnapshot::default()));
+}
+
+/// `/video?src=device` of an Android daemon: the answer is 404 whatever the version (Android never has the iOS device
+/// video, so the page turns that codec off for good); an iOS phone on an older system the same; iOS 27 not
+#[tokio::test]
+async fn device_video_is_404_for_android_and_unchanged_for_ios() {
+    for (registry, product_type, version, status) in [
+        ("/x/instances-android", "Pixel 8a", "16", 404),
+        ("/x/instances-android", "Pixel 8a", "27", 404),
+        ("/x/instances", "iPhone15,2", "17.5", 404),
+        ("/x/instances", "iPhone17,1", "27.0", 503),
+    ] {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let snap_json = serde_json::to_string(&platform_snapshot(registry, product_type, version)).unwrap();
+        let daemon = tokio::spawn(async move {
+            while let Ok((mut peer, _)) = listener.accept().await {
+                let mut line = String::new();
+                if tokio::io::BufReader::new(&mut peer).read_line(&mut line).await.unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap_or_default();
+                let reply = match req["op"].as_str() {
+                    Some("daemon") => Response::text(snap_json.clone()),
+                    _ => Response::error("not supported here"),
+                };
+                let _ = peer.write_all(format!("{}\n", serde_json::to_string(&reply).unwrap()).as_bytes()).await;
+            }
+        });
+        let ctx = Arc::new(test_ctx(temp.path(), &socket));
+        let r =
+            exchange(&ctx, "GET /video?src=device&udid=0A1B2C3D4E5F HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".into()).await;
+        assert!(r.starts_with(&format!("HTTP/1.1 {status}")), "{registry} {version}: {r}");
+        daemon.abort();
+    }
+}
+
+/// The startup line about the picture is the iOS text, byte for byte, and only for iOS
+#[test]
+fn picture_note_is_the_ios_text_only_for_ios() {
+    use ictl_protocol::platform::Platform;
+    let zh = "画面:iOS 27 及以上直接用手机自己编的视频(HEVC,约 60 帧/秒,本机不编码);浏览器解不了 HEVC 或更早的系统用下面这种";
+    let en = "Picture: on iOS 27 and later the phone's own video (HEVC, about 60 fps, nothing encoded here); browsers that can't decode HEVC and older systems get the one below";
+    assert_eq!(ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || picture_note(Platform::Ios, true)), Some(zh));
+    assert_eq!(ictl_l10n::with_lang(ictl_l10n::Lang::En, || picture_note(Platform::Ios, true)), Some(en));
+    assert_eq!(picture_note(Platform::Ios, false), None, "turned off by IPHONE_CONTROL_VIEWER_CODEC");
+    assert_eq!(picture_note(Platform::Android, true), None);
+    assert_eq!(picture_note(Platform::Android, false), None);
+}

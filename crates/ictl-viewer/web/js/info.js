@@ -7,6 +7,7 @@ function applyInfo(v) {
   if (S.readOnly) $('#readonly-note').textContent = `${tr('只读登录')}（${S.login.name}）${tr('：能看画面、设备状态和任务，不能操作手机，也不能开始、暂停或确认任务。')}`;
   const prevVideo = S.video;
   S.video = v.video || null; S.deviceVideo = !!v.device_video;
+  S.platform = v.platform === 'android' ? 'android' : 'ios'; // a server that does not say is an iOS one
   S.size = v.width > 0 && v.height > 0 ? { w: v.width, h: v.height } : null;
   frame.toggleAttribute('data-absent', v.state === 'Absent' && !udid && !v.handoff && !v.connection_issue);
   const changed = S.udid?.toUpperCase() !== udid?.toUpperCase(), display = v.display || null;

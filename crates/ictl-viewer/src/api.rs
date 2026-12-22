@@ -63,12 +63,19 @@ pub(super) async fn info(ctx: &Ctx) -> Result<Value, String> {
     Ok(info_from_snapshot(ctx, &s))
 }
 
+/// Whether the picture's pointer can drive a finger over HID (CoreDevice, iOS 27 and later). An Android phone never
+/// can, and its version number (Android 16, 27, ...) is not an iOS one
+pub(super) fn hid_of(s: &ictl_protocol::DaemonSnapshot) -> bool {
+    s.platform() == ictl_protocol::platform::Platform::Ios && s.device.as_ref().is_some_and(|d| d.major_version() >= 27)
+}
+
 pub(super) fn info_from_snapshot(ctx: &Ctx, s: &ictl_protocol::DaemonSnapshot) -> Value {
     let udid = s.device.as_ref().map(|d| d.udid.as_str()).unwrap_or_default();
     *ctx.udid.lock().unwrap_or_else(|p| p.into_inner()) = udid.to_owned();
     let screen = screen_of(&s.persisted, udid);
-    let live_touch = s.device.as_ref().is_some_and(|d| d.major_version() >= 27);
+    let live_touch = hid_of(s);
     json!({
+        "platform": s.platform().as_str(),
         "display": s.display,
         "width": screen.map(|s| s.width),
         "height": screen.map(|s| s.height),
@@ -221,7 +228,7 @@ pub(super) async fn status(ctx: &Arc<Ctx>, expected_udid: Option<&str>) -> Resul
     let Some(dev) = dev else {
         return Ok(status_json(&protocol::StatusData::default(), false));
     };
-    let hid = dev.major_version() >= 27;
+    let hid = hid_of(&snap);
     sample_status(ctx, &dev.udid, hid, Duration::from_secs(60)).await
 }
 

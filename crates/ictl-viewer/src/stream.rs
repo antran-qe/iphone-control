@@ -34,8 +34,11 @@ pub(super) async fn picture(ctx: Arc<Ctx>, head: &Head, feed: Option<FeedGuard>)
             Err(e) => {
                 // 404 disables this codec on the page. Only a known older OS on this same phone is permanent.
                 let snapshot = crate::daemon_snapshot_timeout(&ctx.socket, Duration::from_secs(2)).await;
+                // An Android phone never has the iOS device video, whatever its version number reads as: also permanent.
                 let unsupported = matches!(snapshot, Ok(s) if s.device.as_ref().is_some_and(|d|
-                    d.udid.eq_ignore_ascii_case(&udid) && (1..27).contains(&d.major_version())));
+                    d.udid.eq_ignore_ascii_case(&udid)
+                        && (s.platform() == ictl_protocol::platform::Platform::Android
+                            || (1..27).contains(&d.major_version()))));
                 reply(if unsupported { 404 } else { 503 }, "text/plain; charset=utf-8", e)
             }
             Ok((src, w)) => {

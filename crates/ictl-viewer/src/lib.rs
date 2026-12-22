@@ -90,6 +90,17 @@ pub(crate) async fn daemon_snapshot(socket: &Path) -> anyhow::Result<ictl_protoc
     daemon_snapshot_timeout(socket, Duration::from_secs(180)).await
 }
 
+/// The startup line on how the picture is made: the iOS one (the phone's own video where it has it) for an iOS daemon
+/// that allows it. An Android phone has no such video, so nothing is said
+fn picture_note(platform: ictl_protocol::platform::Platform, device_video_allowed: bool) -> Option<&'static str> {
+    (platform == ictl_protocol::platform::Platform::Ios && device_video_allowed).then(|| {
+        ictl_l10n::tr!(
+            "画面:iOS 27 及以上直接用手机自己编的视频(HEVC,约 60 帧/秒,本机不编码);浏览器解不了 HEVC 或更早的系统用下面这种",
+            "Picture: on iOS 27 and later the phone's own video (HEVC, about 60 fps, nothing encoded here); browsers that can't decode HEVC and older systems get the one below"
+        )
+    })
+}
+
 /// The control page, put together from `web/` by build.rs
 const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/viewer.html"));
 const MAX_BODY: usize = 16 * 1024;
@@ -341,8 +352,8 @@ pub async fn run(
     // fine: the daemon may still be starting (started together with this at login), and with several devices
     // connected it is the one that picks. Ask the daemon's snapshot only, never falling back to enumerating USB
     // directly from the viewer
-    let udid = match daemon_snapshot(socket).await {
-        Ok(s) => s.device.map(|d| d.udid).or(s.pinned).unwrap_or_default(),
+    let (udid, platform) = match daemon_snapshot(socket).await {
+        Ok(s) => (s.device.as_ref().map(|d| d.udid.clone()).or(s.pinned.clone()).unwrap_or_default(), s.platform()),
         Err(e) => {
             eprintln!(
                 "{}",
@@ -351,7 +362,8 @@ pub async fn run(
                     "Not sure which device yet ({e}); the page follows once the daemon has picked one"
                 )
             );
-            String::new()
+            // not knowing the platform either: the text stays the iOS one
+            (String::new(), ictl_protocol::platform::Platform::Ios)
         }
     };
     let access = if lan { lan::Access::lan(lan_hosts) } else { lan::Access::local() };
@@ -391,14 +403,8 @@ pub async fn run(
         )
     );
     let device_video_allowed = ictl_video::device_allowed();
-    if device_video_allowed {
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "画面:iOS 27 及以上直接用手机自己编的视频(HEVC,约 60 帧/秒,本机不编码);浏览器解不了 HEVC 或更早的系统用下面这种",
-                "Picture: on iOS 27 and later the phone's own video (HEVC, about 60 fps, nothing encoded here); browsers that can't decode HEVC and older systems get the one below"
-            )
-        );
+    if let Some(note) = picture_note(platform, device_video_allowed) {
+        println!("{note}");
     }
     let (video_tx, video_rx) = tokio::sync::watch::channel(VideoState::Probing);
     let found: Vec<&str> =
