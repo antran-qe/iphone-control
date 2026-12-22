@@ -259,6 +259,14 @@ impl Supervisor {
 }
 
 impl Inner {
+    /// The screen's geometry as the agent on the device controlled now last read it. `None` without an agent that was
+    /// made for the connection the device is reached by now, as [`Self::surface`] has it
+    pub(crate) fn display(&self) -> Option<ictl_types::DisplayGeometry> {
+        use ictl_android::ops::AndroidOps;
+        let conn = Conn::of(self.current.as_ref()?);
+        self.agent.running.as_ref().filter(|a| a.conn == conn).map(|a| a.surface.geometry())
+    }
+
     /// The surface of the agent on the device controlled now. `None` without one, or when it was made for another
     /// connection than the one the device is reached by now (another device on that serial, the same one connected
     /// again): what it would send could land elsewhere
@@ -301,6 +309,7 @@ impl Daemon {
                 }
                 _ => {
                     g.agent.running = None;
+                    self.publish_display(g);
                     Health::NotRunning
                 }
             }
@@ -310,6 +319,7 @@ impl Daemon {
             tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", stopped_answering()));
             // gone with it: nothing is sent to an agent that doesn't answer
             g.agent.running = None;
+            self.publish_display(g);
             g.state = DeviceState::WdaStarting { last_error: Some(stopped_answering()) };
         }
         match action {
@@ -366,6 +376,7 @@ impl Daemon {
                 g.agent.running = Some(Agent { conn: conn.clone(), surface: Dev::Agent(surface), drain });
                 g.agent.machine.started();
                 g.state = DeviceState::Ready;
+                self.publish_display(g);
                 true
             }
             Err(e) => {

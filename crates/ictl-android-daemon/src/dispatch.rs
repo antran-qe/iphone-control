@@ -259,6 +259,8 @@ impl Daemon {
         {
             t.observed();
         }
+        // the request may have turned the screen: a read takes the rotation it finds
+        self.publish_display(g);
         self.publish(g);
         response
     }

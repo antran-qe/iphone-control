@@ -643,3 +643,87 @@ async fn the_status_answers_while_the_agent_starts() {
     assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
     adb.finish().await;
 }
+
+mod display {
+    use ictl_android::display::Display;
+    use ictl_types::DisplayGeometry;
+
+    use super::*;
+    use crate::dispatch::tests::{self as rigs, Rig};
+
+    const WM_SIZE: &str = "Physical size: 1080x2400\n";
+    const WM_DENSITY: &str = "Physical density: 420\n";
+
+    fn geometry(rotation: u16) -> DisplayGeometry {
+        Display::parse(WM_SIZE, WM_DENSITY, rotation).unwrap().geometry()
+    }
+
+    async fn turn(r: &Rig, to: u16) {
+        r.d.inner.lock().await.surface().expect("a device").fake().set_geometry(geometry(to));
+    }
+
+    #[tokio::test]
+    async fn the_display_is_published_once_the_agent_is_ready() {
+        let r = rigs::rig(rigs::device().with_geometry(geometry(0))).await;
+        let shown = r.d.snapshot().display.expect("the agent is ready");
+        assert_eq!(shown.id, "1080x2400@420r0");
+        // dp: 1080 * 160 / 420 and 2400 * 160 / 420
+        assert!((shown.width - 411.43).abs() < 0.01, "{}", shown.width);
+        assert!((shown.height - 914.29).abs() < 0.01, "{}", shown.height);
+        assert_eq!(shown.rotation, 0);
+    }
+
+    #[tokio::test]
+    async fn no_agent_no_display() {
+        let r = rigs::rig_with(None, DeviceState::WdaStarting { last_error: None }).await;
+        assert_eq!(r.d.snapshot().display, None);
+    }
+
+    #[tokio::test]
+    async fn an_agent_gone_takes_the_display_with_it() {
+        let r = rigs::rig(rigs::device().with_geometry(geometry(0))).await;
+        assert!(r.d.snapshot().display.is_some());
+        let mut g = r.d.inner.lock().await;
+        g.agent.reset();
+        r.d.publish_display(&g);
+        assert_eq!(r.d.snapshot().display, None);
+        // a full publish keeps it that way
+        r.d.publish(&g);
+        assert_eq!(r.d.snapshot().display, None);
+    }
+
+    #[tokio::test]
+    async fn a_full_publish_keeps_the_display() {
+        let r = rigs::rig(rigs::device().with_geometry(geometry(0))).await;
+        let g = r.d.inner.lock().await;
+        r.d.publish(&g);
+        assert_eq!(r.d.snapshot().display.map(|d| d.id), Some("1080x2400@420r0".into()));
+    }
+
+    #[tokio::test]
+    async fn a_rotation_read_republishes_the_display() {
+        let r = rigs::rig(rigs::device().with_geometry(geometry(0))).await;
+        assert_eq!(r.d.snapshot().display.map(|d| d.id), Some("1080x2400@420r0".into()));
+        turn(&r, 90).await;
+        let read = Request::ListElements { filter: Default::default(), limit: 10, max_age_ms: 0, keep_locked: false };
+        r.call(read, CallCtx::default()).await;
+        let shown = r.d.snapshot().display.expect("still there");
+        assert_eq!((shown.id.as_str(), shown.rotation), ("2400x1080@420r90", 90));
+        assert!((shown.width - 914.29).abs() < 0.01 && (shown.height - 411.43).abs() < 0.01, "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn the_display_is_sent_only_when_it_changes() {
+        let r = rigs::rig(rigs::device().with_geometry(geometry(0))).await;
+        let mut watching = r.d.snap.subscribe();
+        watching.borrow_and_update();
+        r.d.publish_display(&*r.d.inner.lock().await);
+        assert!(!watching.has_changed().unwrap(), "the same geometry is not sent again");
+        turn(&r, 90).await;
+        r.d.publish_display(&*r.d.inner.lock().await);
+        assert!(watching.has_changed().unwrap(), "a new geometry is");
+        watching.borrow_and_update();
+        r.d.publish_display(&*r.d.inner.lock().await);
+        assert!(!watching.has_changed().unwrap());
+    }
+}
