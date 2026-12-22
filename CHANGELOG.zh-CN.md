@@ -13,7 +13,7 @@
 - iOS 27+：`IPHONE_CONTROL_TAP_KNOWN=1`（默认关闭）时，`iphone_tap_element` 要点的目标在上次读到的界面里、单独问它和点击处最上层的元素都对得上，就不再重读屏幕直接点：每次约 0.1 秒，原来约 0.35 秒。这样点的结果里会注明。
 - iOS 27+：设了 `IPHONE_CONTROL_TAP_KNOWN=1` 时，点 UIKit 自带的列表行和按钮（设置里的行、返回按钮）也不再重读屏幕：手机在那里答的是读取里没有的元素，单独问它，是目标的一部分才算。
 - Android 实例：`iphone-control instance add <名字> --platform android` 给一台 Android 手机或模拟器单独一个守护进程，和 iPhone 的实例并存（`instance list`、`remove`、`check`、`update` 两边都看）；`setup` 会问控制哪个平台，并带你走 Android 手机的步骤。
-- Android 输入：`\n` 之后的文字打进 Return 之后有焦点的输入框，任务记录里不显示打了什么字。
+- Android 输入：`\n` 之后的文字打进 Return 之后有焦点的输入框。Android 守护进程自己记的步骤在任务记录里不显示打了什么字；经 MCP 输入时，加 `secret: true` 才隐藏。
 - 守护进程是 Android 的，MCP 服务就对 agent 讲 Android：说明和每个工具的描述都说 Android、包名、`back`、`recents`，iPhone 的文字逐字节不变；iPhone 上的 `back`、`recents` 在发出前就被拒绝。App 按包名或包名的唯一一段找，按显示名找还没有。
 
 ## [0.5.1] - 2026-12-12
