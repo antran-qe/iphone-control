@@ -333,12 +333,12 @@ mod tests {
     #[tokio::test]
     async fn another_device_is_refused() {
         let r = rigs::rig(rigs::device()).await;
-        let mut s = ask(&r, Some("emulator:Pixel_7"), None);
+        let mut s = ask(&r, Some("emulator:ictl-ci"), None);
         assert_eq!(error_of(&s.line().await), "The controlled device or connection changed");
         assert!(s.opened.lock().unwrap().is_empty(), "nothing opened");
         s.ended().await;
         // the device's name in other letters is the same device
-        let mut s = ask(&r, Some("EMULATOR:PIXEL_9A"), None);
+        let mut s = ask(&r, Some(&rigs::EMULATOR.to_uppercase()), None);
         assert_eq!(s.line().await, STREAMING);
         // no device at all
         {
@@ -382,6 +382,41 @@ mod tests {
         page.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty(), "{rest:?}");
         closed(&mut phone).await;
+    }
+
+    /// The device controlled changes (another one now, or none: unplugged): the stream open on the one before ends,
+    /// with end of input on both sides, for the page to ask for the picture of the one it shows
+    #[tokio::test]
+    async fn the_stream_ends_when_the_device_changes() {
+        use std::collections::BTreeMap;
+
+        use ictl_android::identity::DeviceId;
+
+        use crate::core::Current;
+        use crate::devices;
+
+        for next in [Some("emulator:ictl-ci"), None] {
+            let r = rigs::rig(rigs::device()).await;
+            let mut s = ask(&r, None, None);
+            assert_eq!(s.line().await, STREAMING);
+            {
+                let mut g = r.d.inner.lock().await;
+                let next = next.map(|name| {
+                    let id = DeviceId::parse(name).unwrap();
+                    let props: BTreeMap<String, String> = BTreeMap::new();
+                    let info = devices::device_info(&id, &props);
+                    Current { id, serial: "emulator-5556".into(), transport_id: Some(2), info, props }
+                });
+                r.d.set_current(&mut g, next);
+                r.d.publish(&g);
+            }
+            let Asked { mut phone, mut page, served, .. } = s;
+            tokio::time::timeout(WAIT, served).await.expect("ended with the device").unwrap();
+            let mut rest = Vec::new();
+            page.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "{next:?}: {rest:?}");
+            closed(&mut phone).await;
+        }
     }
 
     /// The agent lost its picture (UiAutomation gone): it sends nothing at all, still screen included (it sends the
