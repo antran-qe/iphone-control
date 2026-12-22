@@ -50,7 +50,8 @@ pub(crate) struct Unlock {
 /// The phone unlocked before a tool looks or acts. Not locked: `None`. Locked: woken (`WAKEUP`), its keyguard
 /// dismissed, and asked again until it is surely gone: `Some(took)`. A keyguard that stays (or can't be told gone)
 /// has a passcode: refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] a phone still locked is
-/// refused without being woken again. Not locked but dark: woken ([`wake_dark`]).
+/// refused without being woken again, as it is within an uncertain lock's while ([`Unlock::uncertain_at`]). Not
+/// locked but dark: woken ([`wake_dark`]).
 ///
 /// A lock state that can't be told for sure (`uncertain`) isn't taken as unlocked before input: the phone is woken
 /// and its keyguard dismissed once, then read again ([`dismiss`]); sure it is unlocked, it goes ahead (`None`: it
@@ -127,10 +128,14 @@ async fn ensure(g: &mut Inner, to: Use) -> Result<Option<Duration>, Failure> {
         }
         return Ok(None);
     }
-    let gone = if passcode_lately { Ok(false) } else { dismiss(dev).await };
+    // within either cooldown a locked phone was woken and dismissed a moment ago: not again (its PIN screen raised
+    // at every call); refused at once
+    let woken_lately = passcode_lately || uncertain_lately;
+    let gone = if woken_lately { Ok(false) } else { dismiss(dev).await };
     g.unlock.unlocked_at = None;
     if !gone? {
-        if !passcode_lately {
+        // a passcode is said to be known only once a dismiss ran here and the keyguard stayed
+        if !woken_lately {
             g.unlock.passcode_at = Some(Instant::now());
         }
         return Err(passcode_refusal());
