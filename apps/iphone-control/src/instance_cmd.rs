@@ -404,14 +404,66 @@ fn register(dir: &Path, reg: &Registered) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The Android devices adb reaches now, by id (`ro.serialno`, `emulator:<AVD>`); none when adb can't be asked
-async fn android_devices() -> Vec<String> {
+/// The Android devices adb reaches now, by id (`ro.serialno`, `emulator:<AVD>`); the error when adb can't be asked
+async fn android_devices() -> Result<Vec<String>, String> {
     use ictl_android_daemon::devices;
     let mut cache = devices::PropsCache::new();
     match devices::discover(&Default::default(), &mut cache).await {
-        Ok(found) => found.devices.iter().map(|d| d.id.to_string()).collect(),
-        Err(_) => Vec::new(),
+        Ok(found) => Ok(found.devices.iter().map(|d| d.id.to_string()).collect()),
+        Err(e) => Err(e.to_string()),
     }
+}
+
+/// `udid` among the devices adb `reached` (`--force` not given); adb that can't be asked is said as such, with its
+/// error
+fn check_android_reach(udid: &str, reached: Result<Vec<String>, String>) -> anyhow::Result<()> {
+    let reached = match reached {
+        Ok(r) => r,
+        Err(e) => bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "连不上 adb（{e}），查不了 {udid}；设备现在不在也要登记就加 --force",
+                "adb couldn't be reached ({e}), so {udid} can't be checked; to register it while it isn't, add --force"
+            )
+        ),
+    };
+    let list = if reached.is_empty() { "-".to_owned() } else { reached.join(", ") };
+    ensure!(
+        reached.iter().any(|d| d == udid),
+        "{}",
+        ictl_l10n::trf!(
+            "adb 连不到 {udid}（现在连着的：{list}）；设备现在不在也要登记就加 --force",
+            "adb doesn't reach {udid} (it reaches: {list}); to register it while it isn't, add --force"
+        )
+    );
+    Ok(())
+}
+
+/// An Android device's id is `ro.serialno`, or `emulator:<AVD>` for an emulator; an emulator's adb serial
+/// (`emulator-5554`, its console port, another device's tomorrow) never is, `--force` or not
+fn check_android_id(udid: &str) -> anyhow::Result<()> {
+    let serial = udid.strip_prefix("emulator-").is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    ensure!(
+        !serial,
+        "{}",
+        ictl_l10n::trf!(
+            "{udid} 是模拟器的 adb 序列号，不是它的 id：模拟器的 id 是 emulator:<AVD 名>（iphone-control devices 会列出）",
+            "{udid} is the emulator's adb serial, not its id: an emulator's id is emulator:<AVD name> (iphone-control devices lists them)"
+        )
+    );
+    Ok(())
+}
+
+/// An iOS check of `instance add` that failed, `e`: on a host whose default instance is Android (`default`), with no
+/// `--platform` given, one more line says how to add an Android phone (ruling R17)
+fn android_hint(e: anyhow::Error, platform_given: bool, default: Platform) -> anyhow::Error {
+    if platform_given || default != Platform::Android {
+        return e;
+    }
+    anyhow::anyhow!(
+        "{e:#}\n{}",
+        ictl_l10n::tr!("Android 手机要加 --platform android。", "For an Android phone, add --platform android.")
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -434,6 +486,7 @@ async fn add(
         )
     );
     let registry = instance::registry_dir()?;
+    let platform_given = platform.is_some();
     // going on without --platform: where its reservation is
     let platform = match platform {
         Some(p) => p.into(),
@@ -454,6 +507,9 @@ async fn add(
         (None, Some(p)) => p.udid.clone(),
         (None, None) => bail!("--device"),
     };
+    if platform == Platform::Android {
+        check_android_id(&udid)?;
+    }
     // 1. outside the locks: what the default instance does now, confirmed
     let seen = default_state(socket).await?;
     let plan = default_plan(platform, &udid, &seen)?;
@@ -517,7 +573,7 @@ async fn add(
         )
     );
     if platform == Platform::Ios {
-        check_anisette(&root)?;
+        check_anisette(&root).map_err(|e| android_hint(e, platform_given, now.platform))?;
     }
     let taken: Vec<u16> =
         registry_checks(&registry, platform, name, &udid, resume)?.into_iter().chain([default_port()]).collect();
@@ -539,27 +595,18 @@ async fn add(
         match platform {
             Platform::Ios => {
                 let connected = ictl_device::list_devices().await.unwrap_or_default();
-                ensure!(
-                    connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&udid)),
-                    "{}",
-                    ictl_l10n::trf!(
-                        "{udid} 没接在 USB 上（iphone-control devices 列出接着的）；设备现在不在也要登记就加 --force",
-                        "{udid} isn't on USB (iphone-control devices lists what is); to register it while it isn't, add --force"
-                    )
-                );
+                if !connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&udid)) {
+                    let e = anyhow::anyhow!(
+                        "{}",
+                        ictl_l10n::trf!(
+                            "{udid} 没接在 USB 上（iphone-control devices 列出接着的）；设备现在不在也要登记就加 --force",
+                            "{udid} isn't on USB (iphone-control devices lists what is); to register it while it isn't, add --force"
+                        )
+                    );
+                    return Err(android_hint(e, platform_given, now.platform));
+                }
             }
-            Platform::Android => {
-                let reached = android_devices().await;
-                let list = if reached.is_empty() { "-".to_owned() } else { reached.join(", ") };
-                ensure!(
-                    reached.contains(&udid),
-                    "{}",
-                    ictl_l10n::trf!(
-                        "adb 连不到 {udid}（现在连着的：{list}）；设备现在不在也要登记就加 --force",
-                        "adb doesn't reach {udid} (it reaches: {list}); to register it while it isn't, add --force"
-                    )
-                );
-            }
+            Platform::Android => check_android_reach(&udid, android_devices().await)?,
         }
     }
     // 4. the reservation (from here on the default instance keeps clear of the device), and the anchor the first time
@@ -1070,6 +1117,64 @@ mod tests {
         );
         assert_eq!(plan(&android, "0A1B2C3D4E5F").unwrap(), DefaultPlan::Leave);
         assert_eq!(plan(&default_on(Platform::Android, None), "0A1B2C3D4E5F").unwrap(), DefaultPlan::Leave);
+    }
+
+    /// F2: an adb serial is never an Android device's id, `--force` or not: `emulator-5554` is refused, saying what an
+    /// emulator's id is; ids are taken as before
+    #[test]
+    fn an_emulator_s_adb_serial_is_refused_as_an_id() {
+        for serial in ["emulator-5554", "emulator-5556", "emulator-1"] {
+            let e = ictl_l10n::with_lang(ictl_l10n::Lang::En, || check_android_id(serial)).unwrap_err().to_string();
+            assert_eq!(
+                e,
+                format!(
+                    "{serial} is the emulator's adb serial, not its id: an emulator's id is emulator:<AVD name> (iphone-control devices lists them)"
+                )
+            );
+            let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || check_android_id(serial)).unwrap_err().to_string();
+            assert!(zh.contains("emulator:<AVD 名>"), "{zh}");
+        }
+        for id in ["emulator:ictl-ci", "0A1B2C3D4E5F", "emulator-", "emulator-55x4", "xemulator-5554"] {
+            assert!(check_android_id(id).is_ok(), "{id}");
+        }
+    }
+
+    /// m9: adb that can't be asked is said as such, with its error, not as a device it doesn't reach among none
+    #[test]
+    fn adb_that_cannot_be_asked_is_said_so() {
+        let en = |r| ictl_l10n::with_lang(ictl_l10n::Lang::En, || check_android_reach("0A1B2C3D4E5F", r));
+        let e = en(Err("Connection refused (os error 61)".into())).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "adb couldn't be reached (Connection refused (os error 61)), so 0A1B2C3D4E5F can't be checked; to register it while it isn't, add --force"
+        );
+        let e = en(Ok(vec!["emulator:ictl-ci".into()])).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "adb doesn't reach 0A1B2C3D4E5F (it reaches: emulator:ictl-ci); to register it while it isn't, add --force"
+        );
+        assert!(en(Ok(vec!["emulator:ictl-ci".into(), "0A1B2C3D4E5F".into()])).is_ok());
+    }
+
+    /// R17: `instance add` without `--platform` is iOS; when its iOS checks fail on a host whose default instance is
+    /// Android, one line says how to add an Android phone. Not with `--platform` given, nor beside an iOS default
+    #[test]
+    fn a_failed_ios_check_beside_an_android_default_points_to_platform_android() {
+        let en = |given, default| {
+            ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+                android_hint(anyhow::anyhow!("0A1B2C3D4E5F isn't on USB"), given, default).to_string()
+            })
+        };
+        assert_eq!(
+            en(false, Platform::Android),
+            "0A1B2C3D4E5F isn't on USB\nFor an Android phone, add --platform android."
+        );
+        assert_eq!(en(true, Platform::Android), "0A1B2C3D4E5F isn't on USB");
+        assert_eq!(en(false, Platform::Ios), "0A1B2C3D4E5F isn't on USB");
+        let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
+            android_hint(anyhow::anyhow!("x"), false, Platform::Android).to_string()
+        });
+        assert_eq!(zh, "x\nAndroid 手机要加 --platform android。");
     }
 
     /// The registry the default daemon must report reading is its own platform's: the Android one beside the iOS
