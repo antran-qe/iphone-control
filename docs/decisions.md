@@ -374,7 +374,7 @@
   - **画面来源是 UiAutomator2 自带的 MJPEG 服务**：设备上的 `tcp:7810`，经 adb 转发。Android 守护进程收到 `Request::MjpegStream`，先答一行 `{"kind":"text","text":"streaming"}`，之后把代理的字节原样接给控制台；控制台还是 `/stream`，走 iOS 已有的 MJPEG 路，页面只改了几处按平台分的地方（见下一条）。**流不拿设备锁**（`docs/architecture.md`、#183）：别的 MCP 调用不用等它。
   - **流的路由由 `publish` 算出，带上代理的实例**：换设备、换连接、代理重启，旧流都结束（「The controlled device or connection changed」，和 iOS 同一句）。代理 8 秒一个字节都没来，流结束并记一条 `warn`：UiAutomator2 在屏幕不动时也会重发画面，所以沉默说明代理卡住了。任务口令的请求不能开这条流（「An AI task can't open the picture stream」）。
   - **`display` 由 `publish` 一处写**：`DisplayGeometry`，`id` 是 `{像素宽}x{像素高}@{密度}r{旋转}`，宽高是 dp，另有 `rotation`；只在代理为被控设备运行时才有。控制台按点击在画面里的比例乘 dp 尺寸算坐标（UiAutomator2 的画面是一半分辨率，540×1212，不影响），POST 带 `view`，和 `display.id` 不符就拒绝、不点（「Display changed」）。
-  - **控制台按 `platform()` 分**：`/api/info` 新增 `platform`；Android 的 `live_touch` 和 `device_video` 恒为 `false`，`/video?src=device` 答 404，画面来源的标签写「UiAutomator2」，启动时不打 iOS 27 / HEVC 那一行。iOS 的 `/api/info` 和启动文字逐字节不变（`ios_info_is_unchanged`）。
+  - **控制台按 `platform()` 分**：`/api/info` 新增 `platform`；Android 的 `live_touch` 和 `device_video` 恒为 `false`，`/video?src=device` 答 404，画面来源的标签写「UiAutomator2」，启动时不打 iOS 27 / HEVC 那一行。iOS 的 `/api/info` 除新增 `platform` 外每个值不变，启动文字逐字节不变（`ios_info_is_unchanged`）。Android 的 `display` 宽高是当前方向的尺寸（横屏就是横的），页面不再按 iOS 的惯例对调、也不转 Android 的画面。
 - **理由**：
   - **不逐帧截图**。Task 1 的耗时日志（模拟器 API 36，release，中位数）：整屏截图 728.8 毫秒，其中代理一段 650.5 毫秒，占约 89%，其余各段加起来约 63 毫秒，另有约 15 毫秒的零碎开销。所以逐帧取图最多约 1.4 帧/秒，而且每张都占着设备锁，MCP 调用要排队。要流畅就得绕开 `iphone_screenshot` 这条路。
   - **UiAutomator2 的 MJPEG 已经在设备上跑着**，不用装别的东西：模拟器上 6 秒收到 57 帧（约 10 帧/秒，debug 构建），每帧约 26 KB。`iphone_list_elements` 的中位数没开流时 68 毫秒，开着一条流时 51 毫秒，没有变慢，也没有排队。

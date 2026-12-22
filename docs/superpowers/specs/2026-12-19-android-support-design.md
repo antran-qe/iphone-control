@@ -283,7 +283,7 @@ Wi-Fi:
 - "Stay awake", và tùy chọn "Disable adb authorization timeout"
 - emulator nhận ra được tên AVD
 
-### 5.13 Viewer (giai đoạn sau)
+### 5.13 Viewer (bản đầu đã xong; scrcpy H.264 là giai đoạn sau)
 
 - Bản đầu: chuyển tiếp MJPEG có sẵn của UiAutomator2 (cổng 7810), quyết ngày 2026-12-22 (D32 trong `docs/decisions.md`; trước đó ghi "dùng ảnh chụp", tức đường `Screenshot`). Lý do: một ảnh chụp mất ~0,73 giây (release, emulator), nên chụp liên tục chỉ được tối đa ~1,4 khung/giây và mỗi ảnh giữ khóa thiết bị; luồng MJPEG của UiAutomator2 cho ~10 khung/giây ở nửa độ phân giải và không giữ khóa. Request vẫn là `MjpegStream`, daemon chuyển byte của agent cho viewer; không thêm gì vào protocol.
 - Giai đoạn sau: `scrcpy-server` (Apache-2.0) cho luồng H.264, trong một crate Android riêng (`ictl-video` là đường dẫn iOS, không sửa). Thông điệp `0` đã có trường `codec` cho WebCodecs. Thêm `Request::ScreenStream` dạng chung có trường codec, hoặc một request mới; builder quyết sao cho client cũ không vỡ.

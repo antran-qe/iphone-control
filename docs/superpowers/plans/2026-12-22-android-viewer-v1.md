@@ -43,6 +43,17 @@
   - làm nhanh lệnh chụp màn hình MCP (Task 1 chỉ đo; sửa là plan sau).
 - **Issue riêng:** ẩn chữ đã gõ trong task log (cả hai nền tảng).
 
+## Thay đổi khi thực hiện
+
+Plan viết trước khi làm. Khi làm, những điều dưới đây khác với thân các task bên dưới (thân task giữ nguyên; đọc phần này trước):
+
+- **(a) `publish_display` bị bỏ.** `publish` là nơi duy nhất ghi `display` (Task 2 vẫn nhắc `publish_display` và ba chỗ gọi nó).
+- **(b) `mjpeg_route` do `publish` tính từ `Inner`**, gửi bằng `send_if_modified` nên chỉ báo khi đổi, và mang theo id instance của agent (`MjpegRoute.agent`). Không đặt route trong `supervise` và không xóa ở mỗi chỗ `running = None` như Task 3 viết.
+- **(c) Không dùng `Tasks::admit` cho luồng hình.** Request mang token task bị từ chối: "An AI task can't open the picture stream". Android không có cổng admission; luồng kết thúc nhờ route watch khi đổi thiết bị, đổi kết nối hoặc agent khởi động lại.
+- **(d) `/video?src=device` trả 404 trên Android dù phiên bản nào**, và `hid` là `false` trên Android.
+- **(e) Chạy cục bộ dùng một daemon riêng gắn cố định vào emulator**, vì `tests/device/android_ci.sh` từ chối khi có hai thiết bị adb (emulator và Pixel cùng cắm).
+- **(f) Android xoay ngang.** Daemon Android công bố kích thước theo hướng hiện tại (r90 → 914×411 dp), khác iOS (kích thước dọc + `rotation`). Trang dùng đúng kích thước đã công bố và không xoay hình của Android (`dims()` và `wdaTurn` kiểm `S.platform`); đường iOS không đổi. Test: `tests/viewer/landscape.test.mjs`.
+
 ## Global Constraints
 
 - **Đường dẫn iOS không đổi** (spec 5.0): `crates/ictl-daemon`, `crates/ictl-device`, `crates/ictl-wda`, `crates/ictl-ax`, `crates/ictl-sign`, `crates/ictl-unlock`, `crates/ictl-webinspector`, `crates/ictl-video`. Mỗi task kết thúc bằng `git diff --quiet main -- <các đường dẫn đó>` (exit 0).
