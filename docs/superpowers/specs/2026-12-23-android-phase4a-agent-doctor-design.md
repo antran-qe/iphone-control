@@ -46,7 +46,7 @@ Phát hành từ fork là việc làm sau khi xong phase 4 (người dùng, 2026
   - tar.gz (Linux, macOS): phẳng, cạnh file `iphone-control`, với tên `uiautomator2-server.apk`, `uiautomator2-server-test.apk`, `uiautomator2-server-LICENSE`. `install.sh` và `iphone-control update` từ chối thư mục con trong file nén nhưng bỏ qua file phẳng lạ (kế hoạch, Ruling P1). `install.sh` chép chúng vào thư mục cài như dưới đây;
   - `.deb`: `/usr/share/iphone-control/android-agent/`;
   - Homebrew: `pkgshare/"android-agent"`;
-  - `install.sh` (`packaging/installer.py`): giải nén thêm thư mục này, hiện nó chỉ lấy `iphone-control` và `env.example`, vào `<prefix>/share/iphone-control/android-agent/`.
+  - `install.sh` (`packaging/installer.py`): giải nén thêm thư mục này, hiện nó chỉ lấy `iphone-control` và `env.example`, vào `<prefix>/share/iphone-control/android-agent/`. Thay từng file đi kèm một (tên tạm cùng thư mục rồi `os.replace`), không đụng phần còn lại của thư mục: với prefix mặc định `~/.local`, thư mục này chính là `android-agent/` của thư mục dữ liệu, nơi `setup` để `v<version>/`. Gỡ cài chỉ xóa các file đi kèm.
 - Daemon và `setup` tìm file theo thứ tự:
   1. biến môi trường `U2_SERVER_APK` và `U2_TEST_APK`;
   2. thư mục dữ liệu (file `setup` đã tải, như hiện nay);

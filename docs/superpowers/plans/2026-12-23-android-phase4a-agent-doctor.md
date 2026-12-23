@@ -182,8 +182,8 @@
   - Formula: `(pkgshare/"android-agent").install "uiautomator2-server.apk" => "server.apk", "uiautomator2-server-test.apk" => "test.apk", "uiautomator2-server-LICENSE" => "LICENSE"`.
   - `installer.py`:
     - `extract` lấy thêm 3 entry đó (và NOTICE nếu có) khi có mặt; vẫn từ chối thư mục con;
-    - `bootstrap` ghi chúng vào `<binary.parent.parent>/share/iphone-control/android-agent/`: ghi thư mục tạm rồi `os.replace` hoặc đổi tên, bỏ thư mục cũ;
-    - gỡ cài thì xóa thư mục đó.
+    - `bootstrap` ghi chúng vào `<binary.parent.parent>/share/iphone-control/android-agent/` sau khi `os.link` file chạy thành công: từng file một (ghi tên tạm cùng thư mục rồi `os.replace`), xóa file đi kèm mà bản mới không còn mang, không đụng gì khác trong thư mục (với prefix mặc định `~/.local`, đây là `android-agent/` của thư mục dữ liệu, nơi `setup` để `v<version>/`). Chỉ từ chối khi chính thư mục `android-agent` hoặc một file đi kèm là symlink; (sửa ở đợt review cuối: trước đó thay cả thư mục);
+    - gỡ cài thì chỉ xóa các file đi kèm, rồi xóa thư mục nếu đã rỗng.
   - `THIRD_PARTY.md` và `docs/licensing.md`: dòng appium-uiautomator2-server ghi "phân phối kèm bản cài (nguyên bản, không ký lại), LICENSE đi kèm".
 - [ ] **Step 4:**
   - `python3 packaging/test_android_agent.py`, `python3 packaging/test_installer.py`, `cargo test -p ictl-update --all-features --locked` đều PASS;

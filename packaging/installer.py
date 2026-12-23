@@ -131,41 +131,54 @@ def extract(archive, directory, name):
     return binary
 
 
+def check_agent_dir(final):
+    """With the default prefix ~/.local, the agent directory is the data root's android-agent/, where setup keeps its
+    downloads (v<version>/): only the shipped files are ours. Neither the directory nor one of them may be a symlink;
+    a symlinked parent (a data root moved elsewhere) is fine."""
+    if final.is_symlink():
+        raise ValueError("the Android agent directory is a symlink")
+    if any((final / name).is_symlink() for name in AGENT_FILES.values()):
+        raise ValueError("an Android agent file is a symlink")
+
+
 def install_agent(source, binary):
-    """Put the extracted agent directory at <prefix>/share/iphone-control/android-agent, replacing an older one in one
-    rename. A release without the agent leaves the prefix alone."""
+    """Put the extracted agent files in <prefix>/share/iphone-control/android-agent one by one (each written to a
+    temporary name beside it, then renamed over the old one), and remove a shipped file the new release no longer
+    carries. Nothing else in the directory is touched. A release without the agent leaves the prefix alone."""
     if not source.is_dir():
         return
     final = agent_dir(binary)
-    if final.is_symlink() or final.parent.is_symlink():
-        raise ValueError("the Android agent directory is a symlink")
-    final.parent.mkdir(parents=True, exist_ok=True)
-    staged = Path(tempfile.mkdtemp(prefix=".android-agent-", dir=final.parent))
-    old = staged.with_name(staged.name + ".old")
-    try:
-        for item in source.iterdir():
-            shutil.copyfile(item, staged / item.name)
-            (staged / item.name).chmod(0o644)
-        staged.chmod(0o755)
-        if final.exists():
-            os.rename(final, old)
-        os.rename(staged, final)
-    finally:
-        shutil.rmtree(staged, ignore_errors=True)
-        shutil.rmtree(old, ignore_errors=True)
+    check_agent_dir(final)
+    final.mkdir(mode=0o755, parents=True, exist_ok=True)
+    for name in AGENT_FILES.values():
+        if not (source / name).is_file():
+            with contextlib.suppress(FileNotFoundError):
+                (final / name).unlink()
+            continue
+        with tempfile.NamedTemporaryFile(dir=final, prefix=f".{name}-", delete=False) as out:
+            try:
+                with (source / name).open("rb") as src:
+                    shutil.copyfileobj(src, out)
+                os.fchmod(out.fileno(), 0o644)
+                out.flush()
+                os.fsync(out.fileno())
+                os.replace(out.name, final / name)
+            except BaseException:
+                os.unlink(out.name)
+                raise
 
 
 def remove_agent(binary):
+    """Remove the shipped agent files (a symlink in place of one goes as a link; what it points to stays), then the
+    directory when nothing else (setup's downloads) is in it. A symlinked directory was never installed into."""
     final = agent_dir(binary)
-    if final.is_symlink():
-        final.unlink()
-    elif final.is_dir():
-        shutil.rmtree(final)
-    for parent in (final.parent, final.parent.parent):  # only when nothing else is in them
-        try:
-            parent.rmdir()
-        except OSError:
-            break
+    if final.is_symlink() or not final.is_dir():
+        return
+    for name in AGENT_FILES.values():
+        with contextlib.suppress(FileNotFoundError):
+            (final / name).unlink()
+    with contextlib.suppress(OSError):
+        final.rmdir()
 
 
 def candidate(directory, target, requested):
@@ -495,9 +508,14 @@ def bootstrap(binary, config, receipt, data, target, requested, no_service):
         sha = digest(source)
         if data and (version != data["version"] or sha != data["sha256"]):
             raise ValueError("manual installation: close clients and uninstall the old version before reinstalling")
-        install_agent(directory / "android-agent", binary)
         if not data:
             os.link(source, binary)  # same filesystem; never clobber an existing executable
+        try:  # only once the executable is ours
+            install_agent(directory / "android-agent", binary)
+        except BaseException:
+            if not data:
+                binary.unlink()
+            raise
         new = dict(schema=1, publisher=PUBLISHER, target=target, binary_path=str(binary),
                    service="none", version=version, sha256=sha, pinned=bool(requested or (data and data["pinned"])))
         write_receipt(receipt, new)
