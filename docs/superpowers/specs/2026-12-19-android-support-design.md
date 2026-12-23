@@ -301,10 +301,9 @@ Wi-Fi:
 - **Chỉ là fork cá nhân** (`antran-qe/iphone-control`), không đưa lên upstream. Vì vậy chọn cách nhanh nhất cho APK agent:
   - Tải APK server và test từ release chính thức của `appium-uiautomator2-server`.
   - Khóa phiên bản và SHA-256 trong repo.
-  - Ký lại bằng một keystore cá nhân. Keystore nằm ngoài repo, được nạp vào CI qua GitHub Actions secret.
-  - Dùng cùng một key qua mọi bản release, để APK cập nhật đè lên được trên máy.
+  - Không ký lại: APK chính thức được đóng gói nguyên bản. Trong file nén (tar.gz) APK nằm phẳng cạnh binary, để `install.sh` và bộ cập nhật (từ chối thư mục con) không phải đổi. `.deb`, Homebrew và `install.sh` đặt chúng ở `share/iphone-control/android-agent/` (`install.sh` thay từng file một, không đụng phần còn lại của thư mục), kèm file LICENSE của appium-uiautomator2-server (`packaging/android_agent.py fetch` tải và kiểm SHA-256 lúc phát hành).
   - Ghi vào `THIRD_PARTY.md` và `docs/licensing.md` (Apache-2.0).
-- Không cần build APK từ source, không cần Android SDK hay Gradle trong `release.yml`, ngoài `apksigner` (từ build-tools) để ký lại.
+- Không cần build APK từ source, không cần Android SDK, Gradle hay `apksigner` trong `release.yml`.
 - Client adb: lựa chọn của người viết là tự viết một client tối thiểu cho giao thức adb server (`host:*`, `shell,v2`, `exec`, `sync` để đẩy APK). Giao thức nhỏ và ổn định, và tránh thêm dependency. Builder có thể chọn crate `adb_client` nếu thấy hợp hơn, nhưng phải khóa phiên bản theo D9.
 
 ### 5.16 Hồ sơ OEM

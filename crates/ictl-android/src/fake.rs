@@ -58,6 +58,7 @@ pub struct FakeDevice {
     shells: Vec<(String, ShellOutput)>,
     failures: HashMap<&'static str, VecDeque<Failure>>,
     ops: Vec<String>,
+    alive: bool,
 }
 
 impl FakeDevice {
@@ -81,6 +82,7 @@ impl FakeDevice {
             shells: Vec::new(),
             failures: HashMap::new(),
             ops: Vec::new(),
+            alive: true,
         }
     }
 
@@ -134,6 +136,17 @@ impl FakeDevice {
         let name = OPS.iter().find(|op| **op == name).unwrap_or_else(|| panic!("no operation {name:?}"));
         self.failures.entry(name).or_default().push_back(failure);
         self
+    }
+
+    /// Whether the agent's `/status` answers (`AndroidSurface::alive`): it does unless this says `false`.
+    pub fn with_alive(mut self, alive: bool) -> Self {
+        self.alive = alive;
+        self
+    }
+
+    /// What [`Self::with_alive`] set: whether the agent answers. A read, not recorded in [`Self::ops`].
+    pub fn alive(&self) -> bool {
+        self.alive
     }
 
     /// Every action so far, in call order, failed ones included: `tap(x,y)`,

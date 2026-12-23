@@ -42,6 +42,10 @@ class IphoneControl < Formula
   def install
     bin.install "iphone-control"
     pkgshare.install "env.example"
+    # the Android agent's official APKs, where the daemon looks for them (../share/iphone-control/android-agent)
+    (pkgshare/"android-agent").install "uiautomator2-server.apk" => "server.apk",
+                                       "uiautomator2-server-test.apk" => "test.apk",
+                                       "uiautomator2-server-LICENSE" => "LICENSE"
   end
 
   # Settings come from ~/.config/iphone-control/env, as for the systemd service and install.sh

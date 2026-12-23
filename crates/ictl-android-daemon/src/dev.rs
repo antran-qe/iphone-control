@@ -31,12 +31,13 @@ macro_rules! each {
 }
 
 impl Dev {
-    /// Whether the agent works ([`AndroidSurface::alive`], through its own session); a fake always does
+    /// Whether the agent works ([`AndroidSurface::alive`], through its own session); a fake as it was scripted
+    /// (`FakeDevice::with_alive`, true unless told otherwise)
     pub(crate) async fn alive(&self) -> bool {
         match self {
             Dev::Agent(s) => s.alive().await,
             #[cfg(test)]
-            Dev::Fake(_) => true,
+            Dev::Fake(f) => f.alive(),
         }
     }
 

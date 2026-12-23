@@ -3,8 +3,10 @@
 //!
 //! It answers what the daemon asks of adb while it finds devices: `host:devices-l`, `host:track-devices-l` (the
 //! list again at every [`FakeAdb::set`]) and `getprop` through `host:transport-id:<id>` (or `host:transport:<serial>`)
-//! and then `shell,v2,raw:getprop`. A transport id no longer listed is refused in adb's words. Any other shell command
-//! fails (exit code 1, nothing printed): the agent isn't on the device. Any other service (`sync:`, `tcp:`) is refused.
+//! and then `shell,v2,raw:getprop`, and `host:version` (`0029`). A shell command the endpoint was given an answer for
+//! ([`FakeEndpoint::shell`]) prints it and exits 0. A transport id no longer listed is refused in adb's words. Any
+//! other shell command fails (exit code 1, nothing printed): the agent isn't on the device. Any other service
+//! (`sync:`, `tcp:`) is refused.
 //! Every connection reads all the client sends before it ends (macOS turns unread bytes into a reset).
 
 use std::net::SocketAddr;
@@ -26,6 +28,8 @@ pub(crate) struct FakeEndpoint {
     usb: bool,
     props: Vec<(String, String)>,
     props_fail: bool,
+    /// The shell commands with an answer, and what each prints
+    shells: Vec<(String, String)>,
 }
 
 impl FakeEndpoint {
@@ -38,6 +42,7 @@ impl FakeEndpoint {
             usb: false,
             props: Vec::new(),
             props_fail: false,
+            shells: Vec::new(),
         }
     }
 
@@ -48,6 +53,12 @@ impl FakeEndpoint {
 
     pub(crate) fn prop(mut self, key: &str, value: &str) -> Self {
         self.props.push((key.into(), value.into()));
+        self
+    }
+
+    /// The shell command `cmd` prints `stdout` and exits 0
+    pub(crate) fn shell(mut self, cmd: &str, stdout: &str) -> Self {
+        self.shells.push((cmd.into(), stdout.into()));
         self
     }
 
@@ -81,7 +92,7 @@ struct Shared {
     endpoints: Vec<FakeEndpoint>,
     props_reads: usize,
     connections: usize,
-    /// The shell commands other than `getprop`, in order
+    /// The shell commands other than `getprop`, those answered and those not, in order
     shells: Vec<String>,
     /// The requests that chose a device (`host:transport-id:<id>`, `host:transport:<serial>`), in order
     transports: Vec<String>,
@@ -144,7 +155,7 @@ impl FakeAdb {
         self.shared.lock().unwrap().props_reads
     }
 
-    /// The shell commands run other than `getprop`, in order
+    /// The shell commands run other than `getprop`, those with an answer ([`FakeEndpoint::shell`]) too, in order
     pub(crate) fn shells(&self) -> Vec<String> {
         self.shared.lock().unwrap().shells.clone()
     }
@@ -254,6 +265,10 @@ fn transport_of(req: &str) -> Option<Wanted<'_>> {
 async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch::Receiver<u64>) {
     let Some(req) = read_request(&mut s).await else { return };
     match req.as_str() {
+        "host:version" => {
+            let reply = [b"OKAY".to_vec(), block("0029")].concat();
+            s.write_all(&reply).await.unwrap();
+        }
         "host:devices-l" => {
             let reply = [b"OKAY".to_vec(), block(&listing(&shared))].concat();
             s.write_all(&reply).await.unwrap();
@@ -298,9 +313,12 @@ async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch:
                 let mut close = [0u8; 5];
                 s.read_exact(&mut close).await.unwrap();
                 let out = if cmd != "getprop" {
-                    // any other command (the agent's `pm path`, say) fails: nothing of it is on the device
                     shared.lock().unwrap().shells.push(cmd.to_owned());
-                    packet(3, &[1])
+                    match endpoint.shells.iter().find(|(c, _)| c == cmd) {
+                        Some((_, stdout)) => [packet(1, stdout.as_bytes()), packet(3, &[0])].concat(),
+                        // any other command (the agent's `pm path`, say) fails: nothing of it is on the device
+                        None => packet(3, &[1]),
+                    }
                 } else if endpoint.props_fail {
                     shared.lock().unwrap().props_reads += 1;
                     [packet(2, b"getprop: no"), packet(3, &[1])].concat()

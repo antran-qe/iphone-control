@@ -118,6 +118,11 @@ impl AgentMachine {
         }
     }
 
+    /// Failed health checks in a row, since the last that passed or the last start
+    pub fn misses(&self) -> u32 {
+        self.misses
+    }
+
     /// The agent running is lost ([`MISSES_LIMIT`] failed checks over two rounds) and waits to be started again: it
     /// is let go of until then
     pub fn lost(&self) -> bool {
@@ -264,6 +269,17 @@ impl Supervisor {
         *self = Self::default();
     }
 
+    /// The supervisor's health checks of the agent running that failed in a row ([`AgentMachine::misses`])
+    pub(crate) fn missed_checks(&self) -> u32 {
+        self.machine.misses()
+    }
+
+    /// For tests: a health check of the agent running failed, as the supervision round counts it
+    #[cfg(test)]
+    pub(crate) fn missed_a_check(&mut self) {
+        self.machine.on_tick(Instant::now(), Health::Missed);
+    }
+
     /// For tests: `surface` as the agent running on `conn`, ready
     #[cfg(test)]
     pub(crate) fn install(&mut self, conn: Conn, surface: Dev) {
@@ -287,6 +303,13 @@ impl Inner {
         let conn = Conn::of(current);
         let agent = self.agent.running.as_ref().filter(|a| a.conn == conn)?;
         Some(MjpegRoute { udid: current.info.udid.clone(), target: conn.target(), agent: agent.id })
+    }
+
+    /// [`Self::surface`] to read through (its `/status`): the agent's surface on the device controlled now, made for
+    /// the connection the device is reached by now
+    pub(crate) fn agent_surface(&self) -> Option<&Dev> {
+        let conn = Conn::of(self.current.as_ref()?);
+        self.agent.running.as_ref().filter(|a| a.conn == conn).map(|a| &a.surface)
     }
 
     /// The surface of the agent on the device controlled now. `None` without one, or when it was made for another

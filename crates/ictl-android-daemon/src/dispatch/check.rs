@@ -8,8 +8,7 @@ use crate::core::{MAX_GESTURE_SECONDS, MAX_WAIT_MS};
 
 /// The operation's name (`op`) when Android has no counterpart for `req`: re-signing and setting up WDA, Wi-Fi
 /// pairing, the passcode's unlock records, Web Inspector, the device's own screen stream and live touch (the control
-/// page's picture is the agent's MJPEG, served by the connection before this: [`crate::mjpeg`], spec 5.13), `doctor`
-/// (phase 4)
+/// page's picture is the agent's MJPEG, served by the connection before this: [`crate::mjpeg`], spec 5.13)
 pub(super) fn not_on_android(req: &Request) -> Option<String> {
     let ios_only = matches!(
         req,
@@ -25,7 +24,6 @@ pub(super) fn not_on_android(req: &Request) -> Option<String> {
             | Request::UnlockReset
             | Request::UnlockResetDevice { .. }
             | Request::Touch { .. }
-            | Request::Doctor
     );
     ios_only.then(|| {
         serde_json::to_value(req).ok().and_then(|v| v.get("op")?.as_str().map(str::to_owned)).unwrap_or_default()

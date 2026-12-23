@@ -16,6 +16,9 @@
 - Android 输入：`\n` 之后的文字打进 Return 之后有焦点的输入框。Android 守护进程自己记的步骤在任务记录里不显示打了什么字；经 MCP 输入时，加 `secret: true` 才隐藏。
 - 守护进程是 Android 的，MCP 服务就对 agent 讲 Android：说明和每个工具的描述都说 Android、包名、`back`、`recents`，iPhone 的文字逐字节不变；iPhone 上的 `back`、`recents` 在发出前就被拒绝。App 按包名或包名的唯一一段找，按显示名找还没有。
 - Android：控制页面有手机或模拟器的实时画面，可以在画面上点击和滑动；页面讲的是 Android：没有 WDA、签名和 Apple ID，操作通道写代理（UiAutomator2），屏幕尺寸按 dp 取整。画面是 UiAutomator2 代理自带的 MJPEG，最多约 10 帧/秒（Pixel 8a 上约 6 帧）、半分辨率；开着它不会拖慢工具调用。要更流畅的视频得等 scrcpy。
+- Android：`iphone-control setup` 发现安装里没有代理（agent）的两个 APK 文件时，可以替你从 GitHub 下载，哈希（SHA-256）对上才保留；`ICTL_U2_SERVER_APK`、`ICTL_U2_TEST_APK` 指定的路径不会被下载覆盖。
+- Android：发布的压缩包、`.deb` 和 Homebrew formula 自带代理（agent）的两个官方 APK 文件（原样、不重新签名，附 LICENSE），`install.sh` 把它们逐个装到 `<prefix>/share/iphone-control/android-agent/`，那里别的东西（比如 `setup` 下载的文件）不动，正常安装后 `setup` 不用再下载。
+- Android：`iphone-control doctor` 现在能用在 Android 实例上：检查 adb、代理的 APK 文件、手机上的代理、手机的“保持唤醒”和 adb 授权超时，以及手机品牌自己的注意事项，每项有问题都给出办法；代理是否就绪直接问代理本身。它只读取，就算 adb 或手机不回应，几秒内也会答复。设置完成后，Android 的提示和 iOS 一样指向 `iphone-control doctor` 排查问题。
 
 ## [0.5.1] - 2026-12-12
 

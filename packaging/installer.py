@@ -91,6 +91,17 @@ def verify_manifest(directory, manifest, sig, repo, keys, version, target, asset
     return data
 
 
+# The Android agent's files sit flat beside the executable in the archive; they are installed under the names the daemon
+# looks for (crates/ictl-android-daemon/src/config.rs). NOTICE is shipped only when the upstream repo has one.
+AGENT_FILES = {"uiautomator2-server.apk": "server.apk", "uiautomator2-server-test.apk": "test.apk",
+               "uiautomator2-server-LICENSE": "LICENSE", "uiautomator2-server-NOTICE": "NOTICE"}
+AGENT_REQUIRED = {"server.apk", "test.apk", "LICENSE"}
+
+
+def agent_dir(binary):
+    return binary.parent.parent / "share/iphone-control/android-agent"
+
+
 def extract(archive, directory, name):
     # Bound inflated bytes including tar headers before letting the tar parser read metadata.
     raw = directory / "archive.tar"
@@ -106,13 +117,68 @@ def extract(archive, directory, name):
                     or leaf in seen or len(seen) >= 64):
                 raise ValueError("invalid entry in release archive")
             seen.add(leaf)
-            if leaf in ("iphone-control", "env.example"):
-                with tar.extractfile(item) as src, (directory / leaf).open("xb") as out:
+            if leaf in ("iphone-control", "env.example") or leaf in AGENT_FILES:
+                target = directory / leaf if leaf not in AGENT_FILES else directory / "android-agent" / AGENT_FILES[leaf]
+                target.parent.mkdir(exist_ok=True)
+                with tar.extractfile(item) as src, target.open("xb") as out:
                     if copy_limited(src, out, item.size) != item.size:
                         raise ValueError("truncated release archive")
+    found = {p.name for p in (directory / "android-agent").iterdir()} if (directory / "android-agent").is_dir() else set()
+    if found and not AGENT_REQUIRED <= found:
+        raise ValueError("incomplete Android agent in release archive")
     binary = directory / "iphone-control"
     binary.chmod(0o755)
     return binary
+
+
+def check_agent_dir(final):
+    """With the default prefix ~/.local, the agent directory is the data root's android-agent/, where setup keeps its
+    downloads (v<version>/): only the shipped files are ours. Neither the directory nor one of them may be a symlink;
+    a symlinked parent (a data root moved elsewhere) is fine."""
+    if final.is_symlink():
+        raise ValueError("the Android agent directory is a symlink")
+    if any((final / name).is_symlink() for name in AGENT_FILES.values()):
+        raise ValueError("an Android agent file is a symlink")
+
+
+def install_agent(source, binary):
+    """Put the extracted agent files in <prefix>/share/iphone-control/android-agent one by one (each written to a
+    temporary name beside it, then renamed over the old one), and remove a shipped file the new release no longer
+    carries. Nothing else in the directory is touched. A release without the agent leaves the prefix alone."""
+    if not source.is_dir():
+        return
+    final = agent_dir(binary)
+    check_agent_dir(final)
+    final.mkdir(mode=0o755, parents=True, exist_ok=True)
+    for name in AGENT_FILES.values():
+        if not (source / name).is_file():
+            with contextlib.suppress(FileNotFoundError):
+                (final / name).unlink()
+            continue
+        with tempfile.NamedTemporaryFile(dir=final, prefix=f".{name}-", delete=False) as out:
+            try:
+                with (source / name).open("rb") as src:
+                    shutil.copyfileobj(src, out)
+                os.fchmod(out.fileno(), 0o644)
+                out.flush()
+                os.fsync(out.fileno())
+                os.replace(out.name, final / name)
+            except BaseException:
+                os.unlink(out.name)
+                raise
+
+
+def remove_agent(binary):
+    """Remove the shipped agent files (a symlink in place of one goes as a link; what it points to stays), then the
+    directory when nothing else (setup's downloads) is in it. A symlinked directory was never installed into."""
+    final = agent_dir(binary)
+    if final.is_symlink() or not final.is_dir():
+        return
+    for name in AGENT_FILES.values():
+        with contextlib.suppress(FileNotFoundError):
+            (final / name).unlink()
+    with contextlib.suppress(OSError):
+        final.rmdir()
 
 
 def candidate(directory, target, requested):
@@ -414,6 +480,7 @@ def uninstall(binary, config, receipt, data):
             if kind == "systemd":
                 subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         remove_update_state(binary)
+        remove_agent(binary)
         binary.unlink()
         receipt.unlink()
     print("Removed iphone-control. Your configuration and device data are preserved.")
@@ -443,6 +510,12 @@ def bootstrap(binary, config, receipt, data, target, requested, no_service):
             raise ValueError("manual installation: close clients and uninstall the old version before reinstalling")
         if not data:
             os.link(source, binary)  # same filesystem; never clobber an existing executable
+        try:  # only once the executable is ours
+            install_agent(directory / "android-agent", binary)
+        except BaseException:
+            if not data:
+                binary.unlink()
+            raise
         new = dict(schema=1, publisher=PUBLISHER, target=target, binary_path=str(binary),
                    service="none", version=version, sha256=sha, pinned=bool(requested or (data and data["pinned"])))
         write_receipt(receipt, new)

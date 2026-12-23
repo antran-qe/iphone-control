@@ -70,4 +70,9 @@ assets = [
   ["../../README.md", "usr/share/doc/iphone-control/", "644"],
   ["../../README.zh-CN.md", "usr/share/doc/iphone-control/", "644"],
   ["../../THIRD_PARTY.md", "usr/share/doc/iphone-control/", "644"],
+  # the Android agent's official APKs (packaging/android_agent.py fetch target/android-agent): the daemon looks for
+  # them in ../share/iphone-control/android-agent
+  ["../../target/android-agent/uiautomator2-server.apk", "usr/share/iphone-control/android-agent/server.apk", "644"],
+  ["../../target/android-agent/uiautomator2-server-test.apk", "usr/share/iphone-control/android-agent/test.apk", "644"],
+  ["../../target/android-agent/uiautomator2-server-LICENSE", "usr/share/iphone-control/android-agent/LICENSE", "644"],
 ]

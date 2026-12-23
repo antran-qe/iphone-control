@@ -21,7 +21,8 @@ use crate::envfile::{self, EnvFile};
 use crate::{Cli, service};
 
 mod terminal;
-use terminal::{ask_yes, choose};
+pub(crate) use terminal::ask_yes;
+use terminal::choose;
 
 /// Esc dismisses the guide. Ctrl+C also tells the calling shell it was interrupted.
 fn finish(result: anyhow::Result<()>) -> anyhow::Result<()> {
@@ -389,19 +390,13 @@ async fn already_set_up(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What is shown under the status once set up: where to go next. `doctor` is the iOS checks, refused on Android,
-/// where the status is what there is
-fn closing_hint(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Ios => ictl_l10n::tr!(
-            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure",
-            "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
-        ),
-        Platform::Android => ictl_l10n::tr!(
-            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure",
-            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
-        ),
-    }
+/// What is shown under the status once set up: where to go next. The same on both platforms: troubleshooting is
+/// `doctor` on Android too
+fn closing_hint(_platform: Platform) -> &'static str {
+    ictl_l10n::tr!(
+        "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure",
+        "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
+    )
 }
 
 /// Asks for the language and switches this run to it. Returns whether the file changed
@@ -446,9 +441,9 @@ fn proxy(env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<b
     Ok(env.set("HTTPS_PROXY", Some(&url))? | a)
 }
 
-/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android nothing is downloaded for the
-/// phone (the agent's APKs are put in place by hand, `android_setup`) and no notification is sent: what is left is
-/// the program's own update from GitHub
+/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android no notification is sent: what
+/// is left is the program's own update and the agent's two APK files, which the phone step offers to download
+/// (`android_setup`), both from GitHub
 fn proxy_reason(platform: Platform) -> &'static str {
     match platform {
         Platform::Ios => ictl_l10n::tr!(
@@ -456,8 +451,8 @@ fn proxy_reason(platform: Platform) -> &'static str {
             "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
         ),
         Platform::Android => ictl_l10n::tr!(
-            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。",
-            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+            "升级本程序（iphone-control update）和下载代理的 APK 文件都要访问 GitHub；直连访问 GitHub 慢的话可以设代理。",
+            "Updating the program (iphone-control update) and downloading the agent's APK files go out to GitHub; set a proxy if GitHub is slow to reach directly."
         ),
     }
 }
@@ -1063,8 +1058,8 @@ mod tests {
 
     /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no
     /// notification channel to pick and no Bark "iPhone app"; the proxy is for what goes out on Android (the
-    /// program's updates, nothing downloaded for the phone); and the hint once set up points to `status`, since
-    /// `doctor` is refused on Android
+    /// program's updates and the agent's APK files, both from GitHub); and the hint once set up points to `doctor` for
+    /// troubleshooting, as iOS's does
     #[test]
     fn android_setup_text_promises_only_what_android_does() {
         for lang in [Lang::En, Lang::Zh] {
@@ -1073,34 +1068,35 @@ mod tests {
                 let proxy = proxy_reason(Platform::Android);
                 let hint = closing_hint(Platform::Android);
                 for text in [notify, proxy, hint] {
-                    for word in ["Bark", "iPhone", "Android agent", "doctor"] {
+                    for word in ["Bark", "iPhone", "Android agent"] {
                         assert!(!text.contains(word), "{lang:?} {word}: {text}");
                     }
                 }
                 assert!(!proxy.contains("notification") && !proxy.contains("通知"), "{proxy}");
-                assert!(proxy.contains("iphone-control update"), "{proxy}");
-                assert!(hint.contains("iphone-control status"), "{hint}");
+                assert!(proxy.contains("iphone-control update") && proxy.contains("GitHub"), "{proxy}");
+                assert!(proxy.contains("APK"), "{proxy}");
+                assert!(hint.contains("iphone-control doctor"), "{hint}");
             });
         }
         let en = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::En, || f(Platform::Android));
         assert_eq!(en(notify_intro), "  Offline alerts aren't sent for Android phones yet: this step is skipped.");
         assert_eq!(
             en(proxy_reason),
-            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+            "Updating the program (iphone-control update) and downloading the agent's APK files go out to GitHub; set a proxy if GitHub is slow to reach directly."
         );
         assert_eq!(
             en(closing_hint),
-            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
         );
         let zh = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::Zh, || f(Platform::Android));
         assert_eq!(zh(notify_intro), "  Android 手机还不会推送离线提醒：这一步跳过。");
         assert_eq!(
             zh(proxy_reason),
-            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。"
+            "升级本程序（iphone-control update）和下载代理的 APK 文件都要访问 GitHub；直连访问 GitHub 慢的话可以设代理。"
         );
         assert_eq!(
             zh(closing_hint),
-            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure"
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure"
         );
         // nothing to set up again either
         assert!(!reconfigure_items(Platform::Android).iter().any(|(item, _)| *item == Item::Notify));

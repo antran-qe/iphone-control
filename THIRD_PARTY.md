@@ -15,7 +15,7 @@
 | Impactor `plume_utils` | 同上 | MIT | 未 vendor；`crates/ictl-sign/src/bundle.rs` 改写自其 `bundle.rs` | 增加 `BundleType::XCTest`，修复 `.xctest` 漏签 |
 | idevice tools | v0.1.68 | MIT | `crates/ictl-device/src/media.rs`、`hid.rs` 的按键/键码表改写自 `tools/src/coredevice_stream.rs`、`hid.rs` | 去掉日志、改错误类型 |
 | [WebDriverAgent](https://github.com/appium/WebDriverAgent) | v16.15.3（Appium 官方构建，sha256 2176793538d9…） | BSD-3-Clause | 第一次签名前在用户的机器上下载、校验，打成未签名 IPA，不随项目分发；计划改为本项目 macOS CI 编译 | 不嵌入苹果框架 |
-| [appium-uiautomator2-server](https://github.com/appium/appium-uiautomator2-server) | v10.6.6（两个 APK 的 SHA-256 写在 `crates/ictl-android/src/agent.rs`） | Apache-2.0 | 不随项目分发、不打进发布包：`iphone-control setup` 的 Android 步骤和 `tests/device/fetch_agent_apks.py` 给出该版本 GitHub release 的下载地址和哈希，下载后校验，由 Android 守护进程装到设备上运行 | 无 |
+| [appium-uiautomator2-server](https://github.com/appium/appium-uiautomator2-server) | v10.6.6（两个 APK 的 SHA-256 写在 `crates/ictl-android/src/agent.rs`） | Apache-2.0 | 随发布包分发（官方原版 APK，不重新签名；发布时从该版本 GitHub release 下载并校验 SHA-256，平铺在压缩包里；deb 装在 `/usr/share/iphone-control/android-agent/`，Homebrew 装在 formula 的 `pkgshare/android-agent/`（`<Cellar>/iphone-control/<版本>/share/iphone-control/android-agent/`），`install.sh` 装在 `<prefix>/share/iphone-control/android-agent/`），该项目的 LICENSE 文本（`LICENSE`，Apache-2.0）和 APK 放在一起；没有这些文件的安装里，`iphone-control setup` 的 Android 步骤会下载同一版本并校验，由 Android 守护进程装到设备上运行 | 无 |
 | [usbmuxd](https://github.com/libimobiledevice/usbmuxd) | 系统包（Linux；macOS 自带） | GPL-3.0 | 独立进程，不链接，不随项目分发（.deb 只声明依赖它） | 无 |
 
 **不随项目分发**：开发者镜像（DDI/Cryptex）、XCTest.framework 等苹果文件；证书、描述文件、配对记录、Apple ID 会话等用户数据。

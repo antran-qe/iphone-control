@@ -56,7 +56,7 @@ fn trusted(url: &Url) -> bool {
         )
 }
 
-pub(super) fn client() -> anyhow::Result<Client> {
+pub fn client() -> anyhow::Result<Client> {
     Ok(Client::builder()
         .user_agent("iphone-control-updater")
         .https_only(true)
@@ -72,7 +72,7 @@ pub(super) fn client() -> anyhow::Result<Client> {
         .build()?)
 }
 
-pub(super) async fn download(client: &Client, url: &str, max: u64, mut out: impl Write) -> anyhow::Result<u64> {
+pub async fn download(client: &Client, url: &str, max: u64, mut out: impl Write) -> anyhow::Result<u64> {
     let mut response =
         client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(reqwest::Error::without_url)?;
     ensure!(
@@ -376,6 +376,37 @@ mod tests {
             assert!(extract(&file, ROOT, &candidate).is_err());
             assert!(!candidate.exists());
         }
+    }
+
+    /// The release archive also carries the Android agent's files, flat beside the executable (the layout is part of
+    /// the archive format: this code, and installer.py, refuse subdirectories but ignore other flat files). Updating
+    /// must not trip over them, nor write them anywhere.
+    #[test]
+    fn extract_ignores_flat_agent_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("archive");
+        let candidate = dir.path().join("candidate");
+        let zip = flate2::write::GzEncoder::new(File::create(&file).unwrap(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(zip);
+        for (name, content, mode) in [
+            ("iphone-control", &b"#!/bin/sh\necho iphone-control 0.2.1\n"[..], 0o755),
+            ("uiautomator2-server.apk", b"server apk", 0o644),
+            ("uiautomator2-server-test.apk", b"test apk", 0o644),
+            ("uiautomator2-server-LICENSE", b"Apache License", 0o644),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(mode);
+            header.set_cksum();
+            tar.append_data(&mut header, format!("{ROOT}/{name}"), content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        extract(&file, ROOT, &candidate).unwrap();
+        assert_eq!(std::fs::read(&candidate).unwrap(), b"#!/bin/sh\necho iphone-control 0.2.1\n");
+        let mut left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["archive", "candidate"], "only the candidate is created");
     }
 
     #[test]
