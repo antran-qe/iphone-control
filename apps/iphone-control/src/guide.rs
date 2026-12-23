@@ -21,7 +21,8 @@ use crate::envfile::{self, EnvFile};
 use crate::{Cli, service};
 
 mod terminal;
-use terminal::{ask_yes, choose};
+pub(crate) use terminal::ask_yes;
+use terminal::choose;
 
 /// Esc dismisses the guide. Ctrl+C also tells the calling shell it was interrupted.
 fn finish(result: anyhow::Result<()>) -> anyhow::Result<()> {

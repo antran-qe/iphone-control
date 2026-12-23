@@ -277,7 +277,7 @@ pub(super) fn choose(prompt: &str, options: &[&str], default: usize) -> anyhow::
     }
 }
 
-pub(super) fn ask_yes(prompt: &str, default: bool) -> anyhow::Result<bool> {
+pub(crate) fn ask_yes(prompt: &str, default: bool) -> anyhow::Result<bool> {
     let term = Term::stdout();
     if interactive(&term) {
         let options = [ictl_l10n::tr!("是", "Yes"), ictl_l10n::tr!("否", "No")];

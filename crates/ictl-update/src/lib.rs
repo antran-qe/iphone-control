@@ -10,6 +10,11 @@ pub mod schedule;
 pub mod service;
 pub mod transaction;
 
+/// The HTTP client and download the updater uses for GitHub releases (https only, redirects only to GitHub hosts)
+pub mod release_http {
+    pub use crate::archive::{client, download};
+}
+
 /// Whose viewer answers on `port`, asked without a token (`fleet::viewer_identity`)
 pub async fn viewer_identity(port: u16) -> Option<(String, String)> {
     fleet::viewer_identity(port).await

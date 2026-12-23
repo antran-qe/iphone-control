@@ -56,7 +56,7 @@ fn trusted(url: &Url) -> bool {
         )
 }
 
-pub(super) fn client() -> anyhow::Result<Client> {
+pub fn client() -> anyhow::Result<Client> {
     Ok(Client::builder()
         .user_agent("iphone-control-updater")
         .https_only(true)
@@ -72,7 +72,7 @@ pub(super) fn client() -> anyhow::Result<Client> {
         .build()?)
 }
 
-pub(super) async fn download(client: &Client, url: &str, max: u64, mut out: impl Write) -> anyhow::Result<u64> {
+pub async fn download(client: &Client, url: &str, max: u64, mut out: impl Write) -> anyhow::Result<u64> {
     let mut response =
         client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(reqwest::Error::without_url)?;
     ensure!(
