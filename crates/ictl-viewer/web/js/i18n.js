@@ -22,6 +22,19 @@ Object.assign(EN, {
   '连接设备后可查看界面元素。':'Connect a device to inspect its interface.'
 });
 Object.assign(EN, { '设备画面':'Device view' });
+Object.assign(EN, {
+  '让 AI 操作你的 Android 设备': 'Let AI operate your Android device',
+  '用 USB 连上手机并打开 USB 调试，或者启动模拟器。': 'Connect the phone over USB with USB debugging on, or start an emulator.',
+  '允许 USB 调试': 'Allow USB debugging',
+  '在设备上点「允许」，让这台电脑使用 USB 调试。': 'Tap “Allow” on the device to let this computer use USB debugging.',
+  'UiAutomator2 代理运行中': 'UiAutomator2 agent running',
+  '正在设备上启动 UiAutomator2 代理，通常几秒到半分钟。': 'Starting the UiAutomator2 agent on the device, usually a few seconds to half a minute.',
+  '用数据线连接 Android 手机，或者启动模拟器。': 'Connect an Android phone with a USB cable, or start an emulator.',
+  '还没允许 USB 调试：在设备上点「允许」。': 'hasn’t allowed USB debugging yet: tap “Allow” on the device.',
+  '：UiAutomator2 代理启动失败，会自动重试': ': the UiAutomator2 agent failed to start; retrying automatically',
+  '：正在启动 UiAutomator2 代理…': ': starting the UiAutomator2 agent…',
+  '型号': 'Model', '设备 ID': 'Device ID'
+});
 Object.assign(EN, {'版本详情':'Details','复制升级命令':'Copy upgrade command','关闭版本信息':'Close version information','关于与更新':'About & updates','检查更新':'Check for updates','检查中…':'Checking…','发行说明':'Release notes','升级命令':'Upgrade command','已复制':'Copied','请选中命令并手动复制。':'Select the command and copy it manually.'});
 /* 中文原文 → 当前语言 */
 Object.assign(EN, { '正在换到 Wi-Fi':'Switching to Wi-Fi', '正在换到 USB':'Switching to USB', 'USB（Wi-Fi 也可用）':'USB (Wi-Fi also available)', '经 Wi-Fi':'via Wi-Fi' });
