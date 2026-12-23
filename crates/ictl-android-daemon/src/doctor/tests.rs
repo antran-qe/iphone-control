@@ -68,6 +68,8 @@ fn adb_server_down_says_how_to_start_it() {
         has(&text, lang, "adb start-server");
         has(&text, lang, "brew install --cask android-platform-tools");
         has(&text, lang, "apt install adb");
+        let device_head = if lang == Lang::En { "== Device" } else { "== 设备" };
+        assert!(!text.lines().any(|l| l == device_head), "{lang:?}: device group with adb down\n{text}");
         assert!(!text.contains("== Device settings") && !text.contains("== 设备设置"), "{lang:?}\n{text}");
     }
 }
@@ -86,8 +88,8 @@ fn unauthorized_offline_and_no_permissions_each_have_their_hint() {
     let cases = [
         (EndpointState::Unauthorized, "Allow", "允许"),
         (EndpointState::Offline, "adb kill-server", "adb kill-server"),
-        (EndpointState::NoPermissions("see udev".into()), "udev", "udev"),
-        (EndpointState::Other("recovery".into()), "recovery", "recovery"),
+        (EndpointState::NoPermissions("insufficient permissions for device".into()), "udev", "udev"),
+        (EndpointState::Other("recovery".into()), "boot the phone normally", "正常开机"),
     ];
     for (state, en, zh) in cases {
         let h = host_with_unusable(state.clone());
@@ -230,6 +232,16 @@ fn samsung_profile_lists_its_checks_as_unverified() {
             has(&text, lang, hint);
         }
         assert_eq!(samsung.doctor.len(), 2);
+        // the titles are problems, so they are offered as things to look for, not as facts or as things to confirm
+        has(
+            &text,
+            lang,
+            if lang == Lang::En {
+                "ℹ️ Check whether: Auto Blocker is on"
+            } else {
+                "ℹ️ 请看看是否：自动防护"
+            },
+        );
         has(
             &text,
             lang,
@@ -293,7 +305,7 @@ fn every_line_uses_the_ios_markers() {
             }
             // the groups come in this order
             let heads: Vec<&str> = text.lines().filter(|l| l.starts_with("== ")).collect();
-            assert!(heads.len() >= 3, "{heads:?}");
+            assert!(heads.len() >= 2, "{heads:?}");
         }
     }
 }

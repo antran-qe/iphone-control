@@ -69,12 +69,12 @@ pub(crate) fn report(host: &HostFacts, device: Option<&DeviceFacts>) -> String {
     let mut out: Vec<String> = Vec::new();
     out.push("== adb".into());
     let found = adb_group(&host.adb, &mut out);
-    out.push(tr!("== 设备", "== Device").into());
-    match (device, found) {
-        (Some(d), _) => device_group(d, &mut out),
-        (None, Some(found)) => no_device_group(found, &mut out),
-        (None, None) => {
-            out.push(tr!("ℹ️ adb 不可用，没法查看设备", "ℹ️ adb isn't available, so no device can be looked at").into())
+    // with adb unreachable nothing can be said of a device: no group
+    if let Some(found) = found {
+        out.push(tr!("== 设备", "== Device").into());
+        match device {
+            Some(d) => device_group(d, &mut out),
+            None => no_device_group(found, &mut out),
         }
     }
     out.push("== Android agent".into());
@@ -329,7 +329,7 @@ fn maker_group(oem: &OemProfile, out: &mut Vec<String>) {
     }
     for c in &oem.doctor {
         let (title, hint) = if ictl_l10n::is_en() { (&c.title_en, &c.hint_en) } else { (&c.title_zh, &c.hint_zh) };
-        out.push(hinted(trf!("ℹ️ 请自己确认：{title}", "ℹ️ Check for yourself: {title}"), hint));
+        out.push(hinted(trf!("ℹ️ 请看看是否：{title}", "ℹ️ Check whether: {title}"), hint));
     }
 }
 
