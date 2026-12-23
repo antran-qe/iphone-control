@@ -456,7 +456,7 @@ export function bootViewer(opts = {}) {
   ctx.globalThis = ctx;
 
   const exports = runInNewContext(
-    script + '\n({ S, V, W, M, T, LANG, tr, connect, applyInfo, applyZoom, act, startTask, sendSay, renderFeed, lowBandwidthOn, setZoom, zoomStep, blockZoomWheel, newFeedId, getFeedId: () => feedId, getLive: () => live, getZoom: () => zoom, dims, toPoints, wdaTurn })',
+    script + '\n({ S, V, W, M, T, LANG, tr, connect, applyInfo, applyZoom, act, startTask, sendSay, renderFeed, lowBandwidthOn, setZoom, zoomStep, blockZoomWheel, newFeedId, getFeedId: () => feedId, getLive: () => live, getZoom: () => zoom, dims, toPoints, wdaTurn, renderStatusPanel, stageNote })',
     ctx,
   );
 

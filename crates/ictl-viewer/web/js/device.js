@@ -16,6 +16,12 @@ const STARTING_HINT = {
   NeedsAutomationPin: tr('设备重启后首次启用 UI 自动化，请在设备上输入锁屏密码。'),
   Preparing: tr('正在挂开发者镜像、连接无障碍服务，通常几秒到半分钟。')
 };
+/* Android：没有 WDA、不签名；控制靠设备上的 UiAutomator2 代理 */
+const ANDROID_CHECKS = [
+  { name: tr('USB 连接'), fail: ['Absent'], hint: tr('用 USB 连上手机并打开 USB 调试，或者启动模拟器。') },
+  { name: tr('允许 USB 调试'), fail: ['NeedsTrust'], hint: tr('在设备上点「允许」，让这台电脑使用 USB 调试。') },
+  { name: tr('UiAutomator2 代理运行中'), fail: ['WdaStarting'], hint: tr('正在设备上启动 UiAutomator2 代理，通常几秒到半分钟。') }
+];
 let statusTimerId = 0, statusSequence = 0;
 function refreshStatusSoon() { clearTimeout(statusTimerId); statusTimerId = setTimeout(loadDeviceState, 600); }
 function renderDeviceStateUI() {
@@ -168,12 +174,14 @@ function renderStatusPanel() {
   const empty = S.mode === 'detecting' ? tr('正在查找…') : S.devicesErr ? tr('不可用') : tr('没有设备');
   navigatorHTML('#nav-devices', entries.join('') || `<li class="nav-device nav-device-empty">${icon('phone')}${esc(empty)}</li>`);
 
-  const screen = dims();
+  const screen = dims(), android = S.platform === 'android';
   const fact = ([k, v], mono = false) => `<div class="fact"><dt class="fact-k">${esc(k)}</dt><dd class="fact-v${mono ? ' mono' : ''}">${esc(v)}</dd></div>`;
   const facts = [
     [tr('前台 App'), s?.foreground], [tr('屏幕'), s?.locked != null && (s.locked ? tr('已锁定') : tr('未锁定'))],
-    [tr('操作通道'), s?.route === 'wda' ? 'WDA' : s?.route === 'hid' ? tr('HID 后备') : s?.route === 'native' ? tr('原生') : null],
-    [tr('屏幕尺寸'), screen && `${screen.W} × ${screen.H} pt`], [tr('自动解锁'), d && (d.auto_unlock ? tr('已设置密码') : tr('未设置'))]
+    [tr('操作通道'), android ? (s?.route && s.route !== 'none' ? 'UiAutomator2' : null)
+      : s?.route === 'wda' ? 'WDA' : s?.route === 'hid' ? tr('HID 后备') : s?.route === 'native' ? tr('原生') : null],
+    // Android 的尺寸是 dp，常带小数（923.428…）
+    [tr('屏幕尺寸'), screen && (android ? `${Math.round(screen.W)} × ${Math.round(screen.H)} dp` : `${screen.W} × ${screen.H} pt`)], [tr('自动解锁'), d && (d.auto_unlock ? tr('已设置密码') : tr('未设置'))]
   ].filter(([,v]) => v);
   $('#nav-facts').hidden = !selected || !facts.length;
   navigatorHTML('#nav-facts', facts.map(row => fact(row)).join(''));
@@ -182,7 +190,7 @@ function renderStatusPanel() {
   navigatorHTML('#nav-ids', ids.map(row => fact(row, true)).join(''));
 
   const error = S.connectionIssue || S.statusErr || S.devicesErr;
-  const allChecks = d?.state === 'Preparing' || s?.route === 'native' ? NATIVE_CHECKS : CHECKS;
+  const allChecks = android ? ANDROID_CHECKS : d?.state === 'Preparing' || s?.route === 'native' ? NATIVE_CHECKS : CHECKS;
   const failAt = allChecks.findIndex(check => check.fail.includes(d?.state));
   const multiState = d?.state === 'ClaimedElsewhere' || d?.state === 'NeedsSelection';
   const checks = multiState ? [] : d?.state === 'Ready' ? allChecks : allChecks.slice(0, failAt + 1);
@@ -191,7 +199,7 @@ function renderStatusPanel() {
     const busy = issue && (d.state === 'WdaStarting' || d.state === 'Preparing');
     const hint = issue && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
     const label = issue ? (busy ? tr('进行中') : tr('需要处理')) : tr('已完成');
-    const sign = issue && c.action === 'sign' && d.signed_in;
+    const sign = issue && c.action === 'sign' && d.signed_in && !android;
     return `<li>${icon(issue ? (busy ? 'loader' : 'info') : 'check', issue ? (busy ? 'spin' : '') : 'check-ok')}
       <div><span class="check-name">${c.name}<span class="sr-only">${tr('：')}${label}</span></span>
       ${hint ? `<span class="check-hint">${hint}</span>` : ''}

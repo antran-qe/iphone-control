@@ -7,7 +7,10 @@ function applyInfo(v) {
   if (S.readOnly) $('#readonly-note').textContent = `${tr('只读登录')}（${S.login.name}）${tr('：能看画面、设备状态和任务，不能操作手机，也不能开始、暂停或确认任务。')}`;
   const prevVideo = S.video;
   S.video = v.video || null; S.deviceVideo = !!v.device_video;
+  const prevPlatform = S.platform;
   S.platform = v.platform === 'android' ? 'android' : 'ios'; // a server that does not say is an iOS one
+  // the page's own heading is the iOS one
+  if ((S.platform === 'android') !== (prevPlatform === 'android')) $('#intro-title').textContent = S.platform === 'android' ? tr('让 AI 操作你的 Android 设备') : tr('让 AI 操作你的 Apple 设备');
   S.size = v.width > 0 && v.height > 0 ? { w: v.width, h: v.height } : null;
   frame.toggleAttribute('data-absent', v.state === 'Absent' && !udid && !v.handoff && !v.connection_issue);
   const changed = S.udid?.toUpperCase() !== udid?.toUpperCase(), display = v.display || null;
@@ -66,7 +69,18 @@ function stageNote() {
   if (S.handoff) return esc(handoffLabel(S.handoff));
   if (S.connectionIssue) return esc(S.connectionIssue);
   const d = S.daemon, name = d?.device?.name || S.deviceName || tr('设备');
-  switch (d?.state || (frame.hasAttribute('data-absent') ? 'Absent' : null)) {
+  const state = d?.state || (frame.hasAttribute('data-absent') ? 'Absent' : null);
+  if (S.platform === 'android') {
+    // Android：没有 WDA、不签名，卡住时要做的事也不一样
+    switch (state) {
+      case 'Absent': return '<span class="idle-heading">' + tr('未连接设备') + '</span>' + tr('用数据线连接 Android 手机，或者启动模拟器。');
+      case 'NeedsTrust': return esc(d.state_text || `${name} ${tr('还没允许 USB 调试：在设备上点「允许」。')}`);
+      case 'WdaStarting':
+        if (d.last_error) return `${esc(name)}${esc(tr('：UiAutomator2 代理启动失败，会自动重试'))}<br><span class="stage-err">${esc(d.last_error)}</span>`;
+        return `${esc(name)}${esc(tr('：正在启动 UiAutomator2 代理…'))}`;
+    }
+  }
+  switch (state) {
     case 'Absent': return '<span class="idle-heading">' + tr('未连接设备') + '</span>' + tr('用数据线连接 iPhone 或 iPad。');
     case 'NeedsTrust': case 'DeveloperModeOff':
       return `${esc(name)} ${esc(tr('还没设置好（配对、开发者模式）。在终端运行'))} <code>iphone-control setup --reconfigure</code>${esc(tr('，选「手机」。'))}`;
