@@ -43,7 +43,7 @@ Phát hành từ fork là việc làm sau khi xong phase 4 (người dùng, 2026
 
 - `release.yml` tải 2 file APK từ URL release chính thức của Appium, kiểm tra với SHA-256 trong code (một nguồn duy nhất: `ictl-android` `agent.rs`), sai thì job thất bại. Kèm theo file LICENSE (Apache-2.0) của appium-uiautomator2-server.
 - Chỗ đặt file, cùng một tên thư mục `android-agent/` chứa `server.apk`, `test.apk`, `LICENSE`:
-  - tar.gz (Linux, macOS): `android-agent/` cạnh file `iphone-control`;
+  - tar.gz (Linux, macOS): phẳng, cạnh file `iphone-control`, với tên `uiautomator2-server.apk`, `uiautomator2-server-test.apk`, `uiautomator2-server-LICENSE`. `install.sh` và `iphone-control update` từ chối thư mục con trong file nén nhưng bỏ qua file phẳng lạ (kế hoạch, Ruling P1). `install.sh` chép chúng vào thư mục cài như dưới đây;
   - `.deb`: `/usr/share/iphone-control/android-agent/`;
   - Homebrew: `pkgshare/"android-agent"`;
   - `install.sh` (`packaging/installer.py`): giải nén thêm thư mục này, hiện nó chỉ lấy `iphone-control` và `env.example`, vào `<prefix>/share/iphone-control/android-agent/`.
