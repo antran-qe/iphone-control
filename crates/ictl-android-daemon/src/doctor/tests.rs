@@ -155,14 +155,14 @@ fn a_wrong_env_apk_says_to_fix_the_variable_not_to_run_setup() {
     let h = HostFacts { adb: Ok(Found::default()), apks: a };
     for (lang, text) in both(&h, None) {
         has(&text, lang, "❌");
-        has(&text, lang, "ICTL_U2_TEST_APK");
+        has(&text, lang, ictl_protocol::env::U2_TEST_APK);
         has(&text, lang, "Permission denied");
         assert!(!text.contains("iphone-control setup"), "{lang:?}\n{text}");
     }
     let h = HostFacts { adb: Ok(Found::default()), apks: apks(ApkSource::Env) };
     for (lang, text) in both(&h, None) {
         has(&text, lang, "✅");
-        has(&text, lang, "ICTL_U2_SERVER_APK");
+        has(&text, lang, ictl_protocol::env::U2_SERVER_APK);
     }
 }
 

@@ -493,7 +493,7 @@ mod tests {
         for lang in [Lang::En, Lang::Zh] {
             let env_text = with_lang(lang, || apk_report(&files, &ApkSource::Env)).join("\n");
             assert!(!env_text.contains("setup can download") && !env_text.contains("可以让 setup 下载"), "{env_text}");
-            assert!(env_text.contains("ICTL_U2_SERVER_APK") && env_text.contains("ICTL_U2_TEST_APK"), "{env_text}");
+            assert!(env_text.contains(env::U2_SERVER_APK) && env_text.contains(env::U2_TEST_APK), "{env_text}");
             assert!(env_text.contains(server.to_str().unwrap()), "{env_text}");
             for source in [ApkSource::Missing, ApkSource::DataDir, ApkSource::Bundled("/x".into())] {
                 let text = with_lang(lang, || apk_report(&files, &source)).join("\n");
