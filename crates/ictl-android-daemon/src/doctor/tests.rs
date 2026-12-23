@@ -317,3 +317,141 @@ fn groups_come_in_the_documented_order() {
     let heads: Vec<&str> = text.lines().filter(|l| l.starts_with("== ")).collect();
     assert_eq!(heads, ["== adb", "== Device", "== Android agent", "== Device settings", "== Samsung (maker)"]);
 }
+
+// What the daemon gathers and says when asked `doctor`: a fake adb server and a scripted device, never a real one
+
+mod daemon {
+    use std::time::{Duration, Instant};
+
+    use ictl_android::agent::AGENT_VERSION;
+    use ictl_protocol::{DeviceState, Request};
+
+    use crate::core::CallCtx;
+    use crate::dispatch::tests::{rig_on, text};
+    use crate::fake_adb::{FakeAdb, FakeEndpoint};
+
+    const STAY_ON: &str = "settings get global stay_on_while_plugged_in";
+    const AUTH_TIME: &str = "settings get global adb_allowed_connection_time";
+    const SERVER_DUMP: &str = "dumpsys package io.appium.uiautomator2.server";
+
+    /// The emulator the rig controls ([`crate::dispatch::tests::EMULATOR`]), on the fake adb
+    fn emulator() -> FakeEndpoint {
+        FakeEndpoint::device("emulator-5554", 1)
+            .prop("ro.boot.qemu.avd_name", "ictl-ci")
+            .prop("ro.product.manufacturer", "Google")
+            .prop("ro.product.model", "sdk_gphone64_arm64")
+            .prop("ro.build.version.release", "16")
+    }
+
+    #[tokio::test]
+    async fn doctor_answers_with_no_device() {
+        let adb = FakeAdb::start(vec![]).await;
+        let r = rig_on(Some(adb.adb()), None, DeviceState::Absent).await;
+        r.d.inner.lock().await.current = None;
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("== adb\n✅ The adb server is running"), "{said}");
+        assert!(said.contains("❌ adb found no phone"), "{said}");
+        assert!(said.contains("== Android agent"), "{said}");
+        assert!(!said.contains("== Device settings"), "no phone, no settings: {said}");
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn doctor_answers_when_adb_hangs() {
+        let adb = FakeAdb::silent().await;
+        // a device is controlled, and adb says nothing to every question about it too
+        let r = rig_on(Some(adb.adb()), None, DeviceState::Ready).await;
+        let started = Instant::now();
+        let handling =
+            ictl_l10n::scope(ictl_l10n::Lang::En, r.d.handle(Request::Doctor, Instant::now(), CallCtx::default()));
+        let said = text(tokio::time::timeout(Duration::from_secs(12), handling).await.expect("answered within 12 s"));
+        assert!(started.elapsed() < Duration::from_secs(12));
+        let adb_group: Vec<_> = said.lines().skip_while(|l| *l != "== adb").skip(1).take(1).collect();
+        assert!(adb_group[0].starts_with("❌ Can't reach adb"), "{said}");
+        assert!(!said.contains("== Device\n"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn doctor_reads_the_device_without_changing_it() {
+        let adb = FakeAdb::start(vec![emulator().shell(STAY_ON, "0\n").shell(AUTH_TIME, "0\n").shell(
+            SERVER_DUMP,
+            &format!("Packages:\n  Package [io.appium.uiautomator2.server]\n    versionName={AGENT_VERSION}\n"),
+        )])
+        .await;
+        let r = rig_on(Some(adb.adb()), Some(crate::dispatch::tests::device()), DeviceState::Ready).await;
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains(AGENT_VERSION), "{said}");
+        assert!(said.contains("⚠️ Stay awake is off"), "{said}");
+        assert!(said.contains("✅ adb authorization never expires"), "{said}");
+        assert!(said.contains("✅ The agent is running and ready"), "{said}");
+        let sent = adb.shells();
+        for cmd in &sent {
+            for forbidden in ["put", "locksettings", "svc", "am ", "pm "] {
+                assert!(!cmd.contains(forbidden), "doctor sent {cmd:?}");
+            }
+            assert!([STAY_ON, AUTH_TIME, SERVER_DUMP].contains(&cmd.as_str()), "a command outside the script: {cmd:?}");
+        }
+        assert_eq!(sent.len(), 3, "each read once: {sent:?}");
+        // the device's own agent was not asked anything either
+        assert!(r.ops().await.is_empty());
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_setting_that_is_not_a_number_reads_as_unreadable_not_as_on() {
+        // an unset setting prints `null`; a failing command prints nothing
+        let adb = FakeAdb::start(vec![emulator().shell(STAY_ON, "null\n").shell(AUTH_TIME, "")]).await;
+        let r = rig_on(Some(adb.adb()), Some(crate::dispatch::tests::device()), DeviceState::Ready).await;
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("⚠️ Couldn't read the Stay awake setting"), "{said}");
+        assert!(said.contains("⚠️ Couldn't read the adb authorization timeout"), "{said}");
+        assert!(!said.contains("✅ Stay awake is on"), "{said}");
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_command_that_fails_is_that_line_only() {
+        // nothing scripted: every read fails, and the rest of the report stands
+        let adb = FakeAdb::start(vec![emulator()]).await;
+        let r = rig_on(Some(adb.adb()), Some(crate::dispatch::tests::device()), DeviceState::Ready).await;
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("⚠️ Couldn't read the Stay awake setting"), "{said}");
+        assert!(said.contains("⚠️ Couldn't read the agent's version on the phone"), "{said}");
+        assert!(said.contains("✅ The agent is running and ready"), "{said}");
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_agent_still_starting_is_said_so() {
+        let adb = FakeAdb::start(vec![emulator()]).await;
+        let r = rig_on(Some(adb.adb()), None, DeviceState::WdaStarting { last_error: Some("no APK".into()) }).await;
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("❌ The agent didn't start: no APK"), "{said}");
+        adb.finish().await;
+    }
+
+    #[tokio::test]
+    async fn doctor_is_not_refused_on_android() {
+        let r = rig_on(None, None, DeviceState::Ready).await;
+        // adb is closed here: the answer says so, it is not a refusal
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(!said.starts_with("Not available on Android"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn the_fake_adb_says_its_version() {
+        let adb = FakeAdb::start(vec![]).await;
+        assert_eq!(adb.adb().host("host:version").await.unwrap(), "0029");
+        adb.finish().await;
+    }
+
+    #[test]
+    fn plain_integer_keeps_a_number_and_refuses_anything_else() {
+        use super::super::plain_integer;
+        assert_eq!(plain_integer("3\n"), Ok("3".into()));
+        assert_eq!(plain_integer(" 0 "), Ok("0".into()));
+        for bad in ["", "  ", "null", "Exception occurred while executing", "1 2"] {
+            assert!(plain_integer(bad).is_err(), "{bad:?}");
+        }
+    }
+}

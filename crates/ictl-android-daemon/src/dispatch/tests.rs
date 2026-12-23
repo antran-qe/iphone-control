@@ -231,7 +231,7 @@ async fn ios_only_request_says_not_on_android() {
     assert_eq!(message, "Not available on Android (resign)");
     assert_eq!(failure, PREFLIGHT);
     let touch = Request::Touch { phase: ictl_protocol::TouchPhase::Down, x: 1.0, y: 2.0 };
-    for req in [Request::Doctor, Request::WifiList, Request::ScreenStream, Request::UnlockReset, touch] {
+    for req in [Request::WifiList, Request::ScreenStream, Request::UnlockReset, touch] {
         let (message, failure) = error(r.call(req, CallCtx::default()).await);
         assert!(message.starts_with("Not available on Android ("), "{message}");
         assert_eq!(failure, PREFLIGHT);

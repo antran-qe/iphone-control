@@ -111,7 +111,7 @@ pub async fn discover(adb: &Adb, cache: &mut PropsCache) -> Result<Found, AdbErr
     discover_within(adb, cache, ADB_TIMEOUT).await
 }
 
-async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Duration) -> Result<Found, AdbError> {
+pub(crate) async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Duration) -> Result<Found, AdbError> {
     let endpoints = within(limit, adb.devices()).await?;
     let mut fresh = PropsCache::new();
     let mut usable = Vec::new();

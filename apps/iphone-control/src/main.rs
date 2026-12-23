@@ -483,10 +483,10 @@ fn registered_platform(ios_registry: &Path, socket: &Path) -> Option<Platform> {
 }
 
 /// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, the auto-unlock passcode,
-/// WDA, Wi-Fi pairing, the iOS checks), by the name they are typed with
+/// WDA, Wi-Fi pairing), by the name they are typed with. `doctor` is not one: the Android daemon answers it with its
+/// own checks
 fn ios_only_name(command: Option<&Command>) -> Option<&'static str> {
     Some(match command? {
-        Command::Doctor => "doctor",
         Command::Login { .. } => "login",
         Command::Sign => "sign",
         Command::Resign { .. } => "resign",
@@ -944,6 +944,16 @@ mod tests {
     }
     use ictl_l10n::{Lang, with_lang};
     use std::path::Path;
+
+    /// `doctor` is answered by the Android daemon: the CLI doesn't refuse it there; the commands that are the
+    /// iPhone's alone still are
+    #[test]
+    fn doctor_is_not_refused_on_android() {
+        use super::{Command, ios_only_name};
+        assert_eq!(ios_only_name(Some(&Command::Doctor)), None);
+        assert_eq!(ios_only_name(Some(&Command::Sign)), Some("sign"));
+        assert_eq!(ios_only_name(None), None);
+    }
 
     /// Only the commands that print once and end get SIGPIPE's default disposition back
     #[test]

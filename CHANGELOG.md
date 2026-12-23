@@ -18,6 +18,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Android: the control page shows a live picture of the phone or emulator and takes taps and swipes on it, and speaks of Android: no WDA, signing or Apple ID, the agent (UiAutomator2) as the route and the screen in whole dp. The picture is the UiAutomator2 agent's own MJPEG, up to about 10 frames a second at half resolution (about 6 on a Pixel 8a); it doesn't hold up the tools while it is open. Smooth video has to wait for scrcpy.
 - Android: `iphone-control setup` offers to download the agent's two APK files from GitHub when no install has them, and keeps them only after their SHA-256 checks out; paths you set with `U2_SERVER_APK` / `U2_TEST_APK` are never downloaded over.
 - Android: release archives, the `.deb` and the Homebrew formula carry the agent's two official APK files (unmodified, with their LICENSE), and `install.sh` puts them in `<prefix>/share/iphone-control/android-agent/`, so `setup` has nothing to download after a normal install.
+- Android: `iphone-control doctor` now works on an Android instance: it checks adb, the agent's APK files, the agent on the phone, the phone's Stay awake and adb authorization timeout, and the maker's own pointers, with a fix for each. It only reads, and answers within seconds even when adb or the phone is silent.
 
 ## [0.5.1] - 2026-12-12
 

@@ -390,8 +390,7 @@ async fn already_set_up(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What is shown under the status once set up: where to go next. `doctor` is the iOS checks, refused on Android,
-/// where the status is what there is
+/// What is shown under the status once set up: where to go next. Android's points at `status`
 fn closing_hint(platform: Platform) -> &'static str {
     match platform {
         Platform::Ios => ictl_l10n::tr!(
@@ -1064,8 +1063,7 @@ mod tests {
 
     /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no
     /// notification channel to pick and no Bark "iPhone app"; the proxy is for what goes out on Android (the
-    /// program's updates and the agent's APK files, both from GitHub); and the hint once set up points to `status`, since
-    /// `doctor` is refused on Android
+    /// program's updates and the agent's APK files, both from GitHub); and the hint once set up points to `status`
     #[test]
     fn android_setup_text_promises_only_what_android_does() {
         for lang in [Lang::En, Lang::Zh] {

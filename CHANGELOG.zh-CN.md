@@ -18,6 +18,7 @@
 - Android：控制页面有手机或模拟器的实时画面，可以在画面上点击和滑动；页面讲的是 Android：没有 WDA、签名和 Apple ID，操作通道写代理（UiAutomator2），屏幕尺寸按 dp 取整。画面是 UiAutomator2 代理自带的 MJPEG，最多约 10 帧/秒（Pixel 8a 上约 6 帧）、半分辨率；开着它不会拖慢工具调用。要更流畅的视频得等 scrcpy。
 - Android：`iphone-control setup` 发现安装里没有代理（agent）的两个 APK 文件时，可以替你从 GitHub 下载，哈希（SHA-256）对上才保留；`U2_SERVER_APK`、`U2_TEST_APK` 指定的路径不会被下载覆盖。
 - Android：发布的压缩包、`.deb` 和 Homebrew formula 自带代理（agent）的两个官方 APK 文件（原样、不重新签名，附 LICENSE），`install.sh` 把它们装到 `<prefix>/share/iphone-control/android-agent/`，正常安装后 `setup` 不用再下载。
+- Android：`iphone-control doctor` 现在能用在 Android 实例上：检查 adb、代理的 APK 文件、手机上的代理、手机的“保持唤醒”和 adb 授权超时，以及手机品牌自己的注意事项，每项有问题都给出办法。它只读取，就算 adb 或手机不回应，几秒内也会答复。
 
 ## [0.5.1] - 2026-12-12
 

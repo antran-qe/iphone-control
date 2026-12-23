@@ -4,19 +4,32 @@
 //!
 //! [`report`] is a pure function over facts already gathered (adb, the APKs, the device's settings), so it can be
 //! tested without a device. It only reads: no hint says that doctor changes a setting; each says where the user does.
-
-// Task 5 gathers the facts and calls `report`; until then only the tests use these
-#![cfg_attr(not(test), allow(dead_code))]
+//!
+//! The facts are gathered by [`Daemon::doctor_host`] (this computer: adb and the APKs, before the device lock is
+//! taken, so doctor answers while the phone is busy) and [`Daemon::doctor_device`] (the phone, under the lock). Every
+//! read is bounded and an answer that fails is that line's `Err` alone: doctor never hangs on a silent adb or phone.
+//! Only `settings get`, `dumpsys package` and `getprop` are sent to the device.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use ictl_android::adb::EndpointState;
-use ictl_android::agent::AGENT_VERSION;
-use ictl_android::oem::OemProfile;
+use ictl_android::adb::{Adb, AdbTarget, EndpointState};
+use ictl_android::agent::{self, AGENT_VERSION, SERVER_APK_SHA256, TEST_APK_SHA256};
+use ictl_android::identity::DeviceId;
+use ictl_android::oem::{self, OemProfile};
 use ictl_l10n::{tr, trf};
+use ictl_protocol::DeviceState;
 
 use crate::config::ApkSource;
-use crate::devices::Found;
+use crate::core::{Daemon, Inner, describe_state};
+use crate::devices::{self, Found, PropsCache, device_label, discover_within};
+
+/// The longest one of the phone's answers may take: a read that doesn't answer is that line's warning
+const READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// What each adb request made to find the phones may take (the device list, a phone's properties)
+const DISCOVER_EACH: Duration = Duration::from_secs(5);
+/// What finding the phones may take in all, however many there are
+const DISCOVER_TOTAL: Duration = Duration::from_secs(10);
 
 /// What is true of the host, whether or not a phone is there
 pub(crate) struct HostFacts {
@@ -57,6 +70,100 @@ pub(crate) struct DeviceFacts {
 pub(crate) enum AgentFacts {
     Ready,
     Starting { last_error: Option<String> },
+}
+
+/// What a setting printed, when it is a plain integer (trimmed). `settings get` prints `null` for a setting nobody
+/// set, and an error's text when it fails: neither is a value, and [`report`] would take it for "on"
+pub(crate) fn plain_integer(text: &str) -> Result<String, String> {
+    let shown = text.trim();
+    if shown.is_empty() {
+        return Err(tr!("没有输出", "it printed nothing").into());
+    }
+    if shown.parse::<i64>().is_err() {
+        let shown: String = shown.lines().next().unwrap_or_default().chars().take(80).collect();
+        return Err(trf!("读到的不是数字：{shown}", "not a number: {shown}"));
+    }
+    Ok(shown.to_owned())
+}
+
+/// `settings get global <key>`, a plain integer or why not
+async fn read_setting(adb: &Adb, target: &AdbTarget, key: &str) -> Result<String, String> {
+    let cmd = format!("settings get global {key}");
+    let out = adb.shell(target.clone(), &cmd, READ_TIMEOUT).await.map_err(|e| e.to_string())?;
+    if out.code != 0 {
+        let (code, err) = (out.code, String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        return Err(if err.is_empty() {
+            trf!("退出码 {code}", "exit code {code}")
+        } else {
+            trf!("退出码 {code}：{err}", "exit code {code}: {err}")
+        });
+    }
+    plain_integer(&out.text())
+}
+
+impl Daemon {
+    /// The facts of this computer: what adb reaches and the agent's APKs. Taken before the device lock, so a busy
+    /// phone doesn't hold them up, and bounded ([`DISCOVER_TOTAL`])
+    pub(crate) async fn doctor_host(&self) -> HostFacts {
+        let found = async {
+            let mut cache = PropsCache::new();
+            let found = discover_within(&self.cfg.adb, &mut cache, DISCOVER_EACH);
+            match tokio::time::timeout(DISCOVER_TOTAL, found).await {
+                Ok(r) => r.map_err(|e| e.to_string()),
+                Err(_) => Err(tr!("adb 没有及时回答", "adb didn't answer in time").into()),
+            }
+        };
+        let paths = self.cfg.agent_apks.clone();
+        let check = {
+            let paths = paths.clone();
+            // hashing two files of some MB: not on the async threads
+            tokio::task::spawn_blocking(move || {
+                (agent::verify_apk(&paths.0, SERVER_APK_SHA256), agent::verify_apk(&paths.1, TEST_APK_SHA256))
+            })
+        };
+        let (adb, checked) = tokio::join!(found, check);
+        let (server, test) = checked.unwrap_or_else(|e| {
+            let e = e.to_string();
+            (Err(e.clone()), Err(e))
+        });
+        HostFacts { adb, apks: ApkFacts { source: self.cfg.agent_source.clone(), server, test, paths } }
+    }
+
+    /// The facts of the device controlled, read with the device lock held; `None` when there is none. Only reads
+    /// (`settings get`, `dumpsys package`), each with its own timeout ([`READ_TIMEOUT`]), all at once
+    pub(crate) async fn doctor_device(&self, g: &mut Inner) -> Option<DeviceFacts> {
+        let current = g.current.as_ref()?;
+        let adb = &self.cfg.adb;
+        let target = AdbTarget::new(current.serial.clone(), current.transport_id);
+        let version = async {
+            devices::within(READ_TIMEOUT, agent::installed_version(adb, target.clone()))
+                .await
+                .map_err(|e| e.to_string())
+        };
+        let (installed_version, stay_on, adb_auth_timeout) = tokio::join!(
+            version,
+            read_setting(adb, &target, "stay_on_while_plugged_in"),
+            read_setting(adb, &target, "adb_allowed_connection_time"),
+        );
+        let agent_state = match &g.state {
+            DeviceState::Ready => AgentFacts::Ready,
+            DeviceState::WdaStarting { last_error } => AgentFacts::Starting { last_error: last_error.clone() },
+            other => AgentFacts::Starting { last_error: Some(describe_state(other)) },
+        };
+        Some(DeviceFacts {
+            label: device_label(&current.info),
+            emulator_avd: match &current.id {
+                DeviceId::Emulator(avd) => Some(avd.clone()),
+                DeviceId::Real(_) => None,
+            },
+            oem: oem::detect(&current.props),
+            agent_state,
+            installed_version,
+            stay_on,
+            adb_auth_timeout,
+            passcode_seen: g.unlock.passcode_at.is_some(),
+        })
+    }
 }
 
 /// A hint under an item

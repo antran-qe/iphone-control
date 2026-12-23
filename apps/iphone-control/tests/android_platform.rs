@@ -40,8 +40,7 @@ fn ios_only_commands_refuse_on_android_before_doing_anything() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     for (name, args) in [
-        ("doctor", &["doctor"][..]),
-        ("login", &["login", "someone@example.com"]),
+        ("login", &["login", "someone@example.com"][..]),
         ("login", &["login", "--reprovision-anisette"]),
         ("sign", &["sign"]),
         ("resign", &["resign", "--force"]),
@@ -65,7 +64,7 @@ fn ios_only_commands_refuse_on_android_before_doing_anything() {
 }
 
 /// Chinese first, as everywhere; and the same commands are not refused on iOS (they go on and fail on the missing
-/// daemon, not with this)
+/// daemon, not with this). `doctor` is not refused on Android either: the Android daemon answers it
 #[test]
 fn the_refusal_is_in_the_language_and_ios_is_not_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -84,7 +83,7 @@ fn the_refusal_is_in_the_language_and_ios_is_not_refused() {
         String::from_utf8_lossy(&out.stderr),
         "这条命令只用于 iPhone/iPad：passcode\nAndroid 的对应功能会在以后的版本提供。\n"
     );
-    for platform in [None, Some("ios")] {
+    for platform in [None, Some("ios"), Some("android")] {
         let out = run(tmp.path(), platform, &["doctor"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_ne!(out.status.code(), Some(2), "{stderr}");

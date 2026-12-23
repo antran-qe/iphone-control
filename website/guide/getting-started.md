@@ -18,7 +18,7 @@ description: "在 Linux 或 macOS 上安装 iphone-control、配对真实 iPhone
 :::
 
 ::: tip Android
-真实的 Android 手机或模拟器也可以控制，走 adb 和 UiAutomator2 代理：运行 `iphone-control setup` 选 Android（或用 `ICTL_PLATFORM=android` 启动守护进程）。主机上要有 `adb`，手机要打开 USB 调试；不需要签名，也不涉及 Apple ID。安装方式和下面一样；安装里没有代理的两个 APK 文件时，`setup` 会问你要不要从 GitHub appium/appium-uiautomator2-server 下载官方文件（约 18 MB），哈希（SHA-256）对上才保留；也可以自己放好，`setup` 会说明放在哪、去哪下载。本页其余部分讲 iPhone 和 iPad。多台设备同时用见[多实例](./instances#android)。
+真实的 Android 手机或模拟器也可以控制，走 adb 和 UiAutomator2 代理：运行 `iphone-control setup` 选 Android（或用 `ICTL_PLATFORM=android` 启动守护进程）。主机上要有 `adb`，手机要打开 USB 调试；不需要签名，也不涉及 Apple ID。安装方式和下面一样；安装里没有代理的两个 APK 文件时，`setup` 会问你要不要从 GitHub appium/appium-uiautomator2-server 下载官方文件（约 18 MB），哈希（SHA-256）对上才保留；也可以自己放好，`setup` 会说明放在哪、去哪下载。哪里不对时运行 `iphone-control doctor`：它检查 adb、代理的 APK 文件、手机上的代理、手机的几项设置（保持唤醒、adb 授权超时）和手机品牌自己的注意事项，每项有问题都给出办法；它只读取，设置要你自己去手机上改，就算 adb 或手机不回应，几秒内也会答复。本页其余部分讲 iPhone 和 iPad。多台设备同时用见[多实例](./instances#android)。
 :::
 
 ## 1. 安装 {#install}

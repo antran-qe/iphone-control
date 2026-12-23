@@ -2,7 +2,8 @@
 //! at once; requests Android has no counterpart for refused; the arguments checked; the tasks' own requests; the
 //! task's admission and scope; the device lock; then, holding it, the task's admission again, the expected device and
 //! connection, the time in the queue, and the tool, with what is remembered of the screen kept or dropped around an
-//! action.
+//! action. `doctor` gathers what concerns this computer before it takes the device lock (the iOS daemon's
+//! `Lane::Doctor`), then reads the phone under it.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -155,6 +156,10 @@ impl Daemon {
     ) -> Response {
         if matches!(req, Request::InstallApp { .. } | Request::UninstallApp { .. }) {
             return Box::pin(self.handle_apart(req, queued_at, received, ctx, admission)).await;
+        }
+        // the checks of this computer first, without the device lock; then the phone's, with it
+        if matches!(req, Request::Doctor) {
+            return Box::pin(self.handle_doctor(&req, queued_at, received, ctx, admission)).await;
         }
         // with the device lock, but not a request on the connection it arrived on: it changes the connection
         if matches!(req, Request::SelectDevice { .. }) {
@@ -383,7 +388,8 @@ impl Daemon {
             },
             // answered before the device lock is held here: the snapshot, the tasks' requests, what Android has no
             // counterpart for ([`not_on_android`]), install and uninstall ([`Self::handle_apart`]), the selection
-            // ([`Daemon::select_admitted`]). Every request is listed, so a new one is given its place
+            // ([`Daemon::select_admitted`]), `doctor` ([`Self::handle_doctor`]). Every request is listed, so a new one
+            // is given its place
             Request::Daemon
             | Request::InstallApp { .. }
             | Request::UninstallApp { .. }
@@ -418,6 +424,32 @@ impl Daemon {
         };
         let r = r.map_or_else(failure_response, |t| Response::text_data(t, outcome, data));
         with_unlock_note(r, g.unlock.took.take())
+    }
+
+    /// `doctor` (the iOS daemon's `Lane::Doctor`): this computer's facts gathered before the lock is asked for, so it
+    /// answers while the phone is busy; then, holding the lock (the same checks as the other looks), the phone's
+    async fn handle_doctor(
+        self: &Arc<Self>,
+        req: &Request,
+        mut queued_at: Instant,
+        received: u64,
+        mut ctx: CallCtx,
+        admission: &ictl_tasks::Admission,
+    ) -> Response {
+        let host = self.doctor_host().await;
+        let mut g = match self.lock_admitted(&self.inner, req, admission, &mut queued_at, &mut ctx.gone, true).await {
+            Ok(g) => g,
+            Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+        };
+        let g = &mut *g;
+        if let Err(r) = admit(req, queued_at, &ctx, g.current.as_ref().map(|c| c.info.udid.as_str())) {
+            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        if let Err(r) = self.check_attachment(req, g, received, ctx.expect_endpoint.as_deref()) {
+            return r;
+        }
+        let device = self.doctor_device(g).await;
+        Response::text(crate::doctor::report(&host, device.as_ref()))
     }
 
     /// Install and uninstall, whose work doesn't hold the device lock (the iOS daemon's `Lane::Install` and
