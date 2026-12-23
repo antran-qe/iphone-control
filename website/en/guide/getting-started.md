@@ -18,7 +18,7 @@ Don't run two copies of iphone-control, or other usbmuxd-based tools (go-ios, py
 :::
 
 ::: tip Android
-A real Android phone or an emulator works too, through adb and the UiAutomator2 agent: run `iphone-control setup` and choose Android (or start the daemon with `ICTL_PLATFORM=android`). You need `adb` on the host and USB debugging on the phone; nothing is signed and no Apple ID is involved. Install is the same as below; `setup` says where the agent's two APK files go and where to download them (it doesn't download them). The rest of this page is about iPhone and iPad. More devices at once: [Instances](./instances#android).
+A real Android phone or an emulator works too, through adb and the UiAutomator2 agent: run `iphone-control setup` and choose Android (or start the daemon with `ICTL_PLATFORM=android`). You need `adb` on the host and USB debugging on the phone; nothing is signed and no Apple ID is involved. Install is the same as below; when no install has the agent's two APK files, `setup` offers to download the official ones (about 18 MB, from GitHub appium/appium-uiautomator2-server) and keeps them only after their SHA-256 checks out; you can still put them in place yourself, and `setup` says where they go and where to get them. The rest of this page is about iPhone and iPad. More devices at once: [Instances](./instances#android).
 :::
 
 ## 1. Install {#install}

@@ -447,9 +447,9 @@ fn proxy(env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<b
     Ok(env.set("HTTPS_PROXY", Some(&url))? | a)
 }
 
-/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android nothing is downloaded for the
-/// phone (the agent's APKs are put in place by hand, `android_setup`) and no notification is sent: what is left is
-/// the program's own update from GitHub
+/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android no notification is sent: what
+/// is left is the program's own update and the agent's two APK files, which the phone step offers to download
+/// (`android_setup`), both from GitHub
 fn proxy_reason(platform: Platform) -> &'static str {
     match platform {
         Platform::Ios => ictl_l10n::tr!(
@@ -457,8 +457,8 @@ fn proxy_reason(platform: Platform) -> &'static str {
             "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
         ),
         Platform::Android => ictl_l10n::tr!(
-            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。",
-            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+            "升级本程序（iphone-control update）和下载代理的 APK 文件都要访问 GitHub；直连访问 GitHub 慢的话可以设代理。",
+            "Updating the program (iphone-control update) and downloading the agent's APK files go out to GitHub; set a proxy if GitHub is slow to reach directly."
         ),
     }
 }
@@ -1064,7 +1064,7 @@ mod tests {
 
     /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no
     /// notification channel to pick and no Bark "iPhone app"; the proxy is for what goes out on Android (the
-    /// program's updates, nothing downloaded for the phone); and the hint once set up points to `status`, since
+    /// program's updates and the agent's APK files, both from GitHub); and the hint once set up points to `status`, since
     /// `doctor` is refused on Android
     #[test]
     fn android_setup_text_promises_only_what_android_does() {
@@ -1079,7 +1079,8 @@ mod tests {
                     }
                 }
                 assert!(!proxy.contains("notification") && !proxy.contains("通知"), "{proxy}");
-                assert!(proxy.contains("iphone-control update"), "{proxy}");
+                assert!(proxy.contains("iphone-control update") && proxy.contains("GitHub"), "{proxy}");
+                assert!(proxy.contains("APK"), "{proxy}");
                 assert!(hint.contains("iphone-control status"), "{hint}");
             });
         }
@@ -1087,7 +1088,7 @@ mod tests {
         assert_eq!(en(notify_intro), "  Offline alerts aren't sent for Android phones yet: this step is skipped.");
         assert_eq!(
             en(proxy_reason),
-            "Updating the program (iphone-control update) goes out to GitHub; set a proxy if GitHub is slow to reach directly."
+            "Updating the program (iphone-control update) and downloading the agent's APK files go out to GitHub; set a proxy if GitHub is slow to reach directly."
         );
         assert_eq!(
             en(closing_hint),
@@ -1097,7 +1098,7 @@ mod tests {
         assert_eq!(zh(notify_intro), "  Android 手机还不会推送离线提醒：这一步跳过。");
         assert_eq!(
             zh(proxy_reason),
-            "升级本程序（iphone-control update）要访问 GitHub；直连访问 GitHub 慢的话可以设代理。"
+            "升级本程序（iphone-control update）和下载代理的 APK 文件都要访问 GitHub；直连访问 GitHub 慢的话可以设代理。"
         );
         assert_eq!(
             zh(closing_hint),
