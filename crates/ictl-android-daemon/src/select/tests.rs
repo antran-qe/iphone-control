@@ -28,6 +28,7 @@ fn config(root: &Path, adb: ictl_android::adb::Adb) -> Config {
         socket: root.join("ctl.sock"),
         device: None,
         agent_apks: (root.join("server.apk"), root.join("test.apk")),
+        agent_source: crate::config::ApkSource::DataDir,
         offline_alert: Duration::ZERO,
         maintenance_dir: Some(root.join("maintenance")),
         adb,

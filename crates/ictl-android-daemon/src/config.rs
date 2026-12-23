@@ -31,8 +31,13 @@ pub struct Config {
     pub socket: PathBuf,
     /// The device this daemon is pinned to (`IPHONE_UDID`): a device id string, `None` to pick one
     pub device: Option<String>,
-    /// The agent's server APK and test APK
+    /// The agent's server APK and test APK, as [`find_agent_apks`] chooses them: the variables `U2_SERVER_APK` and
+    /// `U2_TEST_APK` when either is set, else the pair in the data directory ([`data_agent_apks`]) when both files
+    /// match their hashes, else the pair the install ships ([`BUNDLED_SERVER`] beside the binary, or
+    /// [`SHARE_AGENT_DIR`] in the prefix), else the data directory's paths, where `setup` downloads them
     pub agent_apks: (PathBuf, PathBuf),
+    /// Which of those [`Self::agent_apks`] came from
+    pub agent_source: ApkSource,
     /// How long the device may be offline before it is told (`OFFLINE_ALERT_MIN`)
     pub offline_alert: Duration,
     /// Where the maintenance lease is taken: `None` for the host's ([`maintenance::shared`]), a directory of its own
@@ -42,13 +47,93 @@ pub struct Config {
     pub adb: ictl_android::adb::Adb,
 }
 
-/// The agent's APKs: the variables when set, else `<root>/android-agent/v<version>/server.apk` and `test.apk`
-fn agent_apks(root: &Path, server: Option<String>, test: Option<String>) -> (PathBuf, PathBuf) {
+/// The server APK as the install ships it, beside the binary (a release archive)
+pub const BUNDLED_SERVER: &str = "uiautomator2-server.apk";
+/// The test APK as the install ships it, beside the binary
+pub const BUNDLED_TEST: &str = "uiautomator2-server-test.apk";
+/// Where a package install (`<prefix>/bin/..`) ships the pair, as `server.apk` and `test.apk`
+pub const SHARE_AGENT_DIR: &str = "share/iphone-control/android-agent";
+
+/// Where [`Config::agent_apks`] came from
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApkSource {
+    /// The variables `U2_SERVER_APK` / `U2_TEST_APK`, taken as they are
+    Env,
+    /// The data directory's pair, both files matching their hashes
+    DataDir,
+    /// The pair the install ships, in this directory, both files matching their hashes
+    Bundled(PathBuf),
+    /// No pair matched: the paths are the data directory's, where `setup` downloads them
+    Missing,
+}
+
+/// The data directory's pair: `<root>/android-agent/v<version>/server.apk` and `test.apk`
+pub fn data_agent_apks(root: &Path) -> (PathBuf, PathBuf) {
     let dir = root.join("android-agent").join(format!("v{}", ictl_android::agent::AGENT_VERSION));
-    (
-        server.map_or_else(|| dir.join("server.apk"), PathBuf::from),
-        test.map_or_else(|| dir.join("test.apk"), PathBuf::from),
+    (dir.join("server.apk"), dir.join("test.apk"))
+}
+
+/// This executable's real path (symlinks followed, as a Homebrew `bin/` link is), `None` when it can't be told
+pub fn current_exe_resolved() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.canonicalize().ok()
+}
+
+/// Chooses the agent's APKs: the variables when either is set (whatever they name, the missing one taken from the
+/// data directory), else the data directory's pair, else the pair beside the executable
+/// (`<exe dir>/`[`BUNDLED_SERVER`] and [`BUNDLED_TEST`]), else the one in the prefix
+/// (`<exe dir>/../`[`SHARE_AGENT_DIR`]`/server.apk`, `test.apk`). A pair counts when both files exist and match the
+/// agent's hashes. When none does: [`ApkSource::Missing`], with the data directory's paths. This reads the files
+/// (about 18 MB) to hash them, so it is for starting up, not for every request
+pub fn find_agent_apks(
+    root: &Path,
+    server_env: Option<String>,
+    test_env: Option<String>,
+    exe: Option<&Path>,
+) -> ((PathBuf, PathBuf), ApkSource) {
+    find_agent_apks_with(
+        root,
+        server_env,
+        test_env,
+        exe,
+        (ictl_android::agent::SERVER_APK_SHA256, ictl_android::agent::TEST_APK_SHA256),
     )
+}
+
+/// [`find_agent_apks`] with the hashes (server, test) as parameters, so a test need not have the real APKs
+pub(crate) fn find_agent_apks_with(
+    root: &Path,
+    server_env: Option<String>,
+    test_env: Option<String>,
+    exe: Option<&Path>,
+    hashes: (&str, &str),
+) -> ((PathBuf, PathBuf), ApkSource) {
+    let data = data_agent_apks(root);
+    if server_env.is_some() || test_env.is_some() {
+        let apks = (server_env.map_or(data.0.clone(), PathBuf::from), test_env.map_or(data.1.clone(), PathBuf::from));
+        return (apks, ApkSource::Env);
+    }
+    let matches = |(server, test): &(PathBuf, PathBuf)| {
+        ictl_android::agent::verify_apk(server, hashes.0).is_ok()
+            && ictl_android::agent::verify_apk(test, hashes.1).is_ok()
+    };
+    if matches(&data) {
+        return (data, ApkSource::DataDir);
+    }
+    if let Some(exe_dir) = exe.and_then(Path::parent) {
+        let beside = (exe_dir.join(BUNDLED_SERVER), exe_dir.join(BUNDLED_TEST));
+        if matches(&beside) {
+            return (beside, ApkSource::Bundled(exe_dir.to_owned()));
+        }
+        // `<exe dir>/..` written out, so the directory `Bundled` carries has no `..` in it
+        if let Some(prefix) = exe_dir.parent() {
+            let share = prefix.join(SHARE_AGENT_DIR);
+            let in_share = (share.join("server.apk"), share.join("test.apk"));
+            if matches(&in_share) {
+                return (in_share, ApkSource::Bundled(share));
+            }
+        }
+    }
+    (data, ApkSource::Missing)
 }
 
 fn offline_alert(minutes: Option<String>) -> Duration {
@@ -71,7 +156,12 @@ impl Config {
         // with another `XDG_CONFIG_HOME` doesn't start (the layout would take the anchor's for its own)
         let own_registry = instance::config_dir().join("instances");
         let layout = instance::resolve_layout_with_anchor(data_dir, anchor.as_ref(), own_registry.clone());
-        let agent_apks = agent_apks(&layout.root, env::get(env::U2_SERVER_APK), env::get(env::U2_TEST_APK));
+        let (agent_apks, agent_source) = find_agent_apks(
+            &layout.root,
+            env::get(env::U2_SERVER_APK),
+            env::get(env::U2_TEST_APK),
+            current_exe_resolved().as_deref(),
+        );
         Ok(Self {
             data_dir: data_dir.to_owned(),
             root: layout.root,
@@ -82,6 +172,7 @@ impl Config {
             socket: ictl_protocol::default_socket(),
             device: env::get(env::UDID),
             agent_apks,
+            agent_source,
             offline_alert: offline_alert(env::get(env::OFFLINE_ALERT_MIN)),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::default(),
@@ -148,12 +239,124 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_apks_default_under_the_data_root() {
-        let (server, test) = agent_apks(Path::new("/r"), None, None);
+    fn data_agent_apks_under_the_data_root() {
+        let (server, test) = data_agent_apks(Path::new("/r"));
         assert_eq!(server, Path::new("/r/android-agent/v10.6.6/server.apk"));
         assert_eq!(test, Path::new("/r/android-agent/v10.6.6/test.apk"));
-        let (server, test) = agent_apks(Path::new("/r"), Some("/s.apk".into()), Some("/t.apk".into()));
-        assert_eq!((server.as_path(), test.as_path()), (Path::new("/s.apk"), Path::new("/t.apk")));
+    }
+
+    // what the stand-in APKs hash to (`printf server | shasum -a 256`, and the like)
+    const SERVER_HASH: &str = "b3eacd33433b31b5252351032c9b3e7a2e7aa7738d5decdf0dd6c62680853c06";
+    const TEST_HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const HASHES: (&str, &str) = (SERVER_HASH, TEST_HASH);
+
+    fn write_pair(dir: &Path, server: &str, test: &str, content: (&str, &str)) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(server), content.0).unwrap();
+        std::fs::write(dir.join(test), content.1).unwrap();
+    }
+
+    fn write_data_pair(root: &Path, content: (&str, &str)) {
+        let (server, test) = data_agent_apks(root);
+        write_pair(server.parent().unwrap(), "server.apk", "test.apk", content);
+        assert!(test.exists());
+    }
+
+    #[test]
+    fn env_wins_even_when_its_files_are_wrong() {
+        let tmp = tempfile::tempdir().unwrap();
+        // a good pair is in the data directory, and the variables still win
+        write_data_pair(tmp.path(), ("server", "test"));
+        let (apks, source) = find_agent_apks_with(
+            tmp.path(),
+            Some("/nowhere/s.apk".into()),
+            Some("/nowhere/t.apk".into()),
+            None,
+            HASHES,
+        );
+        assert_eq!(source, ApkSource::Env);
+        assert_eq!(apks, (PathBuf::from("/nowhere/s.apk"), PathBuf::from("/nowhere/t.apk")));
+        // one variable alone is still the variables' choice, the other file is the data directory's
+        let (apks, source) = find_agent_apks_with(tmp.path(), Some("/nowhere/s.apk".into()), None, None, HASHES);
+        assert_eq!(source, ApkSource::Env);
+        assert_eq!(apks, (PathBuf::from("/nowhere/s.apk"), data_agent_apks(tmp.path()).1));
+    }
+
+    #[test]
+    fn data_dir_pair_is_used_when_both_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_data_pair(tmp.path(), ("server", "test"));
+        let (apks, source) = find_agent_apks_with(tmp.path(), None, None, None, HASHES);
+        assert_eq!(source, ApkSource::DataDir);
+        assert_eq!(apks, data_agent_apks(tmp.path()));
+    }
+
+    #[test]
+    fn bundled_next_to_the_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        write_pair(&bin, BUNDLED_SERVER, BUNDLED_TEST, ("server", "test"));
+        let exe = bin.join("iphone-control");
+        let root = tmp.path().join("root");
+        let (apks, source) = find_agent_apks_with(&root, None, None, Some(&exe), HASHES);
+        assert_eq!(source, ApkSource::Bundled(bin.clone()));
+        assert_eq!(apks, (bin.join(BUNDLED_SERVER), bin.join(BUNDLED_TEST)));
+    }
+
+    #[test]
+    fn bundled_in_share_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().canonicalize().unwrap();
+        let real_bin = d.join("Cellar/x/bin");
+        std::fs::create_dir_all(&real_bin).unwrap();
+        std::fs::write(real_bin.join("iphone-control"), "").unwrap();
+        let share = d.join("Cellar/x").join(SHARE_AGENT_DIR);
+        write_pair(&share, "server.apk", "test.apk", ("server", "test"));
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        std::os::unix::fs::symlink(real_bin.join("iphone-control"), d.join("bin/iphone-control")).unwrap();
+        let exe = d.join("bin/iphone-control").canonicalize().unwrap();
+        let (apks, source) = find_agent_apks_with(&d.join("root"), None, None, Some(&exe), HASHES);
+        assert_eq!(source, ApkSource::Bundled(share.clone()));
+        assert_eq!(apks, (share.join("server.apk"), share.join("test.apk")));
+    }
+
+    #[test]
+    fn a_pair_with_a_wrong_hash_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        let exe = bin.join("iphone-control");
+        let root = tmp.path().join("root");
+        write_data_pair(&root, ("wrong", "test"));
+        write_pair(&bin, BUNDLED_SERVER, BUNDLED_TEST, ("server", "test"));
+        let (apks, source) = find_agent_apks_with(&root, None, None, Some(&exe), HASHES);
+        assert_eq!(source, ApkSource::Bundled(bin.clone()));
+        assert_eq!(apks, (bin.join(BUNDLED_SERVER), bin.join(BUNDLED_TEST)));
+        // every pair wrong: nothing matches, and the path is where `setup` will download to
+        write_pair(&bin, BUNDLED_SERVER, BUNDLED_TEST, ("server", "wrong"));
+        let (apks, source) = find_agent_apks_with(&root, None, None, Some(&exe), HASHES);
+        assert_eq!(source, ApkSource::Missing);
+        assert_eq!(apks, data_agent_apks(&root));
+        // and with nothing at all, no binary either
+        let (apks, source) = find_agent_apks_with(&tmp.path().join("empty"), None, None, None, HASHES);
+        assert_eq!(source, ApkSource::Missing);
+        assert_eq!(apks, data_agent_apks(&tmp.path().join("empty")));
+    }
+
+    #[test]
+    fn only_one_file_of_a_pair_is_not_a_pair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (server, _) = data_agent_apks(tmp.path());
+        std::fs::create_dir_all(server.parent().unwrap()).unwrap();
+        std::fs::write(&server, "server").unwrap();
+        let (apks, source) = find_agent_apks_with(tmp.path(), None, None, None, HASHES);
+        assert_eq!(source, ApkSource::Missing);
+        assert_eq!(apks, data_agent_apks(tmp.path()));
+        // the same beside the binary
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(BUNDLED_TEST), "test").unwrap();
+        let (_, source) = find_agent_apks_with(tmp.path(), None, None, Some(&bin.join("iphone-control")), HASHES);
+        assert_eq!(source, ApkSource::Missing);
     }
 
     #[test]
@@ -167,7 +370,8 @@ mod tests {
             anchor: None,
             socket: "/s/ctl.sock".into(),
             device: None,
-            agent_apks: agent_apks(Path::new("/r"), None, None),
+            agent_apks: data_agent_apks(Path::new("/r")),
+            agent_source: ApkSource::DataDir,
             offline_alert: Duration::ZERO,
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::new(([127, 0, 0, 1], 9).into()),
@@ -191,7 +395,8 @@ mod tests {
             anchor: None,
             socket: tmp.path().join("ctl.sock"),
             device: None,
-            agent_apks: agent_apks(&root, None, None),
+            agent_apks: data_agent_apks(&root),
+            agent_source: ApkSource::DataDir,
             offline_alert: Duration::ZERO,
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::new(([127, 0, 0, 1], 9).into()),
