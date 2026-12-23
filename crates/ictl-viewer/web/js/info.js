@@ -74,7 +74,9 @@ function stageNote() {
     // Android：没有 WDA、不签名，卡住时要做的事也不一样
     switch (state) {
       case 'Absent': return '<span class="idle-heading">' + tr('未连接设备') + '</span>' + tr('用数据线连接 Android 手机，或者启动模拟器。');
-      case 'NeedsTrust': return esc(d.state_text || `${name} ${tr('还没允许 USB 调试：在设备上点「允许」。')}`);
+      // state_text is the shared (iOS) description; the Android daemon says why in state_reason (not allowed yet, or
+      // adb has no permission to use it)
+      case 'NeedsTrust': return esc(d.state_reason || `${name} ${tr('还没允许 USB 调试：在设备上点「允许」。')}`);
       case 'WdaStarting':
         if (d.last_error) return `${esc(name)}${esc(tr('：UiAutomator2 代理启动失败，会自动重试'))}<br><span class="stage-err">${esc(d.last_error)}</span>`;
         return `${esc(name)}${esc(tr('：正在启动 UiAutomator2 代理…'))}`;

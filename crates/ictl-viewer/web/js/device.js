@@ -185,7 +185,7 @@ function renderStatusPanel() {
   ].filter(([,v]) => v);
   $('#nav-facts').hidden = !selected || !facts.length;
   navigatorHTML('#nav-facts', facts.map(row => fact(row)).join(''));
-  const ids = [['ProductType', dev?.model], ['UDID', selected]].filter(([,v]) => v);
+  const ids = [[android ? tr('型号') : 'ProductType', dev?.model], [android ? tr('设备 ID') : 'UDID', selected]].filter(([,v]) => v);
   $('#device-identifiers').hidden = !ids.length;
   navigatorHTML('#nav-ids', ids.map(row => fact(row, true)).join(''));
 
@@ -197,7 +197,8 @@ function renderStatusPanel() {
   const rows = checks.map((c,i) => {
     const issue = i === failAt;
     const busy = issue && (d.state === 'WdaStarting' || d.state === 'Preparing');
-    const hint = issue && (c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
+    // on Android the daemon says why (e.g. adb has no permission to use the device, not only “tap Allow”)
+    const hint = issue && ((android && d.state_reason && esc(d.state_reason)) || c.hint || (busy && s?.route === 'none' ? STARTING_NO_HID : STARTING_HINT[d.state]));
     const label = issue ? (busy ? tr('进行中') : tr('需要处理')) : tr('已完成');
     const sign = issue && c.action === 'sign' && d.signed_in && !android;
     return `<li>${icon(issue ? (busy ? 'loader' : 'info') : 'check', issue ? (busy ? 'spin' : '') : 'check-ok')}

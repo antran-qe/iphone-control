@@ -32,7 +32,8 @@ Object.assign(EN, {
   '用数据线连接 Android 手机，或者启动模拟器。': 'Connect an Android phone with a USB cable, or start an emulator.',
   '还没允许 USB 调试：在设备上点「允许」。': 'hasn’t allowed USB debugging yet: tap “Allow” on the device.',
   '：UiAutomator2 代理启动失败，会自动重试': ': the UiAutomator2 agent failed to start; retrying automatically',
-  '：正在启动 UiAutomator2 代理…': ': starting the UiAutomator2 agent…'
+  '：正在启动 UiAutomator2 代理…': ': starting the UiAutomator2 agent…',
+  '型号': 'Model', '设备 ID': 'Device ID'
 });
 Object.assign(EN, {'版本详情':'Details','复制升级命令':'Copy upgrade command','关闭版本信息':'Close version information','关于与更新':'About & updates','检查更新':'Check for updates','检查中…':'Checking…','发行说明':'Release notes','升级命令':'Upgrade command','已复制':'Copied','请选中命令并手动复制。':'Select the command and copy it manually.'});
 /* 中文原文 → 当前语言 */
