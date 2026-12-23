@@ -17,6 +17,7 @@
 - 守护进程是 Android 的，MCP 服务就对 agent 讲 Android：说明和每个工具的描述都说 Android、包名、`back`、`recents`，iPhone 的文字逐字节不变；iPhone 上的 `back`、`recents` 在发出前就被拒绝。App 按包名或包名的唯一一段找，按显示名找还没有。
 - Android：控制页面有手机或模拟器的实时画面，可以在画面上点击和滑动；页面讲的是 Android：没有 WDA、签名和 Apple ID，操作通道写代理（UiAutomator2），屏幕尺寸按 dp 取整。画面是 UiAutomator2 代理自带的 MJPEG，最多约 10 帧/秒（Pixel 8a 上约 6 帧）、半分辨率；开着它不会拖慢工具调用。要更流畅的视频得等 scrcpy。
 - Android：`iphone-control setup` 发现安装里没有代理（agent）的两个 APK 文件时，可以替你从 GitHub 下载，哈希（SHA-256）对上才保留；`U2_SERVER_APK`、`U2_TEST_APK` 指定的路径不会被下载覆盖。
+- Android：发布的压缩包、`.deb` 和 Homebrew formula 自带代理（agent）的两个官方 APK 文件（原样、不重新签名，附 LICENSE），`install.sh` 把它们装到 `<prefix>/share/iphone-control/android-agent/`，正常安装后 `setup` 不用再下载。
 
 ## [0.5.1] - 2026-12-12
 

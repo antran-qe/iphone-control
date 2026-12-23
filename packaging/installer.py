@@ -91,6 +91,17 @@ def verify_manifest(directory, manifest, sig, repo, keys, version, target, asset
     return data
 
 
+# The Android agent's files sit flat beside the executable in the archive; they are installed under the names the daemon
+# looks for (crates/ictl-android-daemon/src/config.rs). NOTICE is shipped only when the upstream repo has one.
+AGENT_FILES = {"uiautomator2-server.apk": "server.apk", "uiautomator2-server-test.apk": "test.apk",
+               "uiautomator2-server-LICENSE": "LICENSE", "uiautomator2-server-NOTICE": "NOTICE"}
+AGENT_REQUIRED = {"server.apk", "test.apk", "LICENSE"}
+
+
+def agent_dir(binary):
+    return binary.parent.parent / "share/iphone-control/android-agent"
+
+
 def extract(archive, directory, name):
     # Bound inflated bytes including tar headers before letting the tar parser read metadata.
     raw = directory / "archive.tar"
@@ -106,13 +117,55 @@ def extract(archive, directory, name):
                     or leaf in seen or len(seen) >= 64):
                 raise ValueError("invalid entry in release archive")
             seen.add(leaf)
-            if leaf in ("iphone-control", "env.example"):
-                with tar.extractfile(item) as src, (directory / leaf).open("xb") as out:
+            if leaf in ("iphone-control", "env.example") or leaf in AGENT_FILES:
+                target = directory / leaf if leaf not in AGENT_FILES else directory / "android-agent" / AGENT_FILES[leaf]
+                target.parent.mkdir(exist_ok=True)
+                with tar.extractfile(item) as src, target.open("xb") as out:
                     if copy_limited(src, out, item.size) != item.size:
                         raise ValueError("truncated release archive")
+    found = {p.name for p in (directory / "android-agent").iterdir()} if (directory / "android-agent").is_dir() else set()
+    if found and not AGENT_REQUIRED <= found:
+        raise ValueError("incomplete Android agent in release archive")
     binary = directory / "iphone-control"
     binary.chmod(0o755)
     return binary
+
+
+def install_agent(source, binary):
+    """Put the extracted agent directory at <prefix>/share/iphone-control/android-agent, replacing an older one in one
+    rename. A release without the agent leaves the prefix alone."""
+    if not source.is_dir():
+        return
+    final = agent_dir(binary)
+    if final.is_symlink() or final.parent.is_symlink():
+        raise ValueError("the Android agent directory is a symlink")
+    final.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=".android-agent-", dir=final.parent))
+    old = staged.with_name(staged.name + ".old")
+    try:
+        for item in source.iterdir():
+            shutil.copyfile(item, staged / item.name)
+            (staged / item.name).chmod(0o644)
+        staged.chmod(0o755)
+        if final.exists():
+            os.rename(final, old)
+        os.rename(staged, final)
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def remove_agent(binary):
+    final = agent_dir(binary)
+    if final.is_symlink():
+        final.unlink()
+    elif final.is_dir():
+        shutil.rmtree(final)
+    for parent in (final.parent, final.parent.parent):  # only when nothing else is in them
+        try:
+            parent.rmdir()
+        except OSError:
+            break
 
 
 def candidate(directory, target, requested):
@@ -414,6 +467,7 @@ def uninstall(binary, config, receipt, data):
             if kind == "systemd":
                 subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         remove_update_state(binary)
+        remove_agent(binary)
         binary.unlink()
         receipt.unlink()
     print("Removed iphone-control. Your configuration and device data are preserved.")
@@ -441,6 +495,7 @@ def bootstrap(binary, config, receipt, data, target, requested, no_service):
         sha = digest(source)
         if data and (version != data["version"] or sha != data["sha256"]):
             raise ValueError("manual installation: close clients and uninstall the old version before reinstalling")
+        install_agent(directory / "android-agent", binary)
         if not data:
             os.link(source, binary)  # same filesystem; never clobber an existing executable
         new = dict(schema=1, publisher=PUBLISHER, target=target, binary_path=str(binary),

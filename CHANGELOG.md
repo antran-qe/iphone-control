@@ -17,6 +17,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - The MCP server tells an agent about Android when its daemon is an Android one: the instructions and every tool description say Android, package ids, `back` and `recents`, and iPhone text is unchanged byte for byte. `back` and `recents` are refused up front on an iPhone. Apps are named by package id or a unique part of one; lookup by display name is not there yet.
 - Android: the control page shows a live picture of the phone or emulator and takes taps and swipes on it, and speaks of Android: no WDA, signing or Apple ID, the agent (UiAutomator2) as the route and the screen in whole dp. The picture is the UiAutomator2 agent's own MJPEG, up to about 10 frames a second at half resolution (about 6 on a Pixel 8a); it doesn't hold up the tools while it is open. Smooth video has to wait for scrcpy.
 - Android: `iphone-control setup` offers to download the agent's two APK files from GitHub when no install has them, and keeps them only after their SHA-256 checks out; paths you set with `U2_SERVER_APK` / `U2_TEST_APK` are never downloaded over.
+- Android: release archives, the `.deb` and the Homebrew formula carry the agent's two official APK files (unmodified, with their LICENSE), and `install.sh` puts them in `<prefix>/share/iphone-control/android-agent/`, so `setup` has nothing to download after a normal install.
 
 ## [0.5.1] - 2026-12-12
 

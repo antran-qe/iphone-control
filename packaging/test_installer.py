@@ -67,7 +67,7 @@ class InstallerTest(unittest.TestCase):
         self.make_archive()
         self.sign()
 
-    def make_archive(self, bad=""):
+    def make_archive(self, bad="", agent=False):
         with tarfile.open(self.archive, "w:gz") as tar:
             exe = (b'#!/bin/sh\nif [ "$1" = --version ]; then echo iphone-control 0.2.1; exit; fi\n'
                    b'echo "$*" >> "$INSTALL_LOG"\n'
@@ -82,7 +82,11 @@ class InstallerTest(unittest.TestCase):
                    b'  fi\n'
                    b'  printf \'{"availability":"%s","install_method":"managed","guidance":"checked"}\\n\' '
                    b'"${FIXTURE_AVAILABILITY:-available}"\nfi\n')
-            for leaf, contents in [("iphone-control", exe), ("env.example", b"# Example\n")]:
+            files = [("iphone-control", exe), ("env.example", b"# Example\n")]
+            if agent:  # flat, like the release workflow packs them
+                files += [("uiautomator2-server.apk", b"server apk bytes"), ("uiautomator2-server-test.apk", b"test apk bytes"),
+                          ("uiautomator2-server-LICENSE", b"Apache License\n")]
+            for leaf, contents in files:
                 entry = tarfile.TarInfo(f"{self.name}/{leaf}")
                 entry.size = len(contents)
                 tar.addfile(entry, io.BytesIO(contents))
@@ -134,6 +138,44 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(self.receipt.exists())
         self.assertTrue((self.config / "env.example").exists())
         self.assertIn("update policy manual", self.log.read_text())
+
+    def test_install_places_the_android_agent(self):
+        self.make_archive(agent=True)
+        self.sign()
+        agent = self.prefix / "share/iphone-control/android-agent"
+        self.install("--no-service")
+        self.assertEqual({p.name for p in agent.iterdir()}, {"server.apk", "test.apk", "LICENSE"})
+        self.assertEqual((agent / "server.apk").read_bytes(), b"server apk bytes")
+        self.assertEqual((agent / "test.apk").read_bytes(), b"test apk bytes")
+        self.assertEqual((agent / "LICENSE").read_bytes(), b"Apache License\n")
+        self.assertEqual([p.name for p in agent.parent.iterdir()], ["android-agent"], "no staging leftovers")
+        # a reinstall replaces the directory, dropping what is not in the new archive
+        (agent / "stale").write_text("old")
+        self.install("--no-service")
+        self.assertEqual({p.name for p in agent.iterdir()}, {"server.apk", "test.apk", "LICENSE"})
+        self.install("--uninstall")
+        self.assertFalse(agent.exists())
+        self.assertFalse(self.binary.exists())
+
+    def test_archive_without_agent_still_installs(self):
+        # releases from before the agent was packed carry no such files
+        self.install("--no-service")
+        self.assertTrue(self.binary.is_file())
+        self.assertFalse((self.prefix / "share/iphone-control/android-agent").exists())
+        self.install("--uninstall")
+        self.assertFalse(self.binary.exists())
+
+    def test_incomplete_agent_in_archive_is_refused(self):
+        self.make_archive(agent=True)
+        raw = installer.gzip.open(self.archive).read()
+        with tarfile.open(fileobj=io.BytesIO(raw)) as src, tarfile.open(self.archive, "w:gz") as out:
+            for item in src:
+                if not item.name.endswith("uiautomator2-server-test.apk"):
+                    out.addfile(item, src.extractfile(item) if item.isreg() else None)
+        self.sign()
+        with self.assertRaisesRegex(ValueError, "incomplete Android agent"):
+            self.install("--no-service")
+        self.assertFalse(self.binary.exists())
 
     def test_service_arguments_are_literal(self):
         binary = self.root / 'custom $(name) " & % path' / "iphone-control"

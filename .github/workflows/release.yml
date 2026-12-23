@@ -58,6 +58,8 @@ jobs:
           cp target/release/iphone-control LICENSE THIRD_PARTY.md README.md README.zh-CN.md CHANGELOG.md CHANGELOG.zh-CN.md "dist/$name/"
           cp packaging/env.example "dist/$name/env.example"
           cp THIRD_PARTY_LICENSES.html "dist/$name/"
+          # the Android agent's official APKs, unmodified and flat beside the binary (hash-checked against agent.rs)
+          python3 packaging/android_agent.py fetch "dist/$name"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
       # Debian/Ubuntu package (metadata in apps/iphone-control/Cargo.toml): the binary, a systemd user service,
@@ -67,6 +69,7 @@ jobs:
           tool: cargo-deb
       - name: Debian package
         run: |
+          python3 packaging/android_agent.py fetch target/android-agent
           deb="iphone-control_${GITHUB_REF_NAME#v}_${{ matrix.debarch }}.deb"
           cargo deb -p iphone-control --no-build --output "dist/$deb"
           (cd dist && sha256sum "$deb" > "$deb.sha256")
@@ -185,6 +188,8 @@ jobs:
           cp target/${{ matrix.target }}/release/iphone-control LICENSE THIRD_PARTY.md README.md README.zh-CN.md CHANGELOG.md CHANGELOG.zh-CN.md "dist/$name/"
           cp packaging/env.example "dist/$name/env.example"
           cp THIRD_PARTY_LICENSES.html "dist/$name/"
+          # the Android agent's official APKs, unmodified and flat beside the binary (hash-checked against agent.rs)
+          python3 packaging/android_agent.py fetch "dist/$name"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@v7
