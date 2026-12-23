@@ -10,6 +10,7 @@ pub mod core;
 mod dev;
 pub mod devices;
 mod dispatch;
+mod doctor;
 #[cfg(test)]
 mod fake_adb;
 pub mod lease;

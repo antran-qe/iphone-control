@@ -1,0 +1,307 @@
+//! The Android doctor report, over facts made by hand, in both languages
+
+use std::path::PathBuf;
+
+use ictl_android::adb::{Endpoint, EndpointState};
+use ictl_android::agent::AGENT_VERSION;
+use ictl_android::oem::{self, OemProfile};
+use ictl_l10n::{Lang, with_lang};
+
+use super::*;
+
+fn profile(name: &str) -> &'static OemProfile {
+    oem::profiles().iter().find(|p| p.name == name).expect("profile")
+}
+
+fn apks(source: ApkSource) -> ApkFacts {
+    ApkFacts {
+        source,
+        server: Ok(()),
+        test: Ok(()),
+        paths: (PathBuf::from("/data/android-agent/v1/server.apk"), PathBuf::from("/data/android-agent/v1/test.apk")),
+    }
+}
+
+fn host() -> HostFacts {
+    HostFacts { adb: Ok(Found::default()), apks: apks(ApkSource::DataDir) }
+}
+
+fn device() -> DeviceFacts {
+    DeviceFacts {
+        label: "Pixel 8a · Android 16".into(),
+        emulator_avd: None,
+        oem: profile("google"),
+        agent_state: AgentFacts::Ready,
+        installed_version: Ok(Some(AGENT_VERSION.into())),
+        stay_on: Ok("3".into()),
+        adb_auth_timeout: Ok("0".into()),
+        passcode_seen: false,
+    }
+}
+
+fn endpoint(serial: &str, state: EndpointState) -> Endpoint {
+    Endpoint { serial: serial.into(), state, transport_id: Some(1), model: None, usb: true }
+}
+
+fn host_with_unusable(state: EndpointState) -> HostFacts {
+    let found = Found { unusable: vec![endpoint("R5CT123", state)], ..Found::default() };
+    HostFacts { adb: Ok(found), apks: apks(ApkSource::DataDir) }
+}
+
+/// The report in each language: `(zh, en)`
+fn both(host: &HostFacts, device: Option<&DeviceFacts>) -> [(Lang, String); 2] {
+    [Lang::En, Lang::Zh].map(|l| (l, with_lang(l, || report(host, device))))
+}
+
+#[track_caller]
+fn has(text: &str, lang: Lang, needle: &str) {
+    assert!(text.contains(needle), "{lang:?}: missing {needle:?} in\n{text}");
+}
+
+#[test]
+fn adb_server_down_says_how_to_start_it() {
+    let h = HostFacts { adb: Err("connection refused".into()), apks: apks(ApkSource::DataDir) };
+    for (lang, text) in both(&h, None) {
+        has(&text, lang, "❌");
+        has(&text, lang, "connection refused");
+        has(&text, lang, "\n     → ");
+        has(&text, lang, "adb start-server");
+        has(&text, lang, "brew install --cask android-platform-tools");
+        has(&text, lang, "apt install adb");
+        assert!(!text.contains("== Device settings") && !text.contains("== 设备设置"), "{lang:?}\n{text}");
+    }
+}
+
+#[test]
+fn no_device_says_to_turn_on_usb_debugging() {
+    for (lang, text) in both(&host(), None) {
+        has(&text, lang, "❌");
+        has(&text, lang, if lang == Lang::En { "USB debugging" } else { "USB 调试" });
+        has(&text, lang, "\n     → ");
+    }
+}
+
+#[test]
+fn unauthorized_offline_and_no_permissions_each_have_their_hint() {
+    let cases = [
+        (EndpointState::Unauthorized, "Allow", "允许"),
+        (EndpointState::Offline, "adb kill-server", "adb kill-server"),
+        (EndpointState::NoPermissions("see udev".into()), "udev", "udev"),
+        (EndpointState::Other("recovery".into()), "recovery", "recovery"),
+    ];
+    for (state, en, zh) in cases {
+        let h = host_with_unusable(state.clone());
+        for (lang, text) in both(&h, None) {
+            has(&text, lang, "R5CT123");
+            has(&text, lang, "\n     → ");
+            has(&text, lang, if lang == Lang::En { en } else { zh });
+        }
+    }
+}
+
+#[test]
+fn emulator_shows_its_avd_name() {
+    let d = DeviceFacts { emulator_avd: Some("Pixel_9a".into()), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        has(&text, lang, "Pixel_9a");
+        has(&text, lang, "ℹ️");
+    }
+}
+
+#[test]
+fn apks_missing_say_run_setup() {
+    let mut a = apks(ApkSource::Missing);
+    a.server = Err("sha256 is aaa, expected bbb".into());
+    a.test = Err("No such file".into());
+    let h = HostFacts { adb: Ok(Found::default()), apks: a };
+    for (lang, text) in both(&h, None) {
+        has(&text, lang, "❌");
+        has(&text, lang, "→ ");
+        has(&text, lang, "iphone-control setup");
+        // verify_apk's own text, so a read error doesn't look like "missing"
+        has(&text, lang, "sha256 is aaa, expected bbb");
+        has(&text, lang, "No such file");
+    }
+    let h = HostFacts { adb: Ok(Found::default()), apks: apks(ApkSource::Bundled(PathBuf::from("/opt/ictl/share"))) };
+    for (lang, text) in both(&h, None) {
+        has(&text, lang, "✅");
+        has(&text, lang, "/opt/ictl/share");
+    }
+    let h = HostFacts { adb: Ok(Found::default()), apks: apks(ApkSource::DataDir) };
+    for (lang, text) in both(&h, None) {
+        has(&text, lang, "/data/android-agent/v1");
+    }
+}
+
+#[test]
+fn a_wrong_env_apk_says_to_fix_the_variable_not_to_run_setup() {
+    let mut a = apks(ApkSource::Env);
+    a.test = Err("Permission denied".into());
+    let h = HostFacts { adb: Ok(Found::default()), apks: a };
+    for (lang, text) in both(&h, None) {
+        has(&text, lang, "❌");
+        has(&text, lang, "U2_TEST_APK");
+        has(&text, lang, "Permission denied");
+        assert!(!text.contains("iphone-control setup"), "{lang:?}\n{text}");
+    }
+    let h = HostFacts { adb: Ok(Found::default()), apks: apks(ApkSource::Env) };
+    for (lang, text) in both(&h, None) {
+        has(&text, lang, "✅");
+        has(&text, lang, "U2_SERVER_APK");
+    }
+}
+
+#[test]
+fn agent_wrong_version_and_starting_with_error() {
+    let d = DeviceFacts { installed_version: Ok(Some("9.0.0".into())), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        has(&text, lang, "⚠️");
+        has(&text, lang, "9.0.0");
+        has(&text, lang, "10.6.6");
+    }
+    let d = DeviceFacts { agent_state: AgentFacts::Starting { last_error: Some("boom".into()) }, ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        has(&text, lang, "❌");
+        has(&text, lang, "boom");
+    }
+    let d =
+        DeviceFacts { installed_version: Ok(None), agent_state: AgentFacts::Starting { last_error: None }, ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        assert!(!text.contains('❌') && !text.contains("⚠️"), "{lang:?}\n{text}");
+    }
+}
+
+#[test]
+fn stay_awake_off_is_a_warning_and_nothing_is_changed() {
+    let d = DeviceFacts { stay_on: Ok("0".into()), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        has(&text, lang, "⚠️");
+        has(&text, lang, if lang == Lang::En { "Developer options > Stay awake" } else { "开发者选项 > 保持唤醒" });
+        // doctor reads only: it never says it changes or will change a setting
+        for said in ["will turn", "will enable", "will change", "已为你", "已自动", "会自动打开", "will be turned on"]
+        {
+            assert!(!text.contains(said), "{lang:?}: {said:?} in\n{text}");
+        }
+    }
+    let ok = device();
+    for (lang, text) in both(&host(), Some(&ok)) {
+        assert!(!text.contains("⚠️"), "{lang:?}\n{text}");
+    }
+}
+
+#[test]
+fn adb_auth_timeout_zero_is_fine_and_other_values_say_where_to_turn_it_off() {
+    let ok = device();
+    for (lang, text) in both(&host(), Some(&ok)) {
+        has(&text, lang, if lang == Lang::En { "never expires" } else { "不会过期" });
+    }
+    let d = DeviceFacts { adb_auth_timeout: Ok("604800000".into()), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        has(&text, lang, "ℹ️");
+        has(&text, lang, "Disable adb authorization timeout");
+    }
+}
+
+#[test]
+fn passcode_seen_mentions_auto_unlock_later() {
+    let d = DeviceFacts { passcode_seen: true, ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        let line = text
+            .lines()
+            .find(|l| l.contains(if lang == Lang::En { "passcode" } else { "密码" }))
+            .expect("a passcode line");
+        assert!(line.starts_with("ℹ️ "), "{lang:?}: {line}");
+        has(line, lang, if lang == Lang::En { "later" } else { "之后" });
+    }
+    for (lang, text) in both(&host(), Some(&device())) {
+        assert!(!text.contains(if lang == Lang::En { "passcode" } else { "密码" }), "{lang:?}\n{text}");
+    }
+}
+
+#[test]
+fn samsung_profile_lists_its_checks_as_unverified() {
+    let samsung = profile("samsung");
+    let d = DeviceFacts { oem: samsung, ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        has(&text, lang, if lang == Lang::En { "== Samsung (maker)" } else { "== Samsung（品牌）" });
+        for c in &samsung.doctor {
+            let (title, hint) = if lang == Lang::En { (&c.title_en, &c.hint_en) } else { (&c.title_zh, &c.hint_zh) };
+            has(&text, lang, title);
+            has(&text, lang, hint);
+        }
+        assert_eq!(samsung.doctor.len(), 2);
+        has(
+            &text,
+            lang,
+            if lang == Lang::En { "not verified on a device of this maker" } else { "未在该品牌真机上验证" },
+        );
+    }
+    for name in ["generic", "google"] {
+        let d = DeviceFacts { oem: profile(name), ..device() };
+        for (lang, text) in both(&host(), Some(&d)) {
+            assert!(!text.contains("(maker)") && !text.contains("（品牌）"), "{name} {lang:?}\n{text}");
+        }
+    }
+    // a maker with no checks of its own but not verified still says so
+    let d = DeviceFacts { oem: profile("vivo"), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        has(
+            &text,
+            lang,
+            if lang == Lang::En { "not verified on a device of this maker" } else { "未在该品牌真机上验证" },
+        );
+    }
+}
+
+#[test]
+fn a_fact_that_could_not_be_read_is_a_warning_for_that_line_only() {
+    let d = DeviceFacts { stay_on: Err("timeout".into()), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        let warned: Vec<_> = text.lines().filter(|l| l.starts_with("⚠️ ")).collect();
+        assert_eq!(warned.len(), 1, "{lang:?}\n{text}");
+        has(warned[0], lang, "timeout");
+        for group in ["== adb", "== Android agent"] {
+            has(&text, lang, group);
+        }
+        has(&text, lang, if lang == Lang::En { "== Device settings" } else { "== 设备设置" });
+        has(&text, lang, if lang == Lang::En { "== Device" } else { "== 设备" });
+    }
+}
+
+#[test]
+fn every_line_uses_the_ios_markers() {
+    let broken = HostFacts { adb: Err("refused".into()), apks: apks(ApkSource::Missing) };
+    let unauthorized = host_with_unusable(EndpointState::NoPermissions("x".into()));
+    let d_all = DeviceFacts {
+        emulator_avd: Some("Pixel_9a".into()),
+        oem: profile("samsung"),
+        agent_state: AgentFacts::Starting { last_error: Some("boom".into()) },
+        installed_version: Ok(Some("9.0.0".into())),
+        stay_on: Ok("0".into()),
+        adb_auth_timeout: Err("x".into()),
+        passcode_seen: true,
+        ..device()
+    };
+    let cases = [(&broken, None), (&unauthorized, None), (&host(), Some(&device())), (&host(), Some(&d_all))];
+    for (h, d) in cases {
+        for (lang, text) in both(h, d) {
+            for line in text.lines().filter(|l| !l.is_empty()) {
+                let ok = line.starts_with("== ")
+                    || ["✅ ", "⚠️ ", "❌ ", "ℹ️ "].iter().any(|m| line.starts_with(m))
+                    || line.starts_with("     → ");
+                assert!(ok, "{lang:?}: {line:?}");
+            }
+            // the groups come in this order
+            let heads: Vec<&str> = text.lines().filter(|l| l.starts_with("== ")).collect();
+            assert!(heads.len() >= 3, "{heads:?}");
+        }
+    }
+}
+
+#[test]
+fn groups_come_in_the_documented_order() {
+    let d = DeviceFacts { oem: profile("samsung"), ..device() };
+    let text = with_lang(Lang::En, || report(&host(), Some(&d)));
+    let heads: Vec<&str> = text.lines().filter(|l| l.starts_with("== ")).collect();
+    assert_eq!(heads, ["== adb", "== Device", "== Android agent", "== Device settings", "== Samsung (maker)"]);
+}

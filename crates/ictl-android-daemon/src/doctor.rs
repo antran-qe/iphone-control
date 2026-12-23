@@ -1,0 +1,337 @@
+//! `iphone-control doctor` for an Android phone: what is found, said the way the iOS daemon says it
+//! (`ictl-daemon/src/doctor.rs`): a `== group` line, then one item per line led by `✅ ` / `⚠️ ` / `❌ ` / `ℹ️ `, and
+//! under a problem a hint line `     → `.
+//!
+//! [`report`] is a pure function over facts already gathered (adb, the APKs, the device's settings), so it can be
+//! tested without a device. It only reads: no hint says that doctor changes a setting; each says where the user does.
+
+// Task 5 gathers the facts and calls `report`; until then only the tests use these
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::path::{Path, PathBuf};
+
+use ictl_android::adb::EndpointState;
+use ictl_android::agent::AGENT_VERSION;
+use ictl_android::oem::OemProfile;
+use ictl_l10n::{tr, trf};
+
+use crate::config::ApkSource;
+use crate::devices::Found;
+
+/// What is true of the host, whether or not a phone is there
+pub(crate) struct HostFacts {
+    /// What adb reaches, or why it can't be asked
+    pub adb: Result<Found, String>,
+    pub apks: ApkFacts,
+}
+
+/// The agent's APKs on the host
+pub(crate) struct ApkFacts {
+    pub source: ApkSource,
+    /// `verify_apk`'s own error for the server APK (it names the hash found and the one expected, or the read error)
+    pub server: Result<(), String>,
+    /// The same for the test APK
+    pub test: Result<(), String>,
+    /// (server, test)
+    pub paths: (PathBuf, PathBuf),
+}
+
+/// What is true of the device being controlled
+pub(crate) struct DeviceFacts {
+    /// How the device is named to the user (model and Android version)
+    pub label: String,
+    /// The AVD's name, for an emulator
+    pub emulator_avd: Option<String>,
+    pub oem: &'static OemProfile,
+    pub agent_state: AgentFacts,
+    /// The agent's version on the device: `Ok(None)` when it is not installed
+    pub installed_version: Result<Option<String>, String>,
+    /// `settings get global stay_on_while_plugged_in`
+    pub stay_on: Result<String, String>,
+    /// `settings get global adb_allowed_connection_time`, milliseconds
+    pub adb_auth_timeout: Result<String, String>,
+    /// A tool was refused at a lock screen with a passcode
+    pub passcode_seen: bool,
+}
+
+pub(crate) enum AgentFacts {
+    Ready,
+    Starting { last_error: Option<String> },
+}
+
+/// A hint under an item
+fn hinted(item: impl std::fmt::Display, hint: &str) -> String {
+    format!("{item}\n     → {hint}")
+}
+
+/// The report, one line (or an item and its hint) per element, groups in the order adb, device, agent, settings, maker
+pub(crate) fn report(host: &HostFacts, device: Option<&DeviceFacts>) -> String {
+    let mut out: Vec<String> = Vec::new();
+    out.push("== adb".into());
+    let found = adb_group(&host.adb, &mut out);
+    out.push(tr!("== 设备", "== Device").into());
+    match (device, found) {
+        (Some(d), _) => device_group(d, &mut out),
+        (None, Some(found)) => no_device_group(found, &mut out),
+        (None, None) => {
+            out.push(tr!("ℹ️ adb 不可用，没法查看设备", "ℹ️ adb isn't available, so no device can be looked at").into())
+        }
+    }
+    out.push("== Android agent".into());
+    apk_lines(&host.apks, &mut out);
+    if let Some(d) = device {
+        agent_lines(d, &mut out);
+        out.push(tr!("== 设备设置", "== Device settings").into());
+        settings_lines(d, &mut out);
+        maker_group(d.oem, &mut out);
+    }
+    out.join("\n")
+}
+
+/// The adb lines; the devices adb reaches when it answered
+fn adb_group<'a>(adb: &'a Result<Found, String>, out: &mut Vec<String>) -> Option<&'a Found> {
+    match adb {
+        Ok(found) => {
+            out.push(tr!("✅ adb 服务在运行", "✅ The adb server is running").into());
+            for w in &found.warnings {
+                out.push(format!("⚠️ {w}"));
+            }
+            Some(found)
+        }
+        Err(e) => {
+            out.push(hinted(
+                trf!("❌ 连不上 adb：{e}", "❌ Can't reach adb: {e}"),
+                tr!(
+                    "先运行 adb start-server；没有安装的话：macOS 用 brew install --cask android-platform-tools，Debian/Ubuntu 用 sudo apt install adb",
+                    "run adb start-server; if adb isn't installed: on macOS brew install --cask android-platform-tools, on Debian/Ubuntu sudo apt install adb"
+                ),
+            ));
+            None
+        }
+    }
+}
+
+/// Nothing is being controlled: what adb lists and why it can't be used, or that it lists nothing
+fn no_device_group(found: &Found, out: &mut Vec<String>) {
+    for ep in &found.unusable {
+        let serial = &ep.serial;
+        out.push(match &ep.state {
+            EndpointState::Unauthorized => hinted(
+                trf!("❌ {serial} 还没有授权这台电脑", "❌ {serial} hasn't authorized this computer"),
+                tr!(
+                    "解锁手机，在“允许 USB 调试吗？”的弹窗里点允许（可勾选“一律允许”）；没有弹窗就拔掉数据线重新插上",
+                    "unlock the phone and tap Allow on the \"Allow USB debugging?\" dialog (you can tick Always allow); if no dialog shows, unplug the cable and plug it in again"
+                ),
+            ),
+            EndpointState::Offline => hinted(
+                trf!("❌ {serial} 离线", "❌ {serial} is offline"),
+                tr!(
+                    "重新插拔数据线；仍然离线就运行 adb kill-server 再 adb start-server",
+                    "unplug and replug the cable; if it stays offline, run adb kill-server and then adb start-server"
+                ),
+            ),
+            EndpointState::NoPermissions(why) => hinted(
+                trf!("❌ {serial} 没有权限访问：{why}", "❌ No permission to access {serial}: {why}"),
+                tr!(
+                    "Linux 上要给这个 USB 设备配 udev 规则（装 android-sdk-platform-tools-common，或为它的厂商 ID 写一条规则），然后重新插拔",
+                    "on Linux this USB device needs a udev rule (install android-sdk-platform-tools-common, or write a rule for its vendor id), then replug it"
+                ),
+            ),
+            EndpointState::Other(state) => hinted(
+                trf!("⚠️ {serial} 处于「{state}」状态，用不了", "⚠️ {serial} is in state \"{state}\" and can't be used"),
+                tr!("让手机正常开机进入系统", "boot the phone normally into Android"),
+            ),
+            // listed as unusable yet usable: nothing to explain
+            EndpointState::Device => format!("ℹ️ {serial}"),
+        });
+    }
+    if found.unusable.is_empty() && found.devices.is_empty() {
+        out.push(hinted(
+            tr!("❌ adb 没找到手机", "❌ adb found no phone"),
+            tr!(
+                "在手机“设置 > 关于手机”里连点版本号 7 次打开开发者选项，再打开“USB 调试”，插上数据线并在手机上点允许；或者启动一个模拟器",
+                "on the phone, tap Build number 7 times in Settings > About phone to get Developer options, turn on USB debugging, plug in the cable and tap Allow on the phone; or start an emulator"
+            ),
+        ));
+    } else if !found.devices.is_empty() {
+        let n = found.devices.len();
+        out.push(trf!(
+            "ℹ️ adb 看到 {n} 台可用的设备，但此刻没有在控制其中任何一台",
+            "ℹ️ adb sees {n} usable device(s), but none is being controlled right now"
+        ));
+    }
+}
+
+fn device_group(d: &DeviceFacts, out: &mut Vec<String>) {
+    let label = &d.label;
+    out.push(format!("✅ {label}"));
+    if let Some(avd) = &d.emulator_avd {
+        out.push(trf!("ℹ️ 这是模拟器（AVD：{avd}）", "ℹ️ This is an emulator (AVD: {avd})"));
+    }
+    if d.passcode_seen {
+        out.push(
+            tr!(
+                "ℹ️ 手机设了锁屏密码：现在没法自动解锁，需要你先手动解锁；之后会支持用密码自动解锁",
+                "ℹ️ The phone has a lock-screen passcode: it can't be unlocked automatically yet, so unlock it by hand first; unlocking with the passcode is planned for later"
+            )
+            .into(),
+        );
+    }
+}
+
+fn dir_of(path: &Path) -> String {
+    path.parent().unwrap_or(path).display().to_string()
+}
+
+/// The two APKs: where they were found, or what is wrong with them and who is to fix it
+fn apk_lines(apks: &ApkFacts, out: &mut Vec<String>) {
+    let errors: Vec<String> = [("server", &apks.server), ("test", &apks.test)]
+        .into_iter()
+        .filter_map(|(which, r)| r.as_ref().err().map(|e| format!("{which}: {e}")))
+        .collect();
+    let why = errors.join("; ");
+    let setup = tr!(
+        "运行 iphone-control setup 下载代理 APK（iphone-control update 之后版本变了，也要再运行一次）",
+        "run iphone-control setup to download the agent APKs (also after iphone-control update, which changes their version)"
+    );
+    out.push(match (&apks.source, errors.is_empty()) {
+        (ApkSource::Missing, _) => hinted(
+            if errors.is_empty() {
+                trf!(
+                    "❌ 找不到与 {AGENT_VERSION} 版匹配的代理 APK",
+                    "❌ No agent APKs matching version {AGENT_VERSION} found"
+                )
+            } else {
+                trf!(
+                    "❌ 找不到与 {AGENT_VERSION} 版匹配的代理 APK（{why}）",
+                    "❌ No agent APKs matching version {AGENT_VERSION} found ({why})"
+                )
+            },
+            setup,
+        ),
+        // setup never downloads over what the user named: the fix is theirs
+        (ApkSource::Env, false) => hinted(
+            trf!(
+                "❌ U2_SERVER_APK / U2_TEST_APK 指向的文件不能用（{why}）",
+                "❌ The files U2_SERVER_APK / U2_TEST_APK point to can't be used ({why})"
+            ),
+            tr!(
+                "改正这两个环境变量，或换成正确的文件；setup 不会覆盖你指定的文件",
+                "fix the two variables or the files they name; setup won't download over files you chose"
+            ),
+        ),
+        (ApkSource::Env, true) => tr!(
+            "✅ 代理 APK 来自 U2_SERVER_APK / U2_TEST_APK",
+            "✅ The agent APKs come from U2_SERVER_APK / U2_TEST_APK"
+        )
+        .into(),
+        (_, false) => hinted(trf!("❌ 代理 APK 不能用（{why}）", "❌ The agent APKs can't be used ({why})"), setup),
+        (ApkSource::DataDir, true) => {
+            let dir = dir_of(&apks.paths.0);
+            trf!("✅ 代理 APK 在 {dir}（{AGENT_VERSION} 版）", "✅ Agent APKs in {dir} (version {AGENT_VERSION})")
+        }
+        (ApkSource::Bundled(dir), true) => {
+            let dir = dir.display();
+            trf!(
+                "✅ 代理 APK 随安装包放在 {dir}（{AGENT_VERSION} 版）",
+                "✅ Agent APKs shipped with the install, in {dir} (version {AGENT_VERSION})"
+            )
+        }
+    });
+}
+
+/// The agent on the device: its version, and whether it is up
+fn agent_lines(d: &DeviceFacts, out: &mut Vec<String>) {
+    out.push(match &d.installed_version {
+        Ok(Some(v)) if v == AGENT_VERSION => trf!("✅ 手机上的代理是 {v} 版", "✅ The agent on the phone is version {v}"),
+        Ok(Some(v)) => hinted(
+            trf!(
+                "⚠️ 手机上的代理是 {v} 版，当前需要 {AGENT_VERSION} 版",
+                "⚠️ The agent on the phone is version {v}, but {AGENT_VERSION} is needed"
+            ),
+            tr!(
+                "下次启动代理时会按本机的 APK 重新安装；若装不上，运行 iphone-control setup 后再试",
+                "it is reinstalled from this computer's APKs the next time the agent starts; if that fails, run iphone-control setup and try again"
+            ),
+        ),
+        Ok(None) => tr!(
+            "ℹ️ 手机上还没装代理，第一次使用时会自动安装",
+            "ℹ️ The agent isn't installed on the phone yet; it is installed the first time it is used"
+        )
+        .into(),
+        Err(e) => trf!("⚠️ 读不到手机上的代理版本：{e}", "⚠️ Couldn't read the agent's version on the phone: {e}"),
+    });
+    out.push(match &d.agent_state {
+        AgentFacts::Ready => tr!("✅ 代理在运行，可以控制", "✅ The agent is running and ready").into(),
+        AgentFacts::Starting { last_error: None } => {
+            tr!("ℹ️ 代理正在启动，稍等一下再运行 doctor", "ℹ️ The agent is starting; run doctor again in a moment").into()
+        }
+        AgentFacts::Starting { last_error: Some(e) } => hinted(
+            trf!("❌ 代理没能启动：{e}", "❌ The agent didn't start: {e}"),
+            tr!(
+                "看看手机屏幕上有没有要你点“允许/安装”的弹窗，确认开发者选项里的“USB 调试”（部分品牌还有“USB 调试（安全设置）”）已打开，然后再运行 doctor",
+                "look at the phone's screen for a dialog asking you to allow or install, check that USB debugging (on some makers also \"USB debugging (security settings)\") is on in Developer options, then run doctor again"
+            ),
+        ),
+    });
+}
+
+/// The phone's own settings that matter. doctor only reads them: each hint says where the user changes one
+fn settings_lines(d: &DeviceFacts, out: &mut Vec<String>) {
+    out.push(match &d.stay_on {
+        Ok(v) if v.trim() == "0" => hinted(
+            tr!("⚠️ “保持唤醒”没开：充电时屏幕会熄灭", "⚠️ Stay awake is off: the screen turns off while charging"),
+            tr!(
+                "想让屏幕充电时常亮，请自己在 设置 > 开发者选项 > 保持唤醒状态 里打开",
+                "to keep the screen on while charging, turn it on yourself in Settings > Developer options > Stay awake"
+            ),
+        ),
+        Ok(_) => {
+            tr!("✅ “保持唤醒”已打开（充电时屏幕常亮）", "✅ Stay awake is on (the screen stays on while charging)")
+                .into()
+        }
+        Err(e) => trf!("⚠️ 读不到“保持唤醒”的设置：{e}", "⚠️ Couldn't read the Stay awake setting: {e}"),
+    });
+    out.push(match &d.adb_auth_timeout {
+        Ok(v) if v.trim() == "0" => tr!("✅ adb 授权不会过期", "✅ adb authorization never expires").into(),
+        Ok(_) => hinted(
+            tr!(
+                "ℹ️ adb 授权会过期，过期后要在手机上重新点允许",
+                "ℹ️ adb authorization expires, and then Allow has to be tapped on the phone again"
+            ),
+            tr!(
+                "想不再过期，请自己在 设置 > 开发者选项 里打开“禁用 adb 授权超时”（Disable adb authorization timeout）",
+                "to stop it expiring, turn on \"Disable adb authorization timeout\" yourself in Settings > Developer options"
+            ),
+        ),
+        Err(e) => trf!("⚠️ 读不到 adb 授权超时的设置：{e}", "⚠️ Couldn't read the adb authorization timeout: {e}"),
+    });
+}
+
+/// The maker's own checks, listed as things to look at: nothing here is read from the phone
+fn maker_group(oem: &OemProfile, out: &mut Vec<String>) {
+    if oem.doctor.is_empty() && oem.verified {
+        return;
+    }
+    let mut name = oem.name.clone();
+    if let Some(first) = name.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    out.push(trf!("== {name}（品牌）", "== {name} (maker)"));
+    if !oem.verified {
+        out.push(
+            tr!(
+                "ℹ️ 这个品牌的检查项未在该品牌真机上验证，仅供参考",
+                "ℹ️ This maker's checks are not verified on a device of this maker; take them as pointers"
+            )
+            .into(),
+        );
+    }
+    for c in &oem.doctor {
+        let (title, hint) = if ictl_l10n::is_en() { (&c.title_en, &c.hint_en) } else { (&c.title_zh, &c.hint_zh) };
+        out.push(hinted(trf!("ℹ️ 请自己确认：{title}", "ℹ️ Check for yourself: {title}"), hint));
+    }
+}
+
+#[cfg(test)]
+mod tests;
