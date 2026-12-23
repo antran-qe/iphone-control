@@ -390,18 +390,13 @@ async fn already_set_up(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What is shown under the status once set up: where to go next. Android's points at `status`
-fn closing_hint(platform: Platform) -> &'static str {
-    match platform {
-        Platform::Ios => ictl_l10n::tr!(
-            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure",
-            "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
-        ),
-        Platform::Android => ictl_l10n::tr!(
-            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure",
-            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
-        ),
-    }
+/// What is shown under the status once set up: where to go next. The same on both platforms: troubleshooting is
+/// `doctor` on Android too
+fn closing_hint(_platform: Platform) -> &'static str {
+    ictl_l10n::tr!(
+        "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure",
+        "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
+    )
 }
 
 /// Asks for the language and switches this run to it. Returns whether the file changed
@@ -1063,7 +1058,8 @@ mod tests {
 
     /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no
     /// notification channel to pick and no Bark "iPhone app"; the proxy is for what goes out on Android (the
-    /// program's updates and the agent's APK files, both from GitHub); and the hint once set up points to `status`
+    /// program's updates and the agent's APK files, both from GitHub); and the hint once set up points to `doctor` for
+    /// troubleshooting, as iOS's does
     #[test]
     fn android_setup_text_promises_only_what_android_does() {
         for lang in [Lang::En, Lang::Zh] {
@@ -1072,14 +1068,14 @@ mod tests {
                 let proxy = proxy_reason(Platform::Android);
                 let hint = closing_hint(Platform::Android);
                 for text in [notify, proxy, hint] {
-                    for word in ["Bark", "iPhone", "Android agent", "doctor"] {
+                    for word in ["Bark", "iPhone", "Android agent"] {
                         assert!(!text.contains(word), "{lang:?} {word}: {text}");
                     }
                 }
                 assert!(!proxy.contains("notification") && !proxy.contains("通知"), "{proxy}");
                 assert!(proxy.contains("iphone-control update") && proxy.contains("GitHub"), "{proxy}");
                 assert!(proxy.contains("APK"), "{proxy}");
-                assert!(hint.contains("iphone-control status"), "{hint}");
+                assert!(hint.contains("iphone-control doctor"), "{hint}");
             });
         }
         let en = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::En, || f(Platform::Android));
@@ -1090,7 +1086,7 @@ mod tests {
         );
         assert_eq!(
             en(closing_hint),
-            "Control page: iphone-control viewer · Troubleshoot: iphone-control status · Change settings: iphone-control setup --reconfigure"
+            "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
         );
         let zh = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::Zh, || f(Platform::Android));
         assert_eq!(zh(notify_intro), "  Android 手机还不会推送离线提醒：这一步跳过。");
@@ -1100,7 +1096,7 @@ mod tests {
         );
         assert_eq!(
             zh(closing_hint),
-            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control status · 改设置：iphone-control setup --reconfigure"
+            "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure"
         );
         // nothing to set up again either
         assert!(!reconfigure_items(Platform::Android).iter().any(|(item, _)| *item == Item::Notify));

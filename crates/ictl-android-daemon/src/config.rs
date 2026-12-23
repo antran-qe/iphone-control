@@ -342,6 +342,39 @@ mod tests {
         assert_eq!(apks, data_agent_apks(&tmp.path().join("empty")));
     }
 
+    /// What setup downloaded is used before what the install ships: a newer agent than the install's can be put there
+    #[test]
+    fn the_data_dir_pair_beats_the_bundled_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let bin = tmp.path().join("prefix/bin");
+        write_data_pair(&root, ("server", "test"));
+        write_pair(&bin, BUNDLED_SERVER, BUNDLED_TEST, ("server", "test"));
+        write_pair(&tmp.path().join("prefix").join(SHARE_AGENT_DIR), "server.apk", "test.apk", ("server", "test"));
+        let (apks, source) = find_agent_apks_with(&root, None, None, Some(&bin.join("iphone-control")), HASHES);
+        assert_eq!(source, ApkSource::DataDir);
+        assert_eq!(apks, data_agent_apks(&root));
+    }
+
+    /// Both shipped pairs good: the one beside the binary (a release archive) before the one in `share/`
+    #[test]
+    fn beside_the_binary_beats_share() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("prefix/bin");
+        let share = tmp.path().join("prefix").join(SHARE_AGENT_DIR);
+        write_pair(&bin, BUNDLED_SERVER, BUNDLED_TEST, ("server", "test"));
+        write_pair(&share, "server.apk", "test.apk", ("server", "test"));
+        let exe = bin.join("iphone-control");
+        let (apks, source) = find_agent_apks_with(&tmp.path().join("root"), None, None, Some(&exe), HASHES);
+        assert_eq!(source, ApkSource::Bundled(bin.clone()));
+        assert_eq!(apks, (bin.join(BUNDLED_SERVER), bin.join(BUNDLED_TEST)));
+        // the one beside the binary wrong: `share/`'s
+        write_pair(&bin, BUNDLED_SERVER, BUNDLED_TEST, ("server", "wrong"));
+        let (apks, source) = find_agent_apks_with(&tmp.path().join("root"), None, None, Some(&exe), HASHES);
+        assert_eq!(source, ApkSource::Bundled(share.clone()));
+        assert_eq!(apks, (share.join("server.apk"), share.join("test.apk")));
+    }
+
     #[test]
     fn only_one_file_of_a_pair_is_not_a_pair() {
         let tmp = tempfile::tempdir().unwrap();

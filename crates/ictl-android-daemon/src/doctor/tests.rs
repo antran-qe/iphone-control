@@ -44,7 +44,7 @@ fn endpoint(serial: &str, state: EndpointState) -> Endpoint {
 }
 
 fn host_with_unusable(state: EndpointState) -> HostFacts {
-    let found = Found { unusable: vec![endpoint("R5CT123", state)], ..Found::default() };
+    let found = Found { unusable: vec![endpoint("0A1B2C3D4E5F", state)], ..Found::default() };
     HostFacts { adb: Ok(found), apks: apks(ApkSource::DataDir) }
 }
 
@@ -94,7 +94,7 @@ fn unauthorized_offline_and_no_permissions_each_have_their_hint() {
     for (state, en, zh) in cases {
         let h = host_with_unusable(state.clone());
         for (lang, text) in both(&h, None) {
-            has(&text, lang, "R5CT123");
+            has(&text, lang, "0A1B2C3D4E5F");
             has(&text, lang, "\n     → ");
             has(&text, lang, if lang == Lang::En { en } else { zh });
         }
@@ -103,9 +103,9 @@ fn unauthorized_offline_and_no_permissions_each_have_their_hint() {
 
 #[test]
 fn emulator_shows_its_avd_name() {
-    let d = DeviceFacts { emulator_avd: Some("Pixel_9a".into()), ..device() };
+    let d = DeviceFacts { emulator_avd: Some("ictl-ci".into()), ..device() };
     for (lang, text) in both(&host(), Some(&d)) {
-        has(&text, lang, "Pixel_9a");
+        has(&text, lang, "ictl-ci");
         has(&text, lang, "ℹ️");
     }
 }
@@ -135,6 +135,19 @@ fn apks_missing_say_run_setup() {
     }
 }
 
+/// The source is fixed when the daemon starts: `setup` may have downloaded both files since. With both checking out,
+/// the APKs are fine where they are, and no one is told to run setup
+#[test]
+fn apks_missing_at_start_but_in_place_now_are_fine() {
+    let h = HostFacts { adb: Ok(Found::default()), apks: apks(ApkSource::Missing) };
+    for (lang, text) in both(&h, None) {
+        let line = text.lines().skip_while(|l| *l != "== Android agent").nth(1).expect("an APK line");
+        assert!(line.starts_with("✅ "), "{lang:?}: {line}");
+        has(line, lang, "/data/android-agent/v1");
+        assert!(!text.contains("iphone-control setup"), "{lang:?}\n{text}");
+    }
+}
+
 #[test]
 fn a_wrong_env_apk_says_to_fix_the_variable_not_to_run_setup() {
     let mut a = apks(ApkSource::Env);
@@ -142,14 +155,14 @@ fn a_wrong_env_apk_says_to_fix_the_variable_not_to_run_setup() {
     let h = HostFacts { adb: Ok(Found::default()), apks: a };
     for (lang, text) in both(&h, None) {
         has(&text, lang, "❌");
-        has(&text, lang, "U2_TEST_APK");
+        has(&text, lang, "ICTL_U2_TEST_APK");
         has(&text, lang, "Permission denied");
         assert!(!text.contains("iphone-control setup"), "{lang:?}\n{text}");
     }
     let h = HostFacts { adb: Ok(Found::default()), apks: apks(ApkSource::Env) };
     for (lang, text) in both(&h, None) {
         has(&text, lang, "✅");
-        has(&text, lang, "U2_SERVER_APK");
+        has(&text, lang, "ICTL_U2_SERVER_APK");
     }
 }
 
@@ -214,6 +227,11 @@ fn passcode_seen_mentions_auto_unlock_later() {
             .expect("a passcode line");
         assert!(line.starts_with("ℹ️ "), "{lang:?}: {line}");
         has(line, lang, if lang == Lang::En { "later" } else { "之后" });
+        // a setting of the phone's: in that group, not in the device's
+        let settings = if lang == Lang::En { "== Device settings" } else { "== 设备设置" };
+        let group: Vec<&str> =
+            text.lines().skip_while(|l| *l != settings).skip(1).take_while(|l| !l.starts_with("== ")).collect();
+        assert!(group.contains(&line), "{lang:?}: not under {settings}\n{text}");
     }
     for (lang, text) in both(&host(), Some(&device())) {
         assert!(!text.contains(if lang == Lang::En { "passcode" } else { "密码" }), "{lang:?}\n{text}");
@@ -248,11 +266,30 @@ fn samsung_profile_lists_its_checks_as_unverified() {
             if lang == Lang::En { "not verified on a device of this maker" } else { "未在该品牌真机上验证" },
         );
     }
-    for name in ["generic", "google"] {
-        let d = DeviceFacts { oem: profile(name), ..device() };
-        for (lang, text) in both(&host(), Some(&d)) {
-            assert!(!text.contains("(maker)") && !text.contains("（品牌）"), "{name} {lang:?}\n{text}");
-        }
+    // Google: verified, nothing of its own to check, no group
+    let d = DeviceFacts { oem: profile("google"), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        assert!(!text.contains("(maker)") && !text.contains("（品牌）"), "{lang:?}\n{text}");
+        assert!(!text.lines().any(|l| l == "== Maker" || l == "== 品牌"), "{lang:?}\n{text}");
+    }
+    // a maker with no profile of its own: one line saying the checks are the generic ones
+    let d = DeviceFacts { oem: profile("generic"), ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        let group: Vec<&str> =
+            text.lines().skip_while(|l| *l != if lang == Lang::En { "== Maker" } else { "== 品牌" }).collect();
+        assert_eq!(group.len(), 2, "{lang:?}\n{text}");
+        assert!(group[1].starts_with("ℹ️ "), "{lang:?}: {}", group[1]);
+        has(
+            group[1],
+            lang,
+            if lang == Lang::En {
+                "No maker profile matches this phone"
+            } else {
+                "没有与这台手机的品牌匹配的配置"
+            },
+        );
+        has(group[1], lang, if lang == Lang::En { "generic checks" } else { "通用的检查" });
+        assert!(!text.contains("(maker)") && !text.contains("（品牌）"), "{lang:?}\n{text}");
     }
     // a maker with no checks of its own but not verified still says so
     let d = DeviceFacts { oem: profile("vivo"), ..device() };
@@ -285,7 +322,7 @@ fn every_line_uses_the_ios_markers() {
     let broken = HostFacts { adb: Err("refused".into()), apks: apks(ApkSource::Missing) };
     let unauthorized = host_with_unusable(EndpointState::NoPermissions("x".into()));
     let d_all = DeviceFacts {
-        emulator_avd: Some("Pixel_9a".into()),
+        emulator_avd: Some("ictl-ci".into()),
         oem: profile("samsung"),
         agent_state: AgentFacts::Starting { last_error: Some("boom".into()) },
         installed_version: Ok(Some("9.0.0".into())),
@@ -399,13 +436,58 @@ mod daemon {
 
     #[tokio::test]
     async fn a_setting_that_is_not_a_number_reads_as_unreadable_not_as_on() {
-        // an unset setting prints `null`; a failing command prints nothing
-        let adb = FakeAdb::start(vec![emulator().shell(STAY_ON, "null\n").shell(AUTH_TIME, "")]).await;
+        // a failing command prints nothing, or an error's text on its output
+        let adb = FakeAdb::start(vec![
+            emulator().shell(STAY_ON, "").shell(AUTH_TIME, "Exception occurred while executing 'get'\n"),
+        ])
+        .await;
         let r = rig_on(Some(adb.adb()), Some(crate::dispatch::tests::device()), DeviceState::Ready).await;
         let said = text(r.call(Request::Doctor, CallCtx::default()).await);
         assert!(said.contains("⚠️ Couldn't read the Stay awake setting"), "{said}");
         assert!(said.contains("⚠️ Couldn't read the adb authorization timeout"), "{said}");
         assert!(!said.contains("✅ Stay awake is on"), "{said}");
+        assert!(!said.contains("✅ adb authorization never expires"), "{said}");
+        adb.finish().await;
+    }
+
+    /// `settings get` prints `null` for a setting never changed: that is Android's default, not an unreadable value.
+    /// Stay awake is off by default; the adb authorization timeout is on (7 days)
+    #[tokio::test]
+    async fn an_unset_setting_reads_as_androids_default() {
+        let adb = FakeAdb::start(vec![emulator().shell(STAY_ON, "null\n").shell(AUTH_TIME, "null\n")]).await;
+        let r = rig_on(Some(adb.adb()), Some(crate::dispatch::tests::device()), DeviceState::Ready).await;
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("⚠️ Stay awake is off"), "{said}");
+        assert!(said.contains("ℹ️ adb authorization expires"), "{said}");
+        assert!(said.contains("Disable adb authorization timeout"), "{said}");
+        assert!(!said.contains("Couldn't read the Stay awake") && !said.contains("Couldn't read the adb"), "{said}");
+        adb.finish().await;
+    }
+
+    /// The state stays `Ready` for a while after the agent stops answering (the supervisor restarts it after a few
+    /// missed checks): doctor asks the agent itself, and says so when it doesn't answer
+    #[tokio::test]
+    async fn an_agent_that_does_not_answer_is_not_said_to_be_ready() {
+        let adb = FakeAdb::start(vec![emulator()]).await;
+        let dead = crate::dispatch::tests::device().with_alive(false);
+        let r = rig_on(Some(adb.adb()), Some(dead), DeviceState::Ready).await;
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("⚠️ The agent isn't answering"), "{said}");
+        assert!(!said.contains("✅ The agent is running and ready"), "{said}");
+        // nothing was sent to the device's agent but the status read
+        assert!(r.ops().await.is_empty());
+        adb.finish().await;
+    }
+
+    /// An agent that answers now but missed the supervisor's last check is not called ready either
+    #[tokio::test]
+    async fn an_agent_with_a_missed_check_is_not_said_to_be_ready() {
+        let adb = FakeAdb::start(vec![emulator()]).await;
+        let r = rig_on(Some(adb.adb()), Some(crate::dispatch::tests::device()), DeviceState::Ready).await;
+        r.d.inner.lock().await.agent.missed_a_check();
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("⚠️ The agent isn't answering"), "{said}");
+        assert!(!said.contains("✅ The agent is running and ready"), "{said}");
         adb.finish().await;
     }
 
@@ -448,10 +530,12 @@ mod daemon {
     #[test]
     fn plain_integer_keeps_a_number_and_refuses_anything_else() {
         use super::super::plain_integer;
-        assert_eq!(plain_integer("3\n"), Ok("3".into()));
-        assert_eq!(plain_integer(" 0 "), Ok("0".into()));
-        for bad in ["", "  ", "null", "Exception occurred while executing", "1 2"] {
-            assert!(plain_integer(bad).is_err(), "{bad:?}");
+        assert_eq!(plain_integer("3\n", "7"), Ok("3".into()));
+        assert_eq!(plain_integer(" 0 ", "7"), Ok("0".into()));
+        // never set: Android's default for that setting
+        assert_eq!(plain_integer("null\n", "7"), Ok("7".into()));
+        for bad in ["", "  ", "NULL", "Exception occurred while executing", "1 2"] {
+            assert!(plain_integer(bad, "7").is_err(), "{bad:?}");
         }
     }
 }

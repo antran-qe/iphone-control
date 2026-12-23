@@ -8,7 +8,8 @@
 //! The facts are gathered by [`Daemon::doctor_host`] (this computer: adb and the APKs, before the device lock is
 //! taken, so doctor answers while the phone is busy) and [`Daemon::doctor_device`] (the phone, under the lock). Every
 //! read is bounded and an answer that fails is that line's `Err` alone: doctor never hangs on a silent adb or phone.
-//! Only `settings get`, `dumpsys package` and `getprop` are sent to the device.
+//! Only `settings get`, `dumpsys package` and `getprop` are sent to the device, and the agent already running is asked
+//! its `/status`: doctor starts, stops and installs nothing.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,12 +19,14 @@ use ictl_android::agent::{self, AGENT_VERSION, SERVER_APK_SHA256, TEST_APK_SHA25
 use ictl_android::identity::DeviceId;
 use ictl_android::oem::{self, OemProfile};
 use ictl_l10n::{tr, trf};
-use ictl_protocol::DeviceState;
+use ictl_protocol::{DeviceState, env};
 
 use crate::config::ApkSource;
 use crate::core::{Daemon, Inner, describe_state};
 use crate::devices::{self, Found, PropsCache, device_label, discover_within};
 
+/// The profile of a maker that has none of its own ([`oem::detect`])
+const GENERIC_PROFILE: &str = "generic";
 /// The longest one of the phone's answers may take: a read that doesn't answer is that line's warning
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// What each adb request made to find the phones may take (the device list, a phone's properties)
@@ -68,14 +71,29 @@ pub(crate) struct DeviceFacts {
 }
 
 pub(crate) enum AgentFacts {
+    /// Up, and its `/status` answered doctor, with no check of the supervisor missed since the last that passed
     Ready,
-    Starting { last_error: Option<String> },
+    /// Up as far as the state goes, but it didn't answer doctor, or missed the supervisor's last check: the
+    /// supervisor starts it again after a few in a row
+    NotAnswering,
+    Starting {
+        last_error: Option<String>,
+    },
 }
 
-/// What a setting printed, when it is a plain integer (trimmed). `settings get` prints `null` for a setting nobody
-/// set, and an error's text when it fails: neither is a value, and [`report`] would take it for "on"
-pub(crate) fn plain_integer(text: &str) -> Result<String, String> {
+/// `stay_on_while_plugged_in` never set: off
+const STAY_ON_UNSET: &str = "0";
+/// `adb_allowed_connection_time` never set: Android's default, 7 days in milliseconds (the timeout is on)
+const ADB_AUTH_TIMEOUT_UNSET: &str = "604800000";
+
+/// What a setting printed, when it is a plain integer (trimmed). `settings get` prints `null` for a setting never
+/// changed: that is the setting's default, `unset`. An error's text, or nothing, is no value at all, and [`report`]
+/// would take it for "on"
+pub(crate) fn plain_integer(text: &str, unset: &str) -> Result<String, String> {
     let shown = text.trim();
+    if shown == "null" {
+        return Ok(unset.to_owned());
+    }
     if shown.is_empty() {
         return Err(tr!("没有输出", "it printed nothing").into());
     }
@@ -86,8 +104,8 @@ pub(crate) fn plain_integer(text: &str) -> Result<String, String> {
     Ok(shown.to_owned())
 }
 
-/// `settings get global <key>`, a plain integer or why not
-async fn read_setting(adb: &Adb, target: &AdbTarget, key: &str) -> Result<String, String> {
+/// `settings get global <key>`, a plain integer (`unset` when it was never set) or why not
+async fn read_setting(adb: &Adb, target: &AdbTarget, key: &str, unset: &str) -> Result<String, String> {
     let cmd = format!("settings get global {key}");
     let out = adb.shell(target.clone(), &cmd, READ_TIMEOUT).await.map_err(|e| e.to_string())?;
     if out.code != 0 {
@@ -98,7 +116,7 @@ async fn read_setting(adb: &Adb, target: &AdbTarget, key: &str) -> Result<String
             trf!("退出码 {code}：{err}", "exit code {code}: {err}")
         });
     }
-    plain_integer(&out.text())
+    plain_integer(&out.text(), unset)
 }
 
 impl Daemon {
@@ -130,8 +148,10 @@ impl Daemon {
     }
 
     /// The facts of the device controlled, read with the device lock held; `None` when there is none. Only reads
-    /// (`settings get`, `dumpsys package`), each with its own timeout ([`READ_TIMEOUT`]), all at once
+    /// (`settings get`, `dumpsys package`, and the running agent's `/status`), each with its own timeout
+    /// ([`READ_TIMEOUT`]), all at once. Nothing is started, stopped or installed
     pub(crate) async fn doctor_device(&self, g: &mut Inner) -> Option<DeviceFacts> {
+        let g: &Inner = g;
         let current = g.current.as_ref()?;
         let adb = &self.cfg.adb;
         let target = AdbTarget::new(current.serial.clone(), current.transport_id);
@@ -140,13 +160,25 @@ impl Daemon {
                 .await
                 .map_err(|e| e.to_string())
         };
-        let (installed_version, stay_on, adb_auth_timeout) = tokio::join!(
+        // the state stays `Ready` for a while after the agent stops answering (the supervisor lets it miss a few
+        // checks): the agent itself is asked, as the supervisor asks it
+        let answers = async {
+            match g.agent_surface() {
+                Some(dev) if matches!(g.state, DeviceState::Ready) => {
+                    tokio::time::timeout(READ_TIMEOUT, dev.alive()).await.unwrap_or(false)
+                }
+                _ => false,
+            }
+        };
+        let (installed_version, stay_on, adb_auth_timeout, answers) = tokio::join!(
             version,
-            read_setting(adb, &target, "stay_on_while_plugged_in"),
-            read_setting(adb, &target, "adb_allowed_connection_time"),
+            read_setting(adb, &target, "stay_on_while_plugged_in", STAY_ON_UNSET),
+            read_setting(adb, &target, "adb_allowed_connection_time", ADB_AUTH_TIMEOUT_UNSET),
+            answers,
         );
         let agent_state = match &g.state {
-            DeviceState::Ready => AgentFacts::Ready,
+            DeviceState::Ready if answers && g.agent.missed_checks() == 0 => AgentFacts::Ready,
+            DeviceState::Ready => AgentFacts::NotAnswering,
             DeviceState::WdaStarting { last_error } => AgentFacts::Starting { last_error: last_error.clone() },
             other => AgentFacts::Starting { last_error: Some(describe_state(other)) },
         };
@@ -275,6 +307,10 @@ fn device_group(d: &DeviceFacts, out: &mut Vec<String>) {
     if let Some(avd) = &d.emulator_avd {
         out.push(trf!("ℹ️ 这是模拟器（AVD：{avd}）", "ℹ️ This is an emulator (AVD: {avd})"));
     }
+}
+
+/// The phone's own settings that matter. doctor only reads them: each hint says where the user changes one
+fn settings_lines(d: &DeviceFacts, out: &mut Vec<String>) {
     if d.passcode_seen {
         out.push(
             tr!(
@@ -284,6 +320,7 @@ fn device_group(d: &DeviceFacts, out: &mut Vec<String>) {
             .into(),
         );
     }
+    stay_awake_and_adb_auth(d, out);
 }
 
 fn dir_of(path: &Path) -> String {
@@ -297,43 +334,37 @@ fn apk_lines(apks: &ApkFacts, out: &mut Vec<String>) {
         .filter_map(|(which, r)| r.as_ref().err().map(|e| format!("{which}: {e}")))
         .collect();
     let why = errors.join("; ");
+    let (server_var, test_var) = (env::U2_SERVER_APK, env::U2_TEST_APK);
     let setup = tr!(
         "运行 iphone-control setup 下载代理 APK（iphone-control update 之后版本变了，也要再运行一次）",
         "run iphone-control setup to download the agent APKs (also after iphone-control update, which changes their version)"
     );
     out.push(match (&apks.source, errors.is_empty()) {
-        (ApkSource::Missing, _) => hinted(
-            if errors.is_empty() {
-                trf!(
-                    "❌ 找不到与 {AGENT_VERSION} 版匹配的代理 APK",
-                    "❌ No agent APKs matching version {AGENT_VERSION} found"
-                )
-            } else {
-                trf!(
-                    "❌ 找不到与 {AGENT_VERSION} 版匹配的代理 APK（{why}）",
-                    "❌ No agent APKs matching version {AGENT_VERSION} found ({why})"
-                )
-            },
+        // `Missing` is what was found when the daemon started: both files checking out now were downloaded since
+        // (by setup, to the data directory's paths), and are used from there
+        (ApkSource::Missing, false) => hinted(
+            trf!(
+                "❌ 找不到与 {AGENT_VERSION} 版匹配的代理 APK（{why}）",
+                "❌ No agent APKs matching version {AGENT_VERSION} found ({why})"
+            ),
             setup,
         ),
         // setup never downloads over what the user named: the fix is theirs
         (ApkSource::Env, false) => hinted(
             trf!(
-                "❌ U2_SERVER_APK / U2_TEST_APK 指向的文件不能用（{why}）",
-                "❌ The files U2_SERVER_APK / U2_TEST_APK point to can't be used ({why})"
+                "❌ {server_var} / {test_var} 指向的文件不能用（{why}）",
+                "❌ The files {server_var} / {test_var} point to can't be used ({why})"
             ),
             tr!(
                 "改正这两个环境变量，或换成正确的文件；setup 不会覆盖你指定的文件",
                 "fix the two variables or the files they name; setup won't download over files you chose"
             ),
         ),
-        (ApkSource::Env, true) => tr!(
-            "✅ 代理 APK 来自 U2_SERVER_APK / U2_TEST_APK",
-            "✅ The agent APKs come from U2_SERVER_APK / U2_TEST_APK"
-        )
-        .into(),
+        (ApkSource::Env, true) => {
+            trf!("✅ 代理 APK 来自 {server_var} / {test_var}", "✅ The agent APKs come from {server_var} / {test_var}")
+        }
         (_, false) => hinted(trf!("❌ 代理 APK 不能用（{why}）", "❌ The agent APKs can't be used ({why})"), setup),
-        (ApkSource::DataDir, true) => {
+        (ApkSource::DataDir | ApkSource::Missing, true) => {
             let dir = dir_of(&apks.paths.0);
             trf!("✅ 代理 APK 在 {dir}（{AGENT_VERSION} 版）", "✅ Agent APKs in {dir} (version {AGENT_VERSION})")
         }
@@ -370,6 +401,11 @@ fn agent_lines(d: &DeviceFacts, out: &mut Vec<String>) {
     });
     out.push(match &d.agent_state {
         AgentFacts::Ready => tr!("✅ 代理在运行，可以控制", "✅ The agent is running and ready").into(),
+        AgentFacts::NotAnswering => tr!(
+            "⚠️ 代理没有回应；连续几次检查都没有回应的话，守护进程会重新启动它",
+            "⚠️ The agent isn't answering; the daemon restarts it after a few missed checks"
+        )
+        .into(),
         AgentFacts::Starting { last_error: None } => {
             tr!("ℹ️ 代理正在启动，稍等一下再运行 doctor", "ℹ️ The agent is starting; run doctor again in a moment").into()
         }
@@ -383,8 +419,8 @@ fn agent_lines(d: &DeviceFacts, out: &mut Vec<String>) {
     });
 }
 
-/// The phone's own settings that matter. doctor only reads them: each hint says where the user changes one
-fn settings_lines(d: &DeviceFacts, out: &mut Vec<String>) {
+/// Stay awake and the adb authorization timeout, as read
+fn stay_awake_and_adb_auth(d: &DeviceFacts, out: &mut Vec<String>) {
     out.push(match &d.stay_on {
         Ok(v) if v.trim() == "0" => hinted(
             tr!("⚠️ “保持唤醒”没开：充电时屏幕会熄灭", "⚠️ Stay awake is off: the screen turns off while charging"),
@@ -415,16 +451,27 @@ fn settings_lines(d: &DeviceFacts, out: &mut Vec<String>) {
     });
 }
 
-/// The maker's own checks, listed as things to look at: nothing here is read from the phone
+/// The maker's own checks, listed as things to look at: nothing here is read from the phone. A maker with no profile
+/// of its own (`generic`) is told so; a verified maker with no checks of its own (Google) has no group
 fn maker_group(oem: &OemProfile, out: &mut Vec<String>) {
-    if oem.doctor.is_empty() && oem.verified {
+    if oem.name == GENERIC_PROFILE {
+        out.push(tr!("== 品牌", "== Maker").into());
+        out.push(
+            tr!(
+                "ℹ️ 没有与这台手机的品牌匹配的配置，只做通用的检查",
+                "ℹ️ No maker profile matches this phone; only the generic checks are used"
+            )
+            .into(),
+        );
+    } else if oem.doctor.is_empty() && oem.verified {
         return;
+    } else {
+        let mut name = oem.name.clone();
+        if let Some(first) = name.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        out.push(trf!("== {name}（品牌）", "== {name} (maker)"));
     }
-    let mut name = oem.name.clone();
-    if let Some(first) = name.get_mut(..1) {
-        first.make_ascii_uppercase();
-    }
-    out.push(trf!("== {name}（品牌）", "== {name} (maker)"));
     if !oem.verified {
         out.push(
             tr!(
