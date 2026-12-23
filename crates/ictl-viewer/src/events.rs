@@ -539,7 +539,7 @@ async fn run_sampler(weak: Weak<Ctx>) {
                 let info = api::info_from_snapshot(&ctx, &snap);
                 let (daemon_zh, daemon_en) = both_langs(|| api::daemon_from_snapshot_sync(&snap, signed_in));
                 let udid = info["udid"].as_str().unwrap_or_default().to_owned();
-                let hid = snap.device.as_ref().is_some_and(|d| d.major_version() >= 27);
+                let hid = api::hid_of(&snap);
                 let key = (
                     udid.clone(),
                     info["state"].as_str().unwrap_or_default().to_owned(),

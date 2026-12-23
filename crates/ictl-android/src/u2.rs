@@ -7,7 +7,7 @@
 //! No call is ever retried, here or by reconnecting: a tap that timed out may have landed, and
 //! a second one would be a double tap. [`U2Error::delivery`] tells the caller what it may assume.
 
-use crate::adb::{Adb, AdbTarget};
+use crate::adb::{Adb, AdbError, AdbStream, AdbTarget};
 use crate::http::{self, HttpError};
 use base64::Engine;
 use ictl_protocol::Delivery;
@@ -18,6 +18,11 @@ use tokio::time::timeout_at;
 
 /// The adb service that reaches the agent's port on the device.
 const AGENT_SERVICE: &str = "tcp:6790";
+/// The adb service that reaches the agent's MJPEG server: the screen, as `multipart/x-mixed-replace` JPEG parts behind
+/// `--BoundaryString`, for as long as the stream stays open ([`open_mjpeg`]).
+pub const MJPEG_SERVICE: &str = "tcp:7810";
+/// What [`open_mjpeg`] asks of the MJPEG server: the picture, from its first byte.
+const MJPEG_GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
 /// What [`U2Client::new_session`] sets right after the session opens: reads must not wait for
 /// the UI to go idle (an animated screen never does), and other windows (keyboard, dialogs,
 /// system bars) are part of the tree.
@@ -389,6 +394,17 @@ impl U2Client {
             Err(_) => Err(U2Error::Agent { status, message: clip(&String::from_utf8_lossy(&raw)) }),
         }
     }
+}
+
+/// A stream to the agent's MJPEG server on `target` ([`MJPEG_SERVICE`]), its `GET /` sent: what comes back on it is the
+/// answer as the agent writes it (an HTTP/1.0 head, then a JPEG part per frame), until the stream is dropped. Not
+/// bounded in time: the caller decides how long it waits for it.
+pub async fn open_mjpeg(adb: &Adb, target: &AdbTarget) -> Result<AdbStream, AdbError> {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = adb.open(target, MJPEG_SERVICE).await?;
+    stream.write_all(MJPEG_GET).await?;
+    stream.flush().await?;
+    Ok(stream)
 }
 
 /// An answer with an error status: the agent's message, else its error code, else the answer.

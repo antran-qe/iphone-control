@@ -6,9 +6,11 @@
 #
 # What it does: fetches the UiAutomator2 agent's two APKs (fetch_agent_apks.py, hashes checked), builds
 # target/debug/iphone-control when it isn't there, starts the Android daemon on a socket and a data directory of its
-# own, waits up to 180 s for `status` to say it is ready, then runs `scenarios.py --platform android` and
-# `tasks.py --platform android` and keeps their output and the screenshots in $ARTIFACT_DIR. A trap stops the daemon
-# it started, by its PID, and nothing else.
+# own, waits up to 180 s for `status` to say it is ready, starts the control page (`iphone-control viewer`) on the same
+# socket and data directory, on a free port of 127.0.0.1 only, then runs `scenarios.py --platform android` (with
+# ICTL_VIEWER and ICTL_VIEWER_TOKEN, which its `viewer` scenario needs) and `tasks.py --platform android` and keeps their
+# output and the screenshots in $ARTIFACT_DIR. A trap stops the viewer and the daemon it started, by their PIDs, and
+# nothing else.
 #
 # Environment (all optional):
 #   ICTL_CI_AVD       the AVD's name; the daemon is pinned to `emulator:<name>` (default ictl-ci, as in CI)
@@ -66,15 +68,25 @@ export IPHONE_CONTROL_LANG=en
 mkdir -p "$DATA" "$XDG_CONFIG_HOME"
 
 DAEMON_PID=
+VIEWER_PID=
+# stops a process this script started, by its PID: it ends by itself within a few seconds; give it ten before the hard stop
+# shellcheck disable=SC2329  # called by stop_daemon, which the EXIT trap runs
+stop_pid() {
+  local pid=$1
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+}
 # shellcheck disable=SC2329  # run by the EXIT trap
 stop_daemon() {
-  if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
-    kill "$DAEMON_PID" 2>/dev/null || true
-    # it stops by itself within a few seconds; give it ten before the hard stop
-    for _ in $(seq 20); do kill -0 "$DAEMON_PID" 2>/dev/null || break; sleep 0.5; done
-    kill -9 "$DAEMON_PID" 2>/dev/null || true
-    wait "$DAEMON_PID" 2>/dev/null || true
-  fi
+  # the control page first: it talks to the daemon
+  stop_pid "$VIEWER_PID"
+  VIEWER_PID=
+  stop_pid "$DAEMON_PID"
   DAEMON_PID=
 }
 trap stop_daemon EXIT
@@ -162,6 +174,30 @@ if [ "$ready" != 1 ]; then
 fi
 echo "ready after $((SECONDS - start)) s"
 
+# ---- the control page, on this daemon only: 127.0.0.1 and a free port, behind its login token
+say "viewer"
+VIEWER_PORT=$("$PY" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])') \
+  || die "could not find a free port"
+"$BIN" --socket "$SOCKET" --data-dir "$DATA" viewer --port "$VIEWER_PORT" > "$ARTIFACT_DIR/viewer.log" 2>&1 &
+VIEWER_PID=$!
+# it says "Live viewer: …" once it listens; the token is made by then (reading it earlier could make a second one)
+viewer_up=0
+for _ in $(seq 30); do
+  kill -0 "$VIEWER_PID" 2>/dev/null || { tail -n 40 "$ARTIFACT_DIR/viewer.log" >&2; die "the viewer exited before it was ready"; }
+  if grep -q '^Live viewer' "$ARTIFACT_DIR/viewer.log"; then viewer_up=1; break; fi
+  sleep 1
+done
+[ "$viewer_up" = 1 ] || { tail -n 40 "$ARTIFACT_DIR/viewer.log" >&2; die "the viewer did not come up on port $VIEWER_PORT"; }
+# the token is in the login link `viewer token` prints (…?token=<token>); the artifacts never hold it
+VIEWER_TOKEN=$(ctl viewer token 2>/dev/null | sed -n 's/.*[?&]token=\([0-9A-Za-z_-]*\).*/\1/p' | head -n 1)
+[ -n "$VIEWER_TOKEN" ] || die "could not read the viewer's token"
+"$PY" - "$VIEWER_PORT" "$VIEWER_TOKEN" <<'PY' || die "the viewer's /api/info did not answer with the token"
+import sys, urllib.request
+req = urllib.request.Request(f"http://127.0.0.1:{sys.argv[1]}/api/info", headers={"Authorization": "Bearer " + sys.argv[2]})
+sys.exit(0 if urllib.request.urlopen(req, timeout=10).status == 200 else 1)
+PY
+echo "viewer on 127.0.0.1:$VIEWER_PORT"
+
 # ---- the scripts talk to this daemon only: its socket, `mcp --local`
 export ICTL_BIN="$BIN --socket $SOCKET --data-dir $DATA"
 export ICTL_SOCKET=$SOCKET
@@ -183,7 +219,9 @@ run() {
   [ "$code" = 0 ] || rc=1
 }
 
-run scenarios "$ROOT/tests/device/scenarios.py" --platform android
+# the control page is for the scenarios' `viewer` only: the task scripts keep their own checks that need it off
+ICTL_VIEWER=http://127.0.0.1:$VIEWER_PORT ICTL_VIEWER_TOKEN=$VIEWER_TOKEN \
+  run scenarios "$ROOT/tests/device/scenarios.py" --platform android
 run tasks "$ROOT/tests/device/tasks.py" --platform android
 if [ "${ICTL_CI_LOCK:-}" = 1 ]; then
   run scenarios-lock "$ROOT/tests/device/scenarios.py" --platform android --lock lock

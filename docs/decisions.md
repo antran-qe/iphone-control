@@ -366,3 +366,24 @@
 - **理由**：协议不加字段，iOS 的路径和文字不变，3b 才能单独合并、单独回退；平台跟着登记目录走，比环境变量不容易被一个多余的 export 带偏；说明只写守护进程做得到的事，agent 不会照着去找一个不存在的功能；输入和任务范围照 iOS 的规矩，两个平台的 agent 行为一致；`\n`、密码、日志这几处都是「宁可少发、不要多发或发错地方」。
 - **代价**：不是必过检查，有人合入了一个让 Android 场景红的 PR 也不会被挡，要靠看到的人（CONTRIBUTING 要求动了这些路径的 PR 合入前看它是绿的）；模拟器镜像是 `google_apis`，时钟、设置的包名和版本随镜像变，`android_ci.sh` 先列出需要的包，缺了就直接失败而不是让场景一个个报错；公共 runner 上的模拟器慢，45 分钟超时，不适合做计时的判断。显示名查找（规格 5.9）没做；锁屏读不准时要等冷却才能再动手，手机真的没锁也一样；`\n` 后面的输入框不接受 `setText` 时，文字只发出第一段；守护进程自己记的步骤在任务日志里看不到打了什么字，排查要看手机上的结果；经 MCP 输入密码、验证码，要调用方自己带 `secret: true`，不带就会照记在日志里。`ICTL_PLATFORM` 命名实例不能被环境覆盖，想让一个实例换平台只能删了重新登记。
 - **重新评估**：做 Android 查看器（连续截图）之前，先查截图的时间花在哪；模拟器 CI 稳定一个月后，考虑加进必过检查；做显示名查找时改 Android 说明里的那句话；协议允许加 `Platform` 字段时，把 `instance.registry` 这个信号换成字段。
+
+## D32：Android 控制台的画面：转发 UiAutomator2 自带的 MJPEG，不逐帧截图（2026-12-22）
+
+- **背景**：D30 把控制台的实时画面（`mjpeg_stream`、`screen_stream`、`touch`）都拒了，Android 的控制页面打开是黑的。阶段 3b 之后紧接着做它（[计划](superpowers/plans/2026-12-22-android-viewer-v1.md)）。协议、`DaemonSnapshot` 和 iOS 的路径一个字不动（D29、D30、D31）：`Request::MjpegStream` 早就有，`display` 是快照里已有的字段，平台看 `instance.registry`。
+- **决定**：
+  - **画面来源是 UiAutomator2 自带的 MJPEG 服务**：设备上的 `tcp:7810`，经 adb 转发。Android 守护进程收到 `Request::MjpegStream`，先答一行 `{"kind":"text","text":"streaming"}`，之后把代理的字节原样接给控制台；控制台还是 `/stream`，走 iOS 已有的 MJPEG 路，页面只改了几处按平台分的地方（见下一条）。**流不拿设备锁**（`docs/architecture.md`、#183）：别的 MCP 调用不用等它。
+  - **流的路由由 `publish` 算出，带上代理的实例**：换设备、换连接、代理重启，旧流都结束（「The controlled device or connection changed」，和 iOS 同一句）。代理 8 秒一个字节都没来，流结束并记一条 `warn`：UiAutomator2 在屏幕不动时也会重发画面，所以沉默说明代理卡住了。任务口令的请求不能开这条流（「An AI task can't open the picture stream」）。
+  - **`display` 由 `publish` 一处写**：`DisplayGeometry`，`id` 是 `{像素宽}x{像素高}@{密度}r{旋转}`，宽高是 dp，另有 `rotation`；只在代理为被控设备运行时才有。控制台按点击在画面里的比例乘 dp 尺寸算坐标（UiAutomator2 的画面是一半分辨率，540×1212，不影响），POST 带 `view`，和 `display.id` 不符就拒绝、不点（「Display changed」）。
+  - **控制台按 `platform()` 分**：`/api/info` 新增 `platform`；Android 的 `live_touch` 和 `device_video` 恒为 `false`，`/video?src=device` 答 404，画面来源的标签写「UiAutomator2」，启动时不打 iOS 27 / HEVC 那一行。iOS 的 `/api/info` 除新增 `platform` 外每个值不变，启动文字逐字节不变（`ios_info_is_unchanged`）。Android 的 `display` 宽高是当前方向的尺寸（横屏就是横的），页面不再按 iOS 的惯例对调、也不转 Android 的画面。
+- **理由**：
+  - **不逐帧截图**。Task 1 的耗时日志（模拟器 API 36，release，中位数）：整屏截图 728.8 毫秒，其中代理一段 650.5 毫秒，占约 89%，其余各段加起来约 63 毫秒，另有约 15 毫秒的零碎开销。所以逐帧取图最多约 1.4 帧/秒，而且每张都占着设备锁，MCP 调用要排队。要流畅就得绕开 `iphone_screenshot` 这条路。
+  - **UiAutomator2 的 MJPEG 已经在设备上跑着**，不用装别的东西：模拟器上 6 秒收到 57 帧（约 10 帧/秒，debug 构建），每帧约 26 KB。`iphone_list_elements` 的中位数没开流时 68 毫秒，开着一条流时 51 毫秒，没有变慢，也没有排队。
+  - **Pixel 8a（Android 16，debug 构建，2026-12-23）**：单开一条流 6 秒 36 帧（约 6 帧/秒），同时跑 `iphone_list_elements` 时 6 秒 40 帧，每帧约 45 KB，第一帧 0.82 秒到。`iphone_list_elements` 没开流时 510–884 毫秒（中位数 580），开着流时 442–714 毫秒（中位数 478），也没有变慢。真机上代理一张整屏截图就要 1.3–1.4 秒，逐帧截图更不可行。控制台在模拟器上点一下的往返约 190 毫秒（页面显示的 round trip）。
+  - `display` 只写一处，点击的 `view` 校验才有一个可信的对照：转屏、换设备、代理没了之后，旧页面发来的坐标会被拒，不会点到别的画面上。
+- **代价**：
+  - 代理丢了 UiAutomation（例如被系统杀掉重启），画面最多停 8 秒，之后守护进程结束这条流，控制台重新接上。
+  - 这不是流畅的视频：模拟器约 10 帧/秒、Pixel 8a 约 6 帧/秒，半分辨率的 JPEG，没有手指实时跟手（`live_touch` 为 `false`，手势整条发出）。要更流畅得等 scrcpy（H.264）。
+  - 控制台对和上一张一样的画面不重发（iOS 已有的行为）：屏幕不动时只有一帧。真机和模拟器上测这条流要让屏幕动起来，场景 `viewer` 用 Clock 的秒表（点开始、读 3 秒、点停止再重置）。
+  - 代理的 `mjpegServerFramerate`（10）和 `mjpegScalingFactor`（50）是它的默认值，这次没有调。
+- **测试**：单测见回归清单 #381～#389；真机用 `tests/device/scenarios.py --platform android viewer`（要 `ICTL_VIEWER` 和 `ICTL_VIEWER_TOKEN`），`tests/device/android_ci.sh` 起控制台后会跑它。
+- **重新评估**：做 scrcpy（H.264、更高帧率、不靠 UiAutomation）的时候；Pixel 上量到的帧率或延迟不够用的时候；升级 UiAutomator2 之后它的 MJPEG 服务变了的时候。

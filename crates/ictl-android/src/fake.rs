@@ -96,6 +96,11 @@ impl FakeDevice {
         self
     }
 
+    /// Replaces the geometry [`AndroidOps::geometry`] gives, as a rotation of the screen does between two reads.
+    pub fn set_geometry(&mut self, geometry: DisplayGeometry) {
+        self.geometry = geometry;
+    }
+
     /// The system properties [`AndroidOps::device_props`] gives.
     pub fn with_props<'a>(mut self, props: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         self.props.extend(props.into_iter().map(|(k, v)| (k.to_string(), v.to_string())));

@@ -293,6 +293,12 @@ def read_apps(d: Device, text: str) -> Device:
     return d
 
 
+def jpeg_parts(data: bytes) -> int:
+    """How many JPEG parts a `multipart/x-mixed-replace` picture stream (the viewer's `/stream`) holds in `data`: a
+    part is its `image/jpeg` header followed by JPEG's start bytes (so a header cut off at the end isn't one)"""
+    return len(re.findall(rb"(?i)content-type: image/jpeg\r\n(?:content-length: *\d+\r\n)?\r\n\xff\xd8\xff", data))
+
+
 def jpeg_size(data: bytes) -> tuple[int, int] | None:
     """(width, height) of a JPEG, from its frame header; PNG too. None when it is neither"""
     if data[:8] == b"\x89PNG\r\n\x1a\n":

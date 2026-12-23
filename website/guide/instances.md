@@ -43,7 +43,8 @@ iphone-control instance add emu --platform android --device emulator:<AVD 名>
 - 登记写在 `~/.config/iphone-control/instances-android/pixel.env`，和 iPhone 的 `instances/` 并排。命名实例的平台就是它登记在哪个目录；shell 里或实例自己设置里的 `ICTL_PLATFORM` 改不了它。默认实例仍然按 `ICTL_PLATFORM`。
 - 一个名字只属于一个平台：两边的登记里任何一边已有它（或有没做完的 `.pending`），`instance add` 就拒绝。`instance list`、`remove`、`check`、`update` 两边都看。
 - 主机要有 `adb` 并且它的服务在运行（`adb start-server`），手机要允许 USB 调试，UiAutomator2 代理的两个 APK 要放到位；`iphone-control setup`（会问你控制哪个平台）会说放在哪、去哪下载。不需要签名，也不涉及 Apple ID。
-- App 按包名（`com.android.settings`）或包名的唯一一段找，按显示名找还没有。只有 iPhone 才有的功能（Wi-Fi 控制、Safari 网页检查器、实时画面）会答「Not available on Android」。
+- App 按包名（`com.android.settings`）或包名的唯一一段找，按显示名找还没有。只有 iPhone 才有的功能（Wi-Fi 控制、Safari 网页检查器、手机自己的屏幕视频流）会答「Not available on Android」。
+- Android 实例的控制页面（`iphone-control viewer`）有手机的实时画面，可以点击和滑动；画面是 UiAutomator2 代理自带的 MJPEG，最多约 10 帧/秒、半分辨率，手势整条发出、不跟手。
 
 ## 使用
 

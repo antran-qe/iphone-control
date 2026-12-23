@@ -19,6 +19,7 @@ use tokio::sync::{Mutex, Notify, watch};
 use crate::apps::Installed;
 use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
+use crate::mjpeg::MjpegRoute;
 use crate::select::Apart;
 use crate::state::{self, Saved};
 use crate::supervise::{self, Conn, Launch, Supervisor};
@@ -131,6 +132,9 @@ pub struct Daemon {
     pub(crate) installing: Arc<Mutex<()>>,
     /// Installs and uninstalls under way without the device lock: no switch meanwhile ([`crate::select`])
     pub(crate) apart: Arc<Apart>,
+    /// Where the control page's picture comes from now ([`Inner::mjpeg_route`]), set by [`Self::publish`]: a stream
+    /// on the route before ends when it changes ([`crate::mjpeg`])
+    pub(crate) mjpeg_route: watch::Sender<Option<MjpegRoute>>,
     /// What install and uninstall reach in this crate's tests ([`crate::tools::apps::Remote`])
     #[cfg(test)]
     pub(crate) fake_remote: Arc<crate::tools::apps::FakeRemote>,
@@ -195,6 +199,7 @@ impl Daemon {
             attachment: AtomicU64::new(0),
             installing: Arc::new(Mutex::new(())),
             apart: Arc::default(),
+            mjpeg_route: watch::channel(None).0,
             #[cfg(test)]
             fake_remote: Arc::default(),
         })
@@ -451,6 +456,8 @@ impl Daemon {
             .and_then(|c| g.found.device(&c.id))
             .and_then(|d| devices::wire_links(d).first().copied());
         let pinned = self.cfg.device.clone().or_else(|| g.saved.selected.clone());
+        let display = g.display();
+        let route = g.mjpeg_route();
         self.snap.send_modify(|s| {
             s.state = g.state.clone();
             s.state_reason = g.state_reason.clone();
@@ -460,7 +467,19 @@ impl Daemon {
             s.devices = devices;
             s.pinned = pinned;
             s.endpoint_id = endpoint_id;
+            s.display = display;
         });
+        // told only when it changes: a stream ends with its route
+        self.mjpeg_route.send_if_modified(|r| {
+            let changed = *r != route;
+            *r = route;
+            changed
+        });
+    }
+
+    /// The device controlled now, by its udid, as last published
+    pub(crate) fn controlled_udid(&self) -> Option<String> {
+        self.snap.borrow().device.as_ref().map(|d| d.udid.clone())
     }
 }
 

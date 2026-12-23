@@ -599,3 +599,32 @@ fn delivery_follows_the_error() {
     assert_eq!(U2Error::Agent { status: 500, message: "x".into() }.delivery(), Delivery::Unknown);
     assert_eq!(U2Error::NoSession.delivery(), Delivery::NotSent);
 }
+
+/// The agent's MJPEG server (port 7810) gets one `GET /` on its own stream, by the transport id; the stream is the
+/// caller's from there on (the picture's bytes come back on it as they are)
+#[tokio::test]
+async fn open_mjpeg_sends_one_get_to_port_7810() {
+    const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let server = FakeAdb::start(|mut conn: FakeConn| async move {
+        assert_eq!(conn.read_request().await, "host:transport-id:3");
+        conn.okay().await;
+        assert_eq!(conn.read_request().await, "tcp:7810");
+        conn.okay().await;
+        let mut get = vec![0u8; GET.len()];
+        conn.stream.read_exact(&mut get).await.unwrap();
+        assert_eq!(get, GET);
+        conn.stream.write_all(b"HTTP/1.0 200 OK\r\n").await.unwrap();
+        // nothing more was sent
+        let mut rest = Vec::new();
+        let _ = conn.stream.read_to_end(&mut rest).await;
+        assert!(rest.is_empty(), "{rest:?}");
+    })
+    .await;
+    assert_eq!(MJPEG_SERVICE, "tcp:7810");
+    let mut stream = open_mjpeg(&server.adb(), &AdbTarget::new(SERIAL, Some(3))).await.unwrap();
+    let mut head = [0u8; 17];
+    stream.read_exact(&mut head).await.unwrap();
+    assert_eq!(&head, b"HTTP/1.0 200 OK\r\n");
+    drop(stream);
+    server.finish().await;
+}

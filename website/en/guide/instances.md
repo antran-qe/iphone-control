@@ -43,7 +43,8 @@ iphone-control instance add emu --platform android --device emulator:<AVD name>
 - The registration goes to `~/.config/iphone-control/instances-android/pixel.env`, next to `instances/` for iPhones. The platform of a named instance is the directory it is registered in; an `ICTL_PLATFORM` in your shell or in the instance's own settings doesn't change it. The default instance still follows `ICTL_PLATFORM`.
 - A name belongs to one platform: if either registry already holds it (or an unfinished `.pending`), `instance add` refuses it. `instance list`, `remove`, `check` and `update` look at both.
 - The host needs `adb` with its server running (`adb start-server`), the phone must have allowed USB debugging, and the UiAutomator2 agent's two APKs must be in place; `iphone-control setup` (it asks which platform you control) says where they go and where to download them. Nothing is signed and no Apple ID is involved.
-- Apps are named by package id (`com.android.settings`) or a unique part of one; lookup by display name isn't there yet. The tools that exist only on an iPhone (Wi-Fi control, the Safari web inspector, the live picture) answer "Not available on Android".
+- Apps are named by package id (`com.android.settings`) or a unique part of one; lookup by display name isn't there yet. The tools that exist only on an iPhone (Wi-Fi control, the Safari web inspector, the phone's own screen video) answer "Not available on Android".
+- The control page of an Android instance (`iphone-control viewer`) shows the phone's live picture and takes taps and swipes; the picture is the UiAutomator2 agent's own MJPEG, up to about 10 frames a second at half resolution, and a gesture is sent whole rather than following your finger.
 
 ## Use
 
