@@ -16,6 +16,7 @@
 
 use crate::adb::{Adb, AdbError, AdbTarget, ShellOutput, sh_quote};
 use crate::display::{self, Display};
+use crate::keyguard::{self, Bouncer};
 use crate::oem::{self, OemProfile};
 use crate::ops::{self, AndroidOps, FocusedField};
 use crate::system::{self, LockState};
@@ -421,6 +422,17 @@ impl AndroidOps for AndroidSurface {
             return Err(fail(&format!("`{IME_SHOWN_CMD}` exited with {}", out.code)));
         }
         input_shown(&out.text()).ok_or_else(|| fail(&format!("no mInputShown in `{IME_SHOWN_CMD}`")))
+    }
+
+    async fn bouncer(&mut self) -> Result<Bouncer, Failure> {
+        let xml = self.client.source(SOURCE_TIMEOUT).await.map_err(Failure::msg)?;
+        let windows = tree::parse_hierarchy(&xml).map_err(|e| {
+            Failure::msg(ictl_l10n::trf!(
+                "读不懂 UiAutomator2 的界面树：{e}",
+                "Cannot read UiAutomator2's UI tree: {e}"
+            ))
+        })?;
+        Ok(keyguard::bouncer_of(&windows))
     }
 
     async fn shell(&mut self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {

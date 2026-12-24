@@ -1,0 +1,17 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy index="0" class="hierarchy" rotation="0" width="1080" height="2424">
+  <android.widget.FrameLayout index="0" package="com.android.systemui" class="android.widget.FrameLayout" text="" resource-id="com.android.systemui:id/status_bar_launch_animation_container" enabled="true" password="false" showing-hint="false" bounds="[0,0][1080,142]" />
+  <android.widget.FrameLayout index="1" package="com.example.notes" class="android.widget.FrameLayout" text="" enabled="true" password="false" showing-hint="false" bounds="[0,142][1080,2424]">
+    <android.widget.EditText index="0" package="com.example.notes" class="android.widget.EditText" text="" resource-id="com.example.notes:id/pinEntry" enabled="true" password="true" showing-hint="true" bounds="[100,400][980,500]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="0" resource-id="com.example.notes:id/key0" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="1" resource-id="com.example.notes:id/key1" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="2" resource-id="com.example.notes:id/key2" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="3" resource-id="com.example.notes:id/key3" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="4" resource-id="com.example.notes:id/key4" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="5" resource-id="com.example.notes:id/key5" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="6" resource-id="com.example.notes:id/key6" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="7" resource-id="com.example.notes:id/key7" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="8" resource-id="com.example.notes:id/key8" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+    <android.widget.Button index="1" package="com.example.notes" class="android.widget.Button" text="9" resource-id="com.example.notes:id/key9" enabled="true" password="false" showing-hint="false" bounds="[100,600][300,800]" />
+  </android.widget.FrameLayout>
+</hierarchy>

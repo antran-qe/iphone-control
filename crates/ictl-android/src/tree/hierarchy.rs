@@ -26,6 +26,9 @@ pub struct AndroidNode {
     pub scrollable: bool,
     pub checkable: bool,
     pub checked: bool,
+    /// The `enabled` attribute: `true` when the dump has none (what the parser gives; a node
+    /// made with `Default` has no attribute to read and is `false`).
+    pub enabled: bool,
     pub selected: bool,
     pub password: bool,
     pub focused: bool,
@@ -104,7 +107,7 @@ fn attach(roots: &mut Vec<AndroidNode>, open: &mut [AndroidNode], n: AndroidNode
 }
 
 fn node(e: &BytesStart) -> Result<AndroidNode, String> {
-    let mut n = AndroidNode::default();
+    let mut n = AndroidNode { enabled: true, ..AndroidNode::default() };
     for a in e.attributes() {
         let a = a.map_err(|err| err.to_string())?;
         let value = a.normalized_value(XmlVersion::Implicit1_0).map_err(|err| err.to_string())?.into_owned();
@@ -121,6 +124,7 @@ fn node(e: &BytesStart) -> Result<AndroidNode, String> {
             "scrollable" => n.scrollable = flag,
             "checkable" => n.checkable = flag,
             "checked" => n.checked = flag,
+            "enabled" => n.enabled = flag,
             "selected" => n.selected = flag,
             "password" => n.password = flag,
             "focused" => n.focused = flag,
@@ -186,5 +190,12 @@ mod tests {
         assert_eq!(n.bounds_px, [1, 2, 3, 4]);
         assert_eq!(n.pane_title, "Dialog");
         assert!(n.checked && !n.checkable && n.showing_hint);
+    }
+
+    #[test]
+    fn hierarchy_reads_enabled() {
+        let xml = r#"<hierarchy><node enabled="false" bounds="[0,0][1,1]" /><node enabled="true" bounds="[0,0][1,1]" /><node bounds="[0,0][1,1]" /></hierarchy>"#;
+        let enabled: Vec<bool> = parse_hierarchy(xml).unwrap().iter().map(|n| n.enabled).collect();
+        assert_eq!(enabled, [false, true, true]);
     }
 }

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+use ictl_android::keyguard::Bouncer;
 use ictl_android::ops::{AndroidOps, FocusedField, ShellOutput};
 use ictl_android::surface::AndroidSurface;
 use ictl_behavior::{Failure, LockCheck, Surface};
@@ -116,6 +117,10 @@ impl AndroidOps for Dev {
 
     async fn ime_shown(&mut self) -> Result<bool, Failure> {
         each!(self, d => d.ime_shown().await)
+    }
+
+    async fn bouncer(&mut self) -> Result<Bouncer, Failure> {
+        each!(self, d => d.bouncer().await)
     }
 
     async fn shell(&mut self, cmd: &str, timeout: Duration) -> Result<ShellOutput, Failure> {
