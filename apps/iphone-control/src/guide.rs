@@ -955,9 +955,10 @@ mod tests {
         set_platform(&mut env, Platform::Android).unwrap();
         let (platform, _) = platform_step_with(&mut env, Platform::Android, |_| Ok(0)).unwrap();
         assert!(full_steps(platform).contains(&Step::Passcode));
-        assert!(crate::account::refuse_on_android(Platform::Ios, "passcode").is_ok());
-        let refused = crate::account::refuse_on_android(Platform::Android, "passcode").unwrap_err();
-        assert!(refused.to_string().contains("passcode"), "{refused}");
+        // and `passcode` is not an iOS-only command: on an Android machine it is accepted (for the Android phone)
+        use clap::Parser;
+        let passcode = crate::Cli::try_parse_from(["iphone-control", "passcode", "clear", "--all"]).unwrap();
+        assert_eq!(crate::ios_only_name(passcode.command.as_ref()), None);
         // a question that is cancelled answers nothing and writes nothing
         let before = env.get(KEY);
         let cancelled = platform_step_with(&mut env, Platform::Ios, |_| Err(terminal::Cancelled::Escape.into()));
