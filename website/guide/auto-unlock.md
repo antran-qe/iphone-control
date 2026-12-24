@@ -66,7 +66,7 @@ Android 手机和模拟器也能自动解锁，同样默认关闭、密码以明
 - **保存：** `iphone-control passcode set`，隐藏输入、输两遍；提示里会写出手机型号和遮掉大半的设备 id，核对是不是要设的那台。同时连着几台手机时加 `--device <id>`，id 是手机的 `ro.serialno`，模拟器是 `emulator:<AVD 名>`；不加 `--device` 又连着几台时，命令会拒绝并列出可选的 id。`passcode clear [--device <id>]` 删除一台的密码，`passcode clear --all` 删除**所有设备**的密码，iPhone 和 Android 都在内。在 Android 上运行 `setup`（含 `setup --reconfigure`）也有一步可选的密码设置，默认不设。
 - **存放：** 和 iPhone 同一个目录、同样的规则：密码在 `secrets/passcodes/<设备 id>`（明文，权限 0600），每台设备的停用记录在 `secrets/unlock-disabled/<设备 id>`。
 - **怎么解锁：** 先唤醒手机，从屏幕中间向上滑出 PIN 键盘，每个数字单独发一次按键，每发一位就核对密码栏的点数；从第 2 位起先写停用记录，整串输完只按一次 Enter，从不重试。
-- **任何存疑都停用：** 漏了一位、键盘中途消失、输错了密码，都会让**这台手机**停用自动解锁，直到运行 `iphone-control unlock-reset [--device <id>]`；失败后 30 秒内也不会再试。
+- **任何存疑都停用：** 键盘中途消失、读不出输入框、输错了密码，都会让**这台手机**停用自动解锁，直到运行 `iphone-control unlock-reset [--device <id>]`；失败后 30 秒内也不会再试。在整串发出之前就确认漏了一位的，会清掉已输入的数字，不算输错，也不会停用。
 - **必须人工解锁的情形：** 手机开机后还没解锁过（BFU），以及手机正处于锁定等待（「请 … 后重试」）。
 - 工具的返回里会写「手机原本锁着，已先解锁，用了 X 秒」。`doctor` 会显示 ✅ 已保存密码 / ❌ 失败后已停用，运行 `unlock-reset` / ℹ️ 手机有锁屏密码，用 `passcode set` 保存。
 - **通知：** Android 上自动解锁失败**暂时不会推送通知**（iPhone 会），后续版本会加上。
