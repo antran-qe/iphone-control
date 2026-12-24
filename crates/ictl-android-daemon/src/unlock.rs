@@ -14,6 +14,8 @@ use crate::core::Inner;
 use crate::dispatch::agent_unavailable;
 use crate::tools::keys::read_screen_dark;
 
+mod pin;
+
 /// How long the phone seen unlocked counts as unlocked without asking again (the iOS daemon's `UNLOCK_CACHE_TTL`)
 pub(crate) const UNLOCK_CACHE_TTL: Duration = Duration::from_millis(1500);
 /// How long a passcode found stays known: a phone still locked within it is refused at once, not woken and dismissed
