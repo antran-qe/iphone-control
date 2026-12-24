@@ -11,8 +11,6 @@
 //!   phone is read surely unlocked, or when the code was surely not submitted.
 //!
 //! Neither the PIN nor any digit of it is put in a reason or a log line; the reasons hold no digit at all.
-// `ensure` calls it in the next step of phase 4b; until then only the tests do
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::future::Future;
 use std::time::Duration;

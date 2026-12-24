@@ -16,8 +16,9 @@ use crate::dispatch::tests::{PREFLIGHT, Rig, SCREEN, SCREEN_STATE, device, error
 const LOCKED: LockCheck = LockCheck { locked: true, uncertain: false };
 const UNLOCKED: LockCheck = LockCheck { locked: false, uncertain: false };
 const UNCERTAIN: LockCheck = LockCheck { locked: false, uncertain: true };
-const PASSCODE: &str =
-    "The phone is locked with a passcode; automatic unlock isn't available on Android yet, unlock it by hand";
+/// A passcode and no PIN saved for the phone ([`crate::unlock`])
+const PASSCODE: &str = "The phone is locked with a passcode and no PIN is saved for it; unlock it by hand, or, if it is \
+                        a PIN, save it with iphone-control passcode set to unlock automatically";
 const UNLOCK_NOTE: &str = " (the phone was locked and was unlocked first, which took ";
 /// The iOS daemon's words (`ictl-daemon/src/tools/input/gesture.rs` `prepare_coordinates`)
 const VIEW_CHANGED: &str = "The display changed or its geometry is unavailable. Retry on the new picture.";

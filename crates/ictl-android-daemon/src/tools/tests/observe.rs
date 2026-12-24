@@ -20,8 +20,9 @@ const PERMISSIONS: &str = "com.google.android.permissioncontroller";
 const LOCKED: LockCheck = LockCheck { locked: true, uncertain: false };
 const UNLOCKED: LockCheck = LockCheck { locked: false, uncertain: false };
 const UNCERTAIN: LockCheck = LockCheck { locked: false, uncertain: true };
-const PASSCODE: &str =
-    "The phone is locked with a passcode; automatic unlock isn't available on Android yet, unlock it by hand";
+/// A passcode and no PIN saved for the phone ([`crate::unlock`])
+const PASSCODE: &str = "The phone is locked with a passcode and no PIN is saved for it; unlock it by hand, or, if it is \
+                        a PIN, save it with iphone-control passcode set to unlock automatically";
 const UNLOCK_NOTE: &str = " (the phone was locked and was unlocked first, which took ";
 
 /// The tree of the fixture `name` (`ictl-android/tests/fixtures/tree`), read as the Google profile reads it

@@ -285,4 +285,5 @@ mod tests {
     mod logs;
     mod observe;
     mod text;
+    mod unlock;
 }
