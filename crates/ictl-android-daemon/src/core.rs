@@ -20,6 +20,7 @@ use crate::apps::Installed;
 use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
 use crate::mjpeg::MjpegRoute;
+use crate::secrets::Secrets;
 use crate::select::Apart;
 use crate::state::{self, Saved};
 use crate::supervise::{self, Conn, Launch, Supervisor};
@@ -100,6 +101,8 @@ pub(crate) struct Inner {
     pub(crate) cache: Caches,
     /// What is known of the lock screen ([`crate::unlock`]); forgotten with the device
     pub(crate) unlock: Unlock,
+    /// The passcode files and the records of auto-unlock disabled, under [`Config::root`]
+    pub(crate) secrets: Secrets,
     /// The packages installed ([`crate::tools::apps::installed`]); forgotten with the device
     pub(crate) apps: Installed,
 }
@@ -171,6 +174,8 @@ impl Daemon {
             pinned_by_env: cfg.device.is_some(),
             ..Default::default()
         };
+        let secrets = Secrets::new(&cfg.root);
+        migrate_unlock_disabled(&secrets);
         Arc::new(Self {
             cfg,
             inner: Mutex::new(Inner {
@@ -185,6 +190,7 @@ impl Daemon {
                 agent: Supervisor::default(),
                 cache: Caches::default(),
                 unlock: Unlock::default(),
+                secrets,
                 apps: Installed::default(),
             }),
             snap: watch::channel(first).0,
@@ -225,6 +231,13 @@ impl Daemon {
         s.maintenance = self.cfg.maintenance_active();
         s.instance = Some(self.identity());
         s.task_opening = self.task_opening.load(Ordering::SeqCst);
+        // read when asked, files of a few bytes: a device saved or reset by hand shows at once
+        let id = s.device.as_ref().and_then(|d| DeviceId::parse(&d.udid));
+        if let Some(id) = id {
+            let secrets = Secrets::new(&self.cfg.root);
+            s.auto_unlock = secrets.has_passcode(&id);
+            s.unlock_disabled = secrets.flag(&id).is_disabled();
+        }
         s
     }
 
@@ -480,6 +493,38 @@ impl Daemon {
     /// The device controlled now, by its udid, as last published
     pub(crate) fn controlled_udid(&self) -> Option<String> {
         self.snap.borrow().device.as_ref().map(|d| d.udid.clone())
+    }
+}
+
+/// At start-up, before any device is unlocked: brings an older version's single flag, or a change a crash cut short,
+/// into line with the per-device records ([`ictl_unlock::DisableStore::migrate`]). One that fails is logged and
+/// changes nothing: until the files are in line every device counts as disabled ([`ictl_unlock::DeviceFlag::is_disabled`]
+/// fails closed), and the next change tries again
+fn migrate_unlock_disabled(secrets: &Secrets) {
+    match secrets.disabled().migrate() {
+        Ok(ictl_unlock::Migration::None) => {}
+        Ok(ictl_unlock::Migration::Legacy) => tracing::warn!(
+            "{}",
+            ictl_l10n::log_tr!(
+                "旧版本停用了自动解锁（不知道是哪台设备），现在每台设备都停用，用 unlock-reset 逐台恢复",
+                "An older version disabled auto-unlock without saying for which device: it is now disabled for every device; re-enable each with unlock-reset"
+            )
+        ),
+        Ok(ictl_unlock::Migration::Orphan(name)) => tracing::warn!(
+            "{}",
+            ictl_l10n::log_trf!(
+                "上次改停用标记时中断了，保守起见 {} 的自动解锁保持停用",
+                "Changing the disabled record was cut short last time: auto-unlock stays disabled for {} to be safe",
+                name.as_deref().unwrap_or(ictl_l10n::tr!("所有设备", "every device"))
+            )
+        ),
+        Err(e) => tracing::warn!(
+            "{}",
+            ictl_l10n::log_trf!(
+                "整理自动解锁停用记录失败，所有设备暂时停用自动解锁（修好后重启守护进程或运行 unlock-reset）：{e}",
+                "Tidying the auto-unlock disabled records failed, so auto-unlock is off for every device for now (restart the daemon or run unlock-reset once fixed): {e}"
+            )
+        ),
     }
 }
 

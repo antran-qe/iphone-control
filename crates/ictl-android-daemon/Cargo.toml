@@ -20,6 +20,7 @@ ictl-l10n.workspace = true
 ictl-protocol.workspace = true
 ictl-tasks.workspace = true
 ictl-types.workspace = true
+ictl-unlock.workspace = true
 ictl-ui.workspace = true
 libc.workspace = true
 serde.workspace = true

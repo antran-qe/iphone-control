@@ -1646,6 +1646,7 @@ dependencies = [
  "ictl-tasks",
  "ictl-types",
  "ictl-ui",
+ "ictl-unlock",
  "libc",
  "serde",
  "serde_json",

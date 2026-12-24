@@ -287,7 +287,7 @@ impl DeviceFlag {
 
     /// Records this device as disabled on disk before returning. Only after that may a digit that could complete the
     /// passcode be entered. Fails, writing nothing, if a leftover legacy shadow can't be migrated first.
-    pub(crate) fn disable(&self, why: &str) -> io::Result<()> {
+    pub fn disable(&self, why: &str) -> io::Result<()> {
         let _lock = self.store.lock()?;
         self.store.migrate_locked()?;
         write(&self.store.dir, &self.name, &format!("{} {why}\n", now()))
@@ -295,7 +295,7 @@ impl DeviceFlag {
 
     /// Removes this device's record once the passcode was confirmed to have unlocked the phone, or confirmed not to
     /// have been submitted.
-    pub(crate) fn clear(&self) -> io::Result<()> {
+    pub fn clear(&self) -> io::Result<()> {
         let _lock = self.store.lock()?;
         self.store.migrate_locked()?;
         remove(&self.store.dir, &self.name)
