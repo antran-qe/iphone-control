@@ -640,8 +640,9 @@ async fn passcode(cli: &Cli, force: bool, platform: Platform) -> anyhow::Result<
 }
 
 /// The channel an alert goes to as far as setup offers one: choosing one clears the others (the file can still hold
-/// several by hand; the daemon sends to every one filled in)
-#[derive(Clone, Copy, Debug)]
+/// several by hand; the daemon sends to every one filled in). No `Debug`: it holds the Bark key, the Telegram token
+/// and the webhook URL, which are never printed
+#[derive(Clone, Copy)]
 enum Channel<'a> {
     None,
     Bark { key: &'a str, server: &'a str },
