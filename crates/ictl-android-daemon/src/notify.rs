@@ -15,7 +15,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::core::{Current, Daemon, Inner};
 
 mod watch;
-pub(crate) use watch::{AgentWatch, OfflineWatch};
+pub(crate) use watch::{AgentWatch, OfflineWatch, Seen};
 
 /// What Bark collects the Android daemon's alerts under
 const GROUP: &str = "Android";
@@ -33,6 +33,10 @@ pub(crate) enum Event {
     /// The device under test (the one controlled last) can't be used for `minutes`. `name`: that device's name,
     /// `None` when no device was found since the daemon started; `now_using`: the device the daemon controls instead
     DeviceOffline { minutes: u64, name: Option<String>, now_using: Option<String> },
+    /// Devices are found (adb lists them, usable or not) and none has been controlled since the daemon started, for
+    /// `minutes`; `state`: the daemon's state for people when it says why (never a serial). Told under
+    /// [`Event::DeviceOffline`]'s key, in its place: no sample of its own
+    Uncontrolled { minutes: u64, state: Option<String> },
     /// That device is back, after `minutes` away; `still_using`: the other device the daemon keeps controlling
     DeviceOnline { minutes: u64, name: String, still_using: Option<String> },
     /// The saved PIN didn't unlock the phone (or it can't be told whether it was submitted, the record kept):
@@ -57,7 +61,7 @@ impl Event {
     /// What the dedup knows the event by: one of a key is told once until cleared or its cooldown passed
     pub(crate) fn key(&self) -> &'static str {
         match self {
-            Self::DeviceOffline { .. } => "offline",
+            Self::DeviceOffline { .. } | Self::Uncontrolled { .. } => "offline",
             Self::DeviceOnline { .. } => "online",
             Self::UnlockDisabled => "unlock",
             Self::NeedsTrust => "trust",
@@ -76,6 +80,7 @@ impl Event {
             Self::NeedsTrust => None,
             Self::DaemonRestarted { .. } => Some(ictl_notify::run_state::ALERT_COOLDOWN),
             Self::DeviceOffline { .. }
+            | Self::Uncontrolled { .. }
             | Self::DeviceOnline { .. }
             | Self::UnlockDisabled
             | Self::AgentDown { .. }
@@ -139,6 +144,22 @@ impl Event {
                 )
                 .into(),
             ),
+            Self::Uncontrolled { minutes, state } => {
+                let state = state
+                    .as_deref()
+                    .map(|s| {
+                        let s = short(s, WHY_WORDS);
+                        ictl_l10n::trf!("\n状态：{s}", "\nState: {s}")
+                    })
+                    .unwrap_or_default();
+                (
+                    ictl_l10n::trf!("{minutes} 分钟没有控制安卓设备", "No Android device controlled for {minutes} minutes"),
+                    ictl_l10n::trf!(
+                        "找到了安卓设备，但守护进程启动以来没有控制其中任何一台。{state}\n用 iphone-control status 看原因，用 iphone-control select 选一台。",
+                        "Android devices were found, but the daemon hasn't controlled any of them since it started.{state}\nSee why with iphone-control status; choose one with iphone-control select."
+                    ),
+                )
+            }
             Self::DeviceOnline { minutes, name, still_using } => (
                 ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"),
                 match still_using {
@@ -411,10 +432,11 @@ impl Daemon {
     /// debugging to be allowed while none can be used: told once, until the state is another
     pub(crate) fn watch(&self, g: &mut Inner) {
         let chosen = self.cfg.device.as_deref().or(g.saved.selected.as_deref()).and_then(|d| DeviceId::parse(d.trim()));
+        let seen = self.seen(g);
         let current = g.current.as_ref().map(|c| (&c.id, called(c)));
         let present = |id: &DeviceId| g.found.device(id).is_some();
         let offline =
-            g.alerts.offline.observe(Instant::now(), self.cfg.offline_alert, current, chosen.as_ref(), &present);
+            g.alerts.offline.observe(Instant::now(), self.cfg.offline_alert, current, chosen.as_ref(), &present, &seen);
         if let Some(e) = offline {
             g.alerts.push(e);
         }
@@ -422,6 +444,26 @@ impl Daemon {
             g.alerts.push(Event::NeedsTrust);
         } else {
             g.alerts.dedup.clear(Event::NeedsTrust.key());
+        }
+    }
+
+    /// What the round found, for the watch while no device has been controlled ([`Seen`]): nothing adb lists; a device
+    /// waiting for its USB debugging to be allowed (its own alert), or the default instance beside named ones with no
+    /// device selected for it (by design), told nothing; else devices none of which is controlled, with the state when
+    /// it says why. That state is one that names no serial: another instance's, or a selection to make
+    fn seen(&self, g: &Inner) -> Seen {
+        if g.found.devices.is_empty() && g.found.unusable.is_empty() {
+            return Seen::Nothing;
+        }
+        let selected = self.cfg.device.is_some() || g.saved.selected.is_some();
+        match &g.state {
+            DeviceState::NeedsTrust => Seen::Quiet,
+            // with nothing selected, only the default instance beside named ones needs a selection
+            DeviceState::NeedsSelection if !selected => Seen::Quiet,
+            s @ (DeviceState::ClaimedElsewhere { .. } | DeviceState::NeedsSelection) => {
+                Seen::Uncontrolled { state: Some(crate::core::describe_state(s)) }
+            }
+            _ => Seen::Uncontrolled { state: None },
         }
     }
 

@@ -18,7 +18,8 @@ const AGENT_DOWN_STARTS: u32 = 3;
 ///   again and not controlled, or another one pinned or selected, the one controlled takes its place (the user moved
 ///   on);
 /// - away for the limit (`OFFLINE_ALERT_MIN`) it is told once, and once when it is back; a shorter drop, never;
-/// - no device controlled since the watch started is told the same way, and the first one controlled after that
+/// - no device controlled since the watch started is told the same way, and the first one controlled after that; how
+///   depends on what the rounds found ([`Seen`]): no device at all, or devices none of which is controlled
 #[derive(Debug)]
 pub(crate) struct OfflineWatch {
     under: UnderTest,
@@ -38,6 +39,19 @@ impl UnderTest {
     fn device(id: &DeviceId, name: &str) -> Self {
         Self::Device { id: id.clone(), name: name.to_owned(), away: None }
     }
+}
+
+/// What a round found of the devices, for [`OfflineWatch`] while no device has been controlled since it started
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// No device at all: none adb lists, usable or not
+    Nothing,
+    /// Devices adb lists (usable or not), none controlled. `state`: the daemon's state for people when it says why
+    /// (never a serial)
+    Uncontrolled { state: Option<String> },
+    /// Nothing to tell: another alert says it (a device waiting for its USB debugging to be allowed), or it is so by
+    /// design (the default instance beside named ones, no device selected for it)
+    Quiet,
 }
 
 /// A time away: since when, and whether it was told
@@ -73,8 +87,8 @@ impl OfflineWatch {
     }
 
     /// What the round at `now` found: `current`, the device controlled (its id and name); `chosen`, the one pinned or
-    /// selected; `present`, whether a device is among those found. What to tell of the device under test, `after`
-    /// the limit of a time away (zero: never told, still tracked)
+    /// selected; `present`, whether a device is among those found; `seen`, what was found when nothing is controlled.
+    /// What to tell of the device under test, `after` the limit of a time away (zero: never told, still tracked)
     pub(crate) fn observe(
         &mut self,
         now: Instant,
@@ -82,6 +96,7 @@ impl OfflineWatch {
         current: Option<(&DeviceId, &str)>,
         chosen: Option<&DeviceId>,
         present: &dyn Fn(&DeviceId) -> bool,
+        seen: &Seen,
     ) -> Option<Event> {
         match &mut self.under {
             UnderTest::Nothing(away) => match current {
@@ -94,11 +109,16 @@ impl OfflineWatch {
                     self.under = UnderTest::device(id, name);
                     back
                 }
-                None => away.due(now, after).then(|| Event::DeviceOffline {
-                    minutes: away.minutes(now),
-                    name: None,
-                    now_using: None,
-                }),
+                None => {
+                    let minutes = away.minutes(now);
+                    let e = match seen {
+                        // not told, and not spent: still told once it is another
+                        Seen::Quiet => return None,
+                        Seen::Nothing => Event::DeviceOffline { minutes, name: None, now_using: None },
+                        Seen::Uncontrolled { state } => Event::Uncontrolled { minutes, state: state.clone() },
+                    };
+                    away.due(now, after).then_some(e)
+                }
             },
             UnderTest::MovedOn => {
                 if let Some((id, name)) = current {

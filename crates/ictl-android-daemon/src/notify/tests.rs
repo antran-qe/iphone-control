@@ -29,7 +29,8 @@ fn every_event_has_a_sample_and_a_unique_key() {
     let mut keys: Vec<&str> = samples.iter().map(Event::key).collect();
     keys.sort_unstable();
     keys.dedup();
-    // each event has a key of its own: eight unique keys among eight samples is every event once
+    // each event has a key of its own (`Uncontrolled` is told under `offline`, in place of `DeviceOffline`): eight
+    // unique keys among eight samples is every key once
     assert_eq!(keys.len(), samples.len(), "{keys:?}");
     assert_eq!(samples.len(), 8, "a new event adds its sample");
     assert_eq!(keys, ["agent", "agent-back", "daemon", "offline", "online", "task-waiting", "trust", "unlock"]);
@@ -85,6 +86,23 @@ fn offline_without_another_device_waits_and_with_none_ever_says_so() {
     let (title, body) = words(&none, Lang::Zh);
     assert_eq!(title, "10 分钟没有安卓设备");
     assert!(body.contains("守护进程启动以来没有找到安卓设备"), "{body}");
+}
+
+#[test]
+fn devices_none_controlled_say_the_state_and_what_to_run() {
+    let e = Event::Uncontrolled { minutes: 10, state: Some("held by the instance x".into()) };
+    let (title, body) = words(&e, Lang::En);
+    assert_eq!(title, "No Android device controlled for 10 minutes");
+    assert!(body.contains("Android devices were found, but the daemon hasn't controlled any of them"), "{body}");
+    assert!(body.contains("\nState: held by the instance x\n"), "{body}");
+    assert!(body.contains("iphone-control status") && body.contains("iphone-control select"), "{body}");
+    let (title, body) = words(&e, Lang::Zh);
+    assert_eq!(title, "10 分钟没有控制安卓设备");
+    assert!(body.contains("找到了安卓设备") && body.contains("\n状态：held by the instance x\n"), "{body}");
+    assert!(body.contains("iphone-control status") && body.contains("iphone-control select"), "{body}");
+    let (_, body) = words(&Event::Uncontrolled { minutes: 10, state: None }, Lang::En);
+    assert!(!body.contains("State:"), "{body}");
+    assert_eq!(e.key(), "offline", "one time without a device: told once, either way");
 }
 
 #[test]

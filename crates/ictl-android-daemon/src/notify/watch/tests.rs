@@ -38,7 +38,8 @@ impl Rounds {
         chosen: Option<&DeviceId>,
         found: &[DeviceId],
     ) -> Option<Event> {
-        self.watch.observe(self.t0 + at, after, current, chosen, &|id| found.contains(id))
+        let seen = if found.is_empty() { Seen::Nothing } else { Seen::Uncontrolled { state: None } };
+        self.watch.observe(self.t0 + at, after, current, chosen, &|id| found.contains(id), &seen)
     }
 
     /// A round with the Pixel gone, nothing controlled
@@ -170,21 +171,53 @@ fn no_device_since_start_alerts_once() {
     let t0 = Instant::now();
     let mut watch = OfflineWatch::new(t0);
     let none = |_: &DeviceId| false;
-    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, None, None, &none), None);
+    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, None, None, &none, &Seen::Nothing), None);
     assert_eq!(
-        watch.observe(t0 + MIN * 10, LIMIT, None, None, &none),
+        watch.observe(t0 + MIN * 10, LIMIT, None, None, &none, &Seen::Nothing),
         Some(Event::DeviceOffline { minutes: 10, name: None, now_using: None })
     );
-    assert_eq!(watch.observe(t0 + MIN * 20, LIMIT, None, None, &none), None, "once");
+    assert_eq!(watch.observe(t0 + MIN * 20, LIMIT, None, None, &none, &Seen::Nothing), None, "once");
     let found = |id: &DeviceId| *id == emu();
     assert_eq!(
-        watch.observe(t0 + MIN * 25, LIMIT, Some((&emu(), EMU)), None, &found),
+        watch.observe(t0 + MIN * 25, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Nothing),
         Some(Event::DeviceOnline { minutes: 25, name: EMU.into(), still_using: None })
     );
-    assert_eq!(watch.observe(t0 + MIN * 26, LIMIT, Some((&emu(), EMU)), None, &found), None);
+    assert_eq!(watch.observe(t0 + MIN * 26, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Nothing), None);
     // a device in time says nothing
     let mut watch = OfflineWatch::new(t0);
-    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, Some((&emu(), EMU)), None, &found), None);
+    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Nothing), None);
+}
+
+#[test]
+fn devices_none_controlled_are_told_as_such_and_quiet_ones_not_at_all() {
+    let t0 = Instant::now();
+    let none = |_: &DeviceId| false;
+    let held = Seen::Uncontrolled { state: Some("held by x".into()) };
+    let mut watch = OfflineWatch::new(t0);
+    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, None, None, &none, &held), None);
+    assert_eq!(
+        watch.observe(t0 + MIN * 10, LIMIT, None, None, &none, &held),
+        Some(Event::Uncontrolled { minutes: 10, state: Some("held by x".into()) })
+    );
+    // one time without a device, whatever is found: told once
+    assert_eq!(watch.observe(t0 + MIN * 11, LIMIT, None, None, &none, &Seen::Nothing), None, "once");
+    let found = |id: &DeviceId| *id == emu();
+    assert_eq!(
+        watch.observe(t0 + MIN * 12, LIMIT, Some((&emu(), EMU)), None, &found, &held),
+        Some(Event::DeviceOnline { minutes: 12, name: EMU.into(), still_using: None })
+    );
+    // quiet: never told, and not spent, so what is found after that is told
+    let mut watch = OfflineWatch::new(t0);
+    assert_eq!(watch.observe(t0 + MIN * 30, LIMIT, None, None, &none, &Seen::Quiet), None);
+    assert_eq!(watch.observe(t0 + MIN * 31, LIMIT, None, None, &none, &Seen::Quiet), None);
+    assert_eq!(
+        watch.observe(t0 + MIN * 32, LIMIT, None, None, &none, &Seen::Nothing),
+        Some(Event::DeviceOffline { minutes: 32, name: None, now_using: None })
+    );
+    // controlled after a quiet time: nothing to say it is back from
+    let mut watch = OfflineWatch::new(t0);
+    assert_eq!(watch.observe(t0 + MIN * 30, LIMIT, None, None, &none, &Seen::Quiet), None);
+    assert_eq!(watch.observe(t0 + MIN * 31, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Quiet), None);
 }
 
 #[test]
@@ -196,7 +229,7 @@ fn zero_limit_never_alerts() {
     assert_eq!(r.see(MIN * 61, off, Some((&pixel(), PIXEL)), None, &[pixel()]), None);
     let t0 = Instant::now();
     let mut watch = OfflineWatch::new(t0);
-    assert_eq!(watch.observe(t0 + MIN * 600, off, None, None, &|_| false), None);
+    assert_eq!(watch.observe(t0 + MIN * 600, off, None, None, &|_| false, &Seen::Nothing), None);
     // still tracked meanwhile: turned on, the Pixel's time away counts from when it went
     let mut r = Rounds::new(off);
     assert_eq!(r.see(MIN, off, None, None, &[]), None);
