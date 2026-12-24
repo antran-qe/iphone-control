@@ -2229,6 +2229,7 @@ dependencies = [
  "ictl-fs",
  "ictl-l10n",
  "ictl-mcp",
+ "ictl-notify",
  "ictl-sign",
  "ictl-update",
  "ictl-viewer",

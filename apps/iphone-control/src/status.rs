@@ -233,8 +233,40 @@ fn render(s: Snapshot) -> String {
     out
 }
 
+/// The Bark group of the alerts of `platform`'s phones
+pub(crate) fn group(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Ios => "iPhone",
+        Platform::Android => "Android",
+    }
+}
+
+/// Every alert's sample on `platform` — (name, title, body) — about `device`, the phone the daemon controls (none:
+/// a sample name). The Android ones call a phone by its name as the daemon's alerts do, Android when it has none
+fn samples(
+    platform: Platform,
+    device: Option<&ictl_daemon::protocol::DeviceInfo>,
+) -> Vec<(&'static str, String, String)> {
+    match platform {
+        Platform::Ios => {
+            let target =
+                device.map_or_else(ictl_daemon::notify::Target::sample, |d| ictl_daemon::notify::Target::of(Some(d)));
+            ictl_daemon::notify::Event::samples()
+                .iter()
+                .map(|e| {
+                    let (title, body) = e.title_body(&target);
+                    (e.sample_name(), title, body)
+                })
+                .collect()
+        }
+        Platform::Android => match device.map(|d| d.name.trim()).filter(|n| !n.is_empty()) {
+            Some(name) => ictl_android_daemon::notify::sample_events_for(name),
+            None => ictl_android_daemon::notify::sample_events(),
+        },
+    }
+}
+
 pub(crate) async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&str>) -> anyhow::Result<()> {
-    use ictl_daemon::notify::{Event, Target, send};
     let cfg = ictl_daemon::Config::from_env(data_dir).notify;
     let channels = cfg.channels();
     if channels == 0 {
@@ -247,28 +279,29 @@ pub(crate) async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&st
             )
         );
     }
-    let events: Vec<Event> =
-        Event::samples().into_iter().filter(|e| only.is_none_or(|n| e.sample_name() == n)).collect();
+    let platform = crate::cli_platform();
+    // the device the daemon controls, as a real notification names it; without the daemon, a sample
+    let device = match tokio::time::timeout(Duration::from_secs(2), snapshot(socket)).await {
+        Ok(Ok(s)) => s.device,
+        _ => None,
+    };
+    let all = samples(platform, device.as_ref());
+    let events: Vec<_> = all.iter().filter(|(name, ..)| only.is_none_or(|n| *name == n)).collect();
     if events.is_empty() {
-        let names: Vec<&str> = Event::samples().iter().map(|e| e.sample_name()).collect();
+        let names: Vec<&str> = all.iter().map(|(name, ..)| *name).collect();
         bail!("{}", ictl_l10n::trf!("没有这类事件，可选：{}", "No such event; choose from: {}", names.join(" / ")));
     }
-    // the device the daemon controls, as a real notification names it; without the daemon, a sample
-    let target = match tokio::time::timeout(Duration::from_secs(2), snapshot(socket)).await {
-        Ok(Ok(s)) if s.device.is_some() => Target::of(s.device.as_ref()),
-        _ => Target::sample(),
-    };
     let mut failed = 0;
-    for e in &events {
-        let (title, body) = e.title_body(&target);
-        let ok = send(&cfg, &ictl_l10n::trf!("[测试] {title}", "[test] {title}"), &body).await;
+    for (name, title, body) in events {
+        let ok =
+            ictl_notify::send(&cfg, group(platform), &ictl_l10n::trf!("[测试] {title}", "[test] {title}"), body).await;
         println!(
             "{}",
             ictl_l10n::trf!(
                 "{} {:<14} {title}（{ok}/{channels} 个渠道成功）",
                 "{} {:<14} {title} ({ok}/{channels} channels succeeded)",
                 if ok == channels { "✅" } else { "❌" },
-                e.sample_name()
+                name
             )
         );
         failed += usize::from(ok < channels);
@@ -395,5 +428,34 @@ mod tests {
         let text = render_en(s);
         assert!(text.contains("Tab (SM-X1 Android 15, B)"), "{text}");
         assert!(!text.contains(" iOS "), "{text}");
+    }
+
+    /// `notify-test` on an Android machine sends the Android alerts, the controlled phone named in them as the
+    /// daemon's own alerts name it, and "Android" without one; an iPhone's are the iOS alerts
+    #[test]
+    fn notify_test_on_android_uses_android_samples() {
+        let keys = ["offline", "online", "unlock", "trust", "agent", "agent-back", "daemon", "task-waiting"];
+        let names = |samples: &[(&'static str, String, String)]| samples.iter().map(|(n, _, _)| *n).collect::<Vec<_>>();
+        let phone = ictl_daemon::protocol::DeviceInfo {
+            udid: "A".into(),
+            name: "  Pixel Test ".into(),
+            product_type: "Pixel 8a".into(),
+            product_version: "16".into(),
+        };
+        let named = with_lang(Lang::En, || samples(Platform::Android, Some(&phone)));
+        assert_eq!(names(&named), keys);
+        assert!(named.iter().any(|(_, title, body)| title.contains("Pixel Test") || body.contains("Pixel Test")));
+        assert!(named.iter().all(|(_, title, body)| !title.contains(" Pixel Test") && !body.contains("  Pixel")));
+        let unnamed = ictl_daemon::protocol::DeviceInfo { name: " ".into(), ..phone };
+        for device in [None, Some(&unnamed)] {
+            let samples = with_lang(Lang::En, || samples(Platform::Android, device));
+            assert_eq!(names(&samples), keys);
+            assert!(samples.iter().any(|(_, title, _)| title.contains("Android")), "{samples:?}");
+        }
+        let ios = with_lang(Lang::En, || samples(Platform::Ios, None));
+        assert!(!names(&ios).contains(&"agent"), "{:?}", names(&ios));
+        assert_eq!(names(&ios).len(), 10);
+        assert_eq!(group(Platform::Android), "Android");
+        assert_eq!(group(Platform::Ios), "iPhone");
     }
 }

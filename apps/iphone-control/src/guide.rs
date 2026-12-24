@@ -175,8 +175,7 @@ enum Item {
     Mcp,
 }
 
-/// The menu of `setup --reconfigure` for `platform`: an Android phone has no Apple ID, and no notifications yet (the
-/// Android daemon sends none)
+/// The menu of `setup --reconfigure` for `platform`: an Android phone has no Apple ID
 fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
     let all = (Item::All, ictl_l10n::tr!("全部重新走一遍", "All of it"));
     let language = (Item::Language, ictl_l10n::tr!("语言", "Language"));
@@ -210,6 +209,7 @@ fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
                 ictl_l10n::tr!("手机（连接、USB 调试、agent 的 APK）", "Phone (connection, USB debugging, agent APKs)"),
             ),
             passcode,
+            notify,
             mcp,
         ],
     }
@@ -438,9 +438,9 @@ fn proxy(env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<b
     Ok(env.set("HTTPS_PROXY", Some(&url))? | a)
 }
 
-/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android no notification is sent: what
-/// is left is the program's own update and the agent's two APK files, which the phone step offers to download
-/// (`android_setup`), both from GitHub
+/// Why a proxy may be wanted: what goes out to the internet on `platform`. On Android: the program's own update and
+/// the agent's two APK files, which the phone step offers to download (`android_setup`), both from GitHub, and the
+/// alerts
 fn proxy_reason(platform: Platform) -> &'static str {
     match platform {
         Platform::Ios => ictl_l10n::tr!(
@@ -448,8 +448,8 @@ fn proxy_reason(platform: Platform) -> &'static str {
             "Downloading the developer disk image and WebDriverAgent, signing in to the Apple ID and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
         ),
         Platform::Android => ictl_l10n::tr!(
-            "升级本程序（iphone-control update）和下载代理的 APK 文件都要访问 GitHub；直连访问 GitHub 慢的话可以设代理。",
-            "Updating the program (iphone-control update) and downloading the agent's APK files go out to GitHub; set a proxy if GitHub is slow to reach directly."
+            "升级本程序（iphone-control update）、下载代理的 APK 文件、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。",
+            "Updating the program (iphone-control update), downloading the agent's APK files and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
         ),
     }
 }
@@ -639,13 +639,78 @@ async fn passcode(cli: &Cli, force: bool, platform: Platform) -> anyhow::Result<
     }
 }
 
-/// Asks for a notification channel (iOS: the Android daemon sends none). Returns whether the file changed, and the
-/// settings to test if there are any
-fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option<ictl_daemon::config::NotifyConfig>)> {
-    let bark = env.get(ictl_daemon::protocol::env::BARK_KEY);
-    let tg = env.get(ictl_daemon::protocol::env::TG_BOT_TOKEN).zip(env.get(ictl_daemon::protocol::env::TG_CHAT_ID));
-    println!("{}", notify_intro(Platform::Ios));
-    if !force && (bark.is_some() || tg.is_some()) {
+/// The channel an alert goes to as far as setup offers one: choosing one clears the others (the file can still hold
+/// several by hand; the daemon sends to every one filled in)
+#[derive(Clone, Copy, Debug)]
+enum Channel<'a> {
+    None,
+    Bark { key: &'a str, server: &'a str },
+    Telegram { token: &'a str, chat: &'a str },
+    Slack(&'a str),
+}
+
+/// Writes `channel` into `env` and clears the variables of the others (`BARK_SERVER` stays: it is a server, not a
+/// channel). Returns whether the file changed
+fn apply_channel(env: &mut EnvFile, channel: Channel) -> anyhow::Result<bool> {
+    use ictl_daemon::protocol::env::{BARK_KEY, BARK_SERVER, SLACK_WEBHOOK_URL, TG_BOT_TOKEN, TG_CHAT_ID};
+    let mut changed = false;
+    let (bark, token, chat, slack) = match channel {
+        Channel::None => (None, None, None, None),
+        Channel::Bark { key, server } => {
+            changed |= env.set(BARK_SERVER, Some(server))?;
+            (Some(key), None, None, None)
+        }
+        Channel::Telegram { token, chat } => (None, Some(token), Some(chat), None),
+        Channel::Slack(url) => (None, None, None, Some(url)),
+    };
+    changed |= env.set(BARK_KEY, bark)?;
+    changed |= env.set(TG_BOT_TOKEN, token)?;
+    changed |= env.set(TG_CHAT_ID, chat)?;
+    changed |= env.set(SLACK_WEBHOOK_URL, slack)?;
+    Ok(changed)
+}
+
+/// Whether `url` can be a Slack Incoming Webhook: `https://hooks.slack.com/…`
+fn slack_url_ok(url: &str) -> bool {
+    url.trim().strip_prefix("https://hooks.slack.com/").is_some_and(|rest| !rest.is_empty())
+}
+
+/// Asks for the Slack webhook URL (hidden, never printed back) until it is one, or the answer is empty. `None`: gave up
+fn ask_slack_url() -> anyhow::Result<Option<String>> {
+    loop {
+        let url = crate::read_secret(ictl_l10n::tr!(
+            "  Slack Incoming Webhook 的 URL（输入不显示，直接回车放弃）: ",
+            "  Slack Incoming Webhook URL (hidden; Enter to give up): "
+        ))?;
+        let url = url.trim();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        if slack_url_ok(url) {
+            return Ok(Some(url.to_string()));
+        }
+        println!(
+            "{}",
+            ictl_l10n::tr!(
+                "  这不是 Incoming Webhook 的地址：它应该以 https://hooks.slack.com/ 开头",
+                "  That is not an Incoming Webhook URL: it must start with https://hooks.slack.com/"
+            )
+        );
+    }
+}
+
+/// Asks for a notification channel. Returns whether the file changed, and the settings to test if there are any
+fn notifications(
+    env: &mut EnvFile,
+    force: bool,
+    platform: Platform,
+) -> anyhow::Result<(bool, Option<ictl_daemon::config::NotifyConfig>)> {
+    use ictl_daemon::protocol::env::{BARK_KEY, SLACK_WEBHOOK_URL, TG_BOT_TOKEN, TG_CHAT_ID};
+    let bark = env.get(BARK_KEY);
+    let tg = env.get(TG_BOT_TOKEN).zip(env.get(TG_CHAT_ID));
+    let slack = env.get(SLACK_WEBHOOK_URL);
+    println!("{}", notify_intro(platform));
+    if !force && (bark.is_some() || tg.is_some() || slack.is_some()) {
         println!("{}", ictl_l10n::tr!("  已配置", "  Already configured"));
         return Ok((false, None));
     }
@@ -655,17 +720,19 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
             ictl_l10n::tr!("不需要", "None"),
             ictl_l10n::tr!("Bark（iPhone 上的 App）", "Bark (an iPhone app)"),
             "Telegram",
+            ictl_l10n::tr!("Slack（频道的 Incoming Webhook）", "Slack (a channel's Incoming Webhook)"),
         ],
         if bark.is_some() {
             1
         } else if tg.is_some() {
             2
+        } else if slack.is_some() {
+            3
         } else {
             0
         },
     )?;
-    let mut changed = false;
-    match pick {
+    let changed = match pick {
         1 => {
             let key = crate::read_secret(ictl_l10n::tr!(
                 "  Bark 的 key（App 里复制的地址里那一段，输入不显示）: ",
@@ -678,13 +745,8 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
                 "  Bark 服务器（回车用 https://api.day.app）: ",
                 "  Bark server (Enter for https://api.day.app): "
             ))?;
-            changed |= env.set(ictl_daemon::protocol::env::BARK_KEY, Some(&key))?;
-            changed |= env.set(
-                ictl_daemon::protocol::env::BARK_SERVER,
-                Some(if server.is_empty() { "https://api.day.app" } else { &server }),
-            )?;
-            changed |= env.set(ictl_daemon::protocol::env::TG_BOT_TOKEN, None)?
-                | env.set(ictl_daemon::protocol::env::TG_CHAT_ID, None)?;
+            let server = if server.is_empty() { "https://api.day.app" } else { &server };
+            apply_channel(env, Channel::Bark { key: &key, server })?
         }
         2 => {
             let token = crate::read_secret(ictl_l10n::tr!(
@@ -698,25 +760,24 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
             if token.is_empty() || chat.is_empty() {
                 bail!("{}", ictl_l10n::tr!("token 和 chat id 都要填", "Both the token and the chat id are needed"));
             }
-            changed |= env.set(ictl_daemon::protocol::env::TG_BOT_TOKEN, Some(&token))?
-                | env.set(ictl_daemon::protocol::env::TG_CHAT_ID, Some(&chat))?;
-            changed |= env.set(ictl_daemon::protocol::env::BARK_KEY, None)?;
+            apply_channel(env, Channel::Telegram { token: &token, chat: &chat })?
         }
-        _ => {
-            changed |= env.set(ictl_daemon::protocol::env::BARK_KEY, None)?
-                | env.set(ictl_daemon::protocol::env::TG_BOT_TOKEN, None)?
-                | env.set(ictl_daemon::protocol::env::TG_CHAT_ID, None)?;
-            return Ok((changed, None));
+        3 => {
+            let Some(url) = ask_slack_url()? else {
+                println!("{}", ictl_l10n::tr!("  没有改动", "  Nothing changed"));
+                return Ok((false, None));
+            };
+            apply_channel(env, Channel::Slack(&url))?
         }
-    }
+        _ => return Ok((apply_channel(env, Channel::None)?, None)),
+    };
     if !changed {
         return Ok((false, None));
     }
     Ok((true, Some(ictl_daemon::config::NotifyConfig::from_env(|k| env.get(k)))))
 }
 
-/// What the notifications are for, on `platform`. The Android daemon sends none yet (ruling R16): the step is
-/// skipped there, with this line
+/// What the notifications are for, on `platform`
 fn notify_intro(platform: Platform) -> &'static str {
     match platform {
         Platform::Ios => ictl_l10n::tr!(
@@ -724,33 +785,30 @@ fn notify_intro(platform: Platform) -> &'static str {
             "  Alerts when re-signing fails, the Apple ID session expires, the phone goes offline or needs its passcode after a restart."
         ),
         Platform::Android => ictl_l10n::tr!(
-            "  Android 手机还不会推送离线提醒：这一步跳过。",
-            "  Offline alerts aren't sent for Android phones yet: this step is skipped."
+            "  手机离线或要授权 adb、自动解锁被停用、agent 反复起不来、守护进程异常重启、任务在等你回答时推送提醒。",
+            "  Alerts when the phone goes offline or needs its adb authorization, auto-unlock is turned off, the agent keeps failing to start, the daemon restarts abnormally, or a task is waiting for your answer."
         ),
     }
 }
 
-/// The notification step: on Android, one line saying it is skipped ([`notify_intro`]); on iOS a channel asked for
-/// ([`notifications`]), the daemon restarted when it changed, and a test sent
+/// The notification step: a channel asked for ([`notifications`]), the daemon restarted when it changed, and a test
+/// sent, on either platform
 async fn notify_step(cli: &Cli, env: &mut EnvFile, force: bool, platform: Platform) -> anyhow::Result<()> {
-    if platform == Platform::Android {
-        println!("{}", notify_intro(platform));
-        return Ok(());
-    }
-    let (changed, test) = notifications(env, force)?;
+    let (changed, test) = notifications(env, force, platform)?;
     if changed {
         env.save()?;
         daemon(cli, true, platform).await?;
     }
     if let Some(t) = test {
-        send_test(&t).await;
+        send_test(&t, platform).await;
     }
     Ok(())
 }
 
-async fn send_test(cfg: &ictl_daemon::config::NotifyConfig) {
-    let ok = ictl_daemon::notify::send(
+async fn send_test(cfg: &ictl_daemon::config::NotifyConfig, platform: Platform) {
+    let ok = ictl_notify::send(
         cfg,
+        crate::status::group(platform),
         ictl_l10n::tr!("[测试] iphone-control 通知已配置", "[test] iphone-control notifications are set up"),
         ictl_l10n::tr!("收到这条说明通知能用。", "If this arrived, notifications work."),
     )
@@ -758,11 +816,11 @@ async fn send_test(cfg: &ictl_daemon::config::NotifyConfig) {
     println!(
         "{}",
         if ok > 0 {
-            ictl_l10n::tr!("  已发一条测试通知，看看手机收到没有", "  Sent a test notification; check that it arrived")
+            ictl_l10n::tr!("  已发一条测试通知，看看有没有收到", "  Sent a test notification; check that it arrived")
         } else {
             ictl_l10n::tr!(
-                "  测试通知没发出去：检查 key 或 token、代理，之后可以用 iphone-control notify-test 再试",
-                "  The test notification wasn't sent: check the key or token and the proxy, then try iphone-control notify-test"
+                "  测试通知没发出去：检查 key、token 或 webhook 地址、代理，之后可以用 iphone-control notify-test 再试",
+                "  The test notification wasn't sent: check the key, token or webhook URL and the proxy, then try iphone-control notify-test"
             )
         }
     );
@@ -1053,7 +1111,16 @@ mod tests {
         let items = reconfigure_items(Platform::Android);
         assert_eq!(
             items.iter().map(|(item, _)| *item).collect::<Vec<_>>(),
-            [Item::All, Item::Language, Item::Proxy, Item::Service, Item::Phone, Item::Passcode, Item::Mcp]
+            [
+                Item::All,
+                Item::Language,
+                Item::Proxy,
+                Item::Service,
+                Item::Phone,
+                Item::Passcode,
+                Item::Notify,
+                Item::Mcp
+            ]
         );
         for lang in [Lang::En, Lang::Zh] {
             ictl_l10n::with_lang(lang, || {
@@ -1064,6 +1131,70 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn android_setup_has_the_notify_step() {
+        assert!(full_steps(Platform::Android).contains(&Step::Notify));
+        assert!(reconfigure_items(Platform::Android).iter().any(|(item, _)| *item == Item::Notify));
+        // the six groups of alerts, each named
+        for (lang, words) in [
+            (Lang::En, ["offline", "adb authorization", "auto-unlock", "agent", "daemon restarts", "task"]),
+            (Lang::Zh, ["离线", "授权 adb", "自动解锁", "agent", "异常重启", "任务"]),
+        ] {
+            ictl_l10n::with_lang(lang, || {
+                let intro = notify_intro(Platform::Android);
+                for word in words {
+                    assert!(intro.contains(word), "{lang:?} {word}: {intro}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn slack_url_must_be_a_hooks_url() {
+        assert!(slack_url_ok("https://hooks.slack.com/services/T000/B000/XXXX"));
+        assert!(slack_url_ok("  https://hooks.slack.com/services/T000/B000/XXXX \n"));
+        for bad in [
+            "",
+            "   ",
+            "http://hooks.slack.com/services/T000/B000/XXXX",
+            "https://example.com/services/T000/B000/XXXX",
+            "https://hooks.slack.com.example.com/services/T000/B000/XXXX",
+            "hooks.slack.com/services/T000/B000/XXXX",
+        ] {
+            assert!(!slack_url_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn choosing_slack_clears_other_channels() {
+        use ictl_daemon::protocol::env as v;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut env = EnvFile::open(&tmp.path().join("env")).unwrap();
+        let all = [v::TG_BOT_TOKEN, v::TG_CHAT_ID, v::BARK_KEY, v::SLACK_WEBHOOK_URL];
+        let set = |env: &EnvFile| all.map(|k| env.get(k).is_some());
+        let url = "https://hooks.slack.com/services/T000/B000/XXXX";
+
+        env.set(v::BARK_KEY, Some("k")).unwrap();
+        env.set(v::BARK_SERVER, Some("https://bark.example")).unwrap();
+        env.set(v::TG_BOT_TOKEN, Some("t")).unwrap();
+        env.set(v::TG_CHAT_ID, Some("1")).unwrap();
+        assert!(apply_channel(&mut env, Channel::Slack(url)).unwrap());
+        assert_eq!(set(&env), [false, false, false, true]);
+        assert_eq!(env.get(v::SLACK_WEBHOOK_URL).as_deref(), Some(url));
+        // the same choice again changes nothing
+        assert!(!apply_channel(&mut env, Channel::Slack(url)).unwrap());
+
+        // each of the others clears Slack
+        assert!(apply_channel(&mut env, Channel::Bark { key: "k", server: "https://api.day.app" }).unwrap());
+        assert_eq!(set(&env), [false, false, true, false]);
+        assert!(apply_channel(&mut env, Channel::Telegram { token: "t", chat: "1" }).unwrap());
+        assert_eq!(set(&env), [true, true, false, false]);
+        assert!(apply_channel(&mut env, Channel::Slack(url)).unwrap());
+        assert!(apply_channel(&mut env, Channel::None).unwrap());
+        assert_eq!(set(&env), [false, false, false, false]);
+        assert!(!apply_channel(&mut env, Channel::None).unwrap());
     }
 
     #[test]
@@ -1089,10 +1220,10 @@ mod tests {
         assert_eq!(labels(Lang::Zh), ["自动解锁密码"]);
     }
 
-    /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no
-    /// notification channel to pick and no Bark "iPhone app"; the proxy is for what goes out on Android (the
-    /// program's updates and the agent's APK files, both from GitHub); and the hint once set up points to `doctor` for
-    /// troubleshooting, as iOS's does
+    /// The Android setup promises only what the Android daemon does: its alerts, named without the iPhone's words
+    /// (no Bark "iPhone app", no signing); the proxy is for what goes out on Android (the program's updates, the
+    /// agent's APK files and the alerts); and the hint once set up points to `doctor` for troubleshooting, as iOS's
+    /// does
     #[test]
     fn android_setup_text_promises_only_what_android_does() {
         for lang in [Lang::En, Lang::Zh] {
@@ -1105,34 +1236,37 @@ mod tests {
                         assert!(!text.contains(word), "{lang:?} {word}: {text}");
                     }
                 }
-                assert!(!proxy.contains("notification") && !proxy.contains("通知"), "{proxy}");
                 assert!(proxy.contains("iphone-control update") && proxy.contains("GitHub"), "{proxy}");
                 assert!(proxy.contains("APK"), "{proxy}");
                 assert!(hint.contains("iphone-control doctor"), "{hint}");
             });
         }
         let en = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::En, || f(Platform::Android));
-        assert_eq!(en(notify_intro), "  Offline alerts aren't sent for Android phones yet: this step is skipped.");
+        assert_eq!(
+            en(notify_intro),
+            "  Alerts when the phone goes offline or needs its adb authorization, auto-unlock is turned off, the agent keeps failing to start, the daemon restarts abnormally, or a task is waiting for your answer."
+        );
         assert_eq!(
             en(proxy_reason),
-            "Updating the program (iphone-control update) and downloading the agent's APK files go out to GitHub; set a proxy if GitHub is slow to reach directly."
+            "Updating the program (iphone-control update), downloading the agent's APK files and sending notifications go out to the internet; set a proxy if GitHub is slow to reach directly."
         );
         assert_eq!(
             en(closing_hint),
             "Control page: iphone-control viewer · Troubleshoot: iphone-control doctor · Change settings: iphone-control setup --reconfigure"
         );
         let zh = |f: fn(Platform) -> &'static str| ictl_l10n::with_lang(Lang::Zh, || f(Platform::Android));
-        assert_eq!(zh(notify_intro), "  Android 手机还不会推送离线提醒：这一步跳过。");
+        assert_eq!(
+            zh(notify_intro),
+            "  手机离线或要授权 adb、自动解锁被停用、agent 反复起不来、守护进程异常重启、任务在等你回答时推送提醒。"
+        );
         assert_eq!(
             zh(proxy_reason),
-            "升级本程序（iphone-control update）和下载代理的 APK 文件都要访问 GitHub；直连访问 GitHub 慢的话可以设代理。"
+            "升级本程序（iphone-control update）、下载代理的 APK 文件、发通知都要访问外网；直连访问 GitHub 慢的话可以设代理。"
         );
         assert_eq!(
             zh(closing_hint),
             "浏览器控制台：iphone-control viewer · 排查问题：iphone-control doctor · 改设置：iphone-control setup --reconfigure"
         );
-        // nothing to set up again either
-        assert!(!reconfigure_items(Platform::Android).iter().any(|(item, _)| *item == Item::Notify));
         for text in [en(notify_intro), en(proxy_reason), en(closing_hint)] {
             assert!(
                 !text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c) || "（），：；。".contains(c)),
