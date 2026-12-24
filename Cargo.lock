@@ -1642,6 +1642,7 @@ dependencies = [
  "ictl-fs",
  "ictl-imaging",
  "ictl-l10n",
+ "ictl-notify",
  "ictl-protocol",
  "ictl-tasks",
  "ictl-types",

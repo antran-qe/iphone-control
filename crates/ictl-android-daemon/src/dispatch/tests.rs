@@ -33,7 +33,7 @@ fn closed_port() -> std::net::SocketAddr {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
 }
 
-fn config(root: &Path) -> Config {
+pub(crate) fn config(root: &Path) -> Config {
     Config {
         data_dir: root.join("data"),
         root: root.join("data"),
@@ -46,6 +46,7 @@ fn config(root: &Path) -> Config {
         agent_apks: (root.join("server.apk"), root.join("test.apk")),
         agent_source: crate::config::ApkSource::DataDir,
         offline_alert: Duration::ZERO,
+        notify: ictl_notify::NotifyConfig::default(),
         maintenance_dir: Some(root.join("maintenance")),
         adb: ictl_android::adb::Adb::new(closed_port()),
     }

@@ -15,6 +15,7 @@ mod doctor;
 mod fake_adb;
 pub mod lease;
 mod mjpeg;
+pub mod notify;
 pub mod registry;
 mod scope;
 pub mod secrets;

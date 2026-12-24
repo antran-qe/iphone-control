@@ -17,6 +17,7 @@ ictl-behavior.workspace = true
 ictl-fs.workspace = true
 ictl-imaging.workspace = true
 ictl-l10n.workspace = true
+ictl-notify.workspace = true
 ictl-protocol.workspace = true
 ictl-tasks.workspace = true
 ictl-types.workspace = true
