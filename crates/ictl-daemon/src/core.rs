@@ -45,7 +45,6 @@ mod dispatch;
 pub(crate) use dispatch::admit as dispatch_admit;
 pub(crate) mod locks;
 mod persist;
-pub(crate) use persist::backup_corrupt_file;
 #[cfg(test)]
 pub(crate) mod tests;
 mod unlock;

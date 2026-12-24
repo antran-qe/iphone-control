@@ -1692,6 +1692,7 @@ dependencies = [
  "ictl-fs",
  "ictl-imaging",
  "ictl-l10n",
+ "ictl-notify",
  "ictl-protocol",
  "ictl-sign",
  "ictl-tasks",
@@ -1789,14 +1790,19 @@ dependencies = [
 name = "ictl-notify"
 version = "0.5.1"
 dependencies = [
+ "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
+ "libc",
  "reqwest 0.13.5",
  "rustls",
+ "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

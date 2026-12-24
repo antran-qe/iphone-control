@@ -712,17 +712,7 @@ fn notifications(env: &mut EnvFile, force: bool) -> anyhow::Result<(bool, Option
     if !changed {
         return Ok((false, None));
     }
-    Ok((
-        true,
-        Some(ictl_daemon::config::NotifyConfig {
-            tg_bot_token: env.get(ictl_daemon::protocol::env::TG_BOT_TOKEN),
-            tg_chat_id: env.get(ictl_daemon::protocol::env::TG_CHAT_ID),
-            bark_server: env
-                .get(ictl_daemon::protocol::env::BARK_SERVER)
-                .unwrap_or_else(|| "https://api.day.app".into()),
-            bark_key: env.get(ictl_daemon::protocol::env::BARK_KEY),
-        }),
-    ))
+    Ok((true, Some(ictl_daemon::config::NotifyConfig::from_env(|k| env.get(k)))))
 }
 
 /// What the notifications are for, on `platform`. The Android daemon sends none yet (ruling R16): the step is

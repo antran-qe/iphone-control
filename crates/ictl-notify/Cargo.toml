@@ -10,13 +10,18 @@ homepage.workspace = true
 description = "Notification channels (Telegram, Bark, Slack) and the dedup of alerts, shared by the iOS and Android daemons"
 
 [dependencies]
+ictl-fs.workspace = true
 ictl-l10n.workspace = true
 ictl-protocol.workspace = true
+libc.workspace = true
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 rustls.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true

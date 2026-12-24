@@ -1,6 +1,8 @@
 //! Notification channels (Telegram, Bark, Slack) and the dedup of alerts, shared by the iOS and Android daemons.
 //! What an alert says belongs to each daemon; this crate only delivers a title and a body.
 
+pub mod run_state;
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -288,6 +290,21 @@ mod tests {
         assert!(req.starts_with("POST /services/T000/B000/XXXX "), "{req}");
         assert!(lower.contains("content-type: application/json"), "{req}");
         assert_eq!(req.split("\r\n\r\n").nth(1), Some(r#"{"text":"*t*\nb"}"#), "{req}");
+    }
+
+    #[tokio::test]
+    async fn bark_uses_the_given_group() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (port, got) = serve_once("200 OK").await;
+        let cfg = NotifyConfig {
+            bark_server: format!("http://127.0.0.1:{port}"),
+            bark_key: Some("barkkey".into()),
+            ..Default::default()
+        };
+        assert_eq!(send(&cfg, "iPhone", "t", "b").await, 1);
+        let req = got.await.unwrap();
+        assert!(req.starts_with("POST /barkkey "), "{req}");
+        assert!(req.split("\r\n\r\n").nth(1).is_some_and(|b| b.split('&').any(|p| p == "group=iPhone")), "{req}");
     }
 
     /// A writer that collects what is logged, for the test's own thread

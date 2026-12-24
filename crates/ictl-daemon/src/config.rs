@@ -121,32 +121,7 @@ pub(crate) fn switched_on(v: Option<&str>) -> bool {
     v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
-#[derive(Clone, Default)]
-pub struct NotifyConfig {
-    pub tg_bot_token: Option<String>,
-    pub tg_chat_id: Option<String>,
-    pub bark_server: String,
-    pub bark_key: Option<String>,
-}
-
-/// Written out (a `{:?}` of the [`Config`] in a log or a panic) without the keys: only whether each is set
-impl std::fmt::Debug for NotifyConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let set = |v: &Option<String>| if v.is_some() { "<set>" } else { "<unset>" };
-        f.debug_struct("NotifyConfig")
-            .field("tg_bot_token", &set(&self.tg_bot_token))
-            .field("tg_chat_id", &set(&self.tg_chat_id))
-            .field("bark_server", &self.bark_server)
-            .field("bark_key", &set(&self.bark_key))
-            .finish()
-    }
-}
-
-impl NotifyConfig {
-    pub fn any(&self) -> bool {
-        (self.tg_bot_token.is_some() && self.tg_chat_id.is_some()) || self.bark_key.is_some()
-    }
-}
+pub use ictl_notify::NotifyConfig;
 
 /// 读环境变量，去掉首尾空白，空值当作没设（配置文件里常留着 `KEY=`）
 pub fn env(k: &str) -> Option<String> {
@@ -266,12 +241,7 @@ impl Config {
                 0,
                 MAX_OFFLINE_ALERT_MIN,
             ),
-            notify: NotifyConfig {
-                tg_bot_token: env(crate::protocol::env::TG_BOT_TOKEN),
-                tg_chat_id: env(crate::protocol::env::TG_CHAT_ID),
-                bark_server: env(crate::protocol::env::BARK_SERVER).unwrap_or_else(|| "https://api.day.app".into()),
-                bark_key: env(crate::protocol::env::BARK_KEY),
-            },
+            notify: NotifyConfig::from_env(env),
             ios_backend: IosBackend::parse(env(crate::protocol::env::IOS_BACKEND).as_deref()),
             #[cfg(test)]
             maintenance_dir: None,
@@ -305,12 +275,7 @@ impl Config {
             tap_known: false,
             own_wifi_discovery: false,
             offline_alert: Duration::from_secs(10 * 60),
-            notify: NotifyConfig {
-                tg_bot_token: None,
-                tg_chat_id: None,
-                bark_server: "https://api.day.app".into(),
-                bark_key: None,
-            },
+            notify: NotifyConfig::default(),
             ios_backend: IosBackend::Auto,
             maintenance_dir: Some(data_dir.join("maintenance")),
         }
@@ -986,6 +951,7 @@ mod tests {
             tg_chat_id: Some("42".into()),
             bark_server: "https://api.day.app".into(),
             bark_key: Some("bark-secret".into()),
+            slack_webhook: None,
         };
         let s = format!("{n:?}");
         assert!(!s.contains("secret") && s.contains("<set>") && s.contains("api.day.app"), "{s}");

@@ -3160,7 +3160,7 @@ fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
         .enumerate()
     {
         std::fs::write(&state_path, payload).unwrap();
-        let b = crate::core::backup_corrupt_file(&state_path).unwrap();
+        let b = crate::core::persist::backup_corrupt_file(&state_path).unwrap();
         assert!(!state_path.exists(), "corruption #{i} must move original path away");
         assert!(!backups.contains(&b), "corruption #{i} reused existing backup path {b:?}");
         backups.push(b);

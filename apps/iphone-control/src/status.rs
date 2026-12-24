@@ -236,15 +236,14 @@ fn render(s: Snapshot) -> String {
 pub(crate) async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&str>) -> anyhow::Result<()> {
     use ictl_daemon::notify::{Event, Target, send};
     let cfg = ictl_daemon::Config::from_env(data_dir).notify;
-    let channels =
-        usize::from(cfg.bark_key.is_some()) + usize::from(cfg.tg_bot_token.is_some() && cfg.tg_chat_id.is_some());
+    let channels = cfg.channels();
     if channels == 0 {
         bail!(
             "{}",
             ictl_l10n::tr!(
                 "没有配置通知渠道：运行 iphone-control setup --reconfigure 选「通知」，\
-             或在 ~/.config/iphone-control/env 里填 BARK_KEY、或 TG_BOT_TOKEN + TG_CHAT_ID，再重启守护进程",
-                "No notification channel configured: run iphone-control setup --reconfigure and pick notifications, or set BARK_KEY, or TG_BOT_TOKEN + TG_CHAT_ID, in ~/.config/iphone-control/env and restart the daemon"
+             或在 ~/.config/iphone-control/env 里填 BARK_KEY、或 TG_BOT_TOKEN + TG_CHAT_ID、或 SLACK_WEBHOOK_URL，再重启守护进程",
+                "No notification channel configured: run iphone-control setup --reconfigure and pick notifications, or set BARK_KEY, or TG_BOT_TOKEN + TG_CHAT_ID, or SLACK_WEBHOOK_URL, in ~/.config/iphone-control/env and restart the daemon"
             )
         );
     }

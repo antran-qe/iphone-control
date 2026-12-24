@@ -1,18 +1,13 @@
-//! 通知：Bark、Telegram。同一事件去重（[`Dedup`]），恢复时推送一次。
+//! 通知：Bark、Telegram、Slack（发送在 `ictl-notify`）。同一事件去重（[`Dedup`]），恢复时推送一次。
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+pub use ictl_notify::run_state::RestartReason;
 
 use crate::config::NotifyConfig;
 
-/// Why the previous daemon exited abnormally before this one started
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RestartReason {
-    /// The watchdog found no heartbeat progress for `silent_secs` and exited so the service manager restarts it
-    Watchdog { silent_secs: u64 },
-    /// The previous daemon disappeared without a clean shutdown (crash, OOM, SIGKILL, power loss)
-    Unexpected,
-}
+/// What Bark collects the iOS daemon's alerts under
+const GROUP: &str = "iPhone";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
@@ -224,15 +219,13 @@ fn short(s: &str, max: usize) -> String {
 
 /// 事件去重：同一键在冷却期内只放行一次；`clear` 后可以再次放行
 #[derive(Debug, Default)]
-pub struct Dedup {
-    sent: HashMap<&'static str, Instant>,
-}
+pub struct Dedup(ictl_notify::Dedup);
 
 /// 冷却：重签失败、会话失效 20 小时内不重复推；异常重启 30 分钟冷却（持久化防风暴）；其余等恢复事件清除
 fn cooldown(e: &Event) -> Option<Duration> {
     match e {
         Event::ResignFailed(_) | Event::SessionExpired(_) => Some(Duration::from_secs(20 * 3600)),
-        Event::DaemonRestarted { .. } => Some(crate::watchdog::ALERT_COOLDOWN),
+        Event::DaemonRestarted { .. } => Some(ictl_notify::run_state::ALERT_COOLDOWN),
         // 证书每换一次都要知道
         Event::WifiIdentity(_)
         | Event::WdaRecovered
@@ -249,73 +242,22 @@ fn cooldown(e: &Event) -> Option<Duration> {
 
 impl Dedup {
     pub fn should_send(&mut self, e: &Event, now: Instant) -> bool {
-        let key = e.key();
-        let ok = match (self.sent.get(key), cooldown(e)) {
-            (None, _) => true,
-            (Some(_), Some(cd)) if cd.is_zero() => true,
-            (Some(t), Some(cd)) => now.duration_since(*t) >= cd,
-            (Some(_), None) => false,
-        };
-        if ok {
-            self.sent.insert(key, now);
-        }
-        ok
+        self.0.should_send(e.key(), cooldown(e), now)
     }
 
     pub fn clear(&mut self, key: &'static str) {
-        self.sent.remove(key);
+        self.0.clear(key);
     }
 
     /// 之前是否推过（用来决定恢复时要不要推「已恢复」）
     pub fn was_sent(&self, key: &'static str) -> bool {
-        self.sent.contains_key(key)
+        self.0.was_sent(key)
     }
 }
 
 /// 实际发送，返回成功的渠道数。失败只记日志，不影响守护进程
 pub async fn send(cfg: &NotifyConfig, title: &str, body: &str) -> usize {
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).build() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!("通知客户端创建失败：{e}", "Creating the notification client failed: {e}")
-            );
-            return 0;
-        }
-    };
-    let mut ok = 0;
-    if let (Some(token), Some(chat)) = (&cfg.tg_bot_token, &cfg.tg_chat_id) {
-        let r = client
-            .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
-            .form(&[("chat_id", chat.as_str()), ("text", &format!("{title}\n{body}"))])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status());
-        match r {
-            Ok(_) => ok += 1,
-            Err(e) => tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!("Telegram 发送失败：{}", "Sending via Telegram failed: {}", e.without_url())
-            ),
-        }
-    }
-    if let Some(key) = &cfg.bark_key {
-        let r = client
-            .post(format!("{}/{key}", cfg.bark_server.trim_end_matches('/')))
-            .form(&[("title", title), ("body", body), ("group", "iPhone")])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status());
-        match r {
-            Ok(_) => ok += 1,
-            Err(e) => tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!("Bark 发送失败：{}", "Sending via Bark failed: {}", e.without_url())
-            ),
-        }
-    }
-    ok
+    ictl_notify::send(cfg, GROUP, title, body).await
 }
 
 #[cfg(test)]
@@ -432,6 +374,6 @@ mod tests {
         let ev = Event::DaemonRestarted { reason: RestartReason::Unexpected, recent: 1, suppressed: 0 };
         assert!(d.should_send(&ev, now));
         assert!(!d.should_send(&ev, now + Duration::from_secs(10 * 60)));
-        assert!(d.should_send(&ev, now + crate::watchdog::ALERT_COOLDOWN));
+        assert!(d.should_send(&ev, now + ictl_notify::run_state::ALERT_COOLDOWN));
     }
 }
