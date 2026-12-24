@@ -1786,6 +1786,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-notify"
+version = "0.5.1"
+dependencies = [
+ "ictl-l10n",
+ "ictl-protocol",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ictl-protocol"
 version = "0.5.1"
 dependencies = [

@@ -73,6 +73,8 @@ pub const TG_BOT_TOKEN: &str = "TG_BOT_TOKEN";
 pub const TG_CHAT_ID: &str = "TG_CHAT_ID";
 pub const BARK_SERVER: &str = "BARK_SERVER";
 pub const BARK_KEY: &str = "BARK_KEY";
+/// A Slack incoming webhook (`https://hooks.slack.com/services/…`); the URL is the secret
+pub const SLACK_WEBHOOK_URL: &str = "SLACK_WEBHOOK_URL";
 
 // the control page
 pub const VIEWER_PORT: &str = "IPHONE_CONTROL_VIEWER_PORT";
@@ -143,6 +145,7 @@ pub const ALL: &[Var] = &[
     var(TG_CHAT_ID, Kind::Notify, true),
     var(BARK_SERVER, Kind::Notify, true),
     var(BARK_KEY, Kind::Notify, true),
+    var(SLACK_WEBHOOK_URL, Kind::Notify, true),
     var(VIEWER_PORT, Kind::Setting, true),
     var(VIEWER_LAN, Kind::Setting, true),
     var(VIEWER_LAN_HOSTS, Kind::Setting, true),

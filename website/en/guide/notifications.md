@@ -36,6 +36,12 @@ BARK_SERVER=https://api.day.app   # or your own Bark server
 BARK_KEY=your-key
 ```
 
+## Slack
+
+```ini
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T000/B000/XXXX   # your Slack incoming webhook (a secret)
+```
+
 ## Telegram
 
 ```ini

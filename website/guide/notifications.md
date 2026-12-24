@@ -36,6 +36,12 @@ BARK_SERVER=https://api.day.app   # 自建 Bark 服务时改成自己的地址
 BARK_KEY=你的key
 ```
 
+## Slack
+
+```ini
+SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T000/B000/XXXX   # Slack 的 Incoming Webhook 地址（保密）
+```
+
 ## Telegram
 
 ```ini

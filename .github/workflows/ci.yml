@@ -60,6 +60,7 @@ jobs:
               - 'crates/ictl-imaging/**'
               - 'crates/ictl-l10n/**'
               - 'crates/ictl-mcp/**'
+              - 'crates/ictl-notify/**'
               - 'crates/ictl-protocol/**'
               - 'crates/ictl-tasks/**'
               - 'crates/ictl-types/**'
