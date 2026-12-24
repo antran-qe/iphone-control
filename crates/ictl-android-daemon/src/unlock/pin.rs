@@ -5,6 +5,8 @@
 //! What it guards against is a wrong attempt counted on the phone without anyone knowing (Android locks the phone
 //! for a while after five, some phones wipe themselves after more):
 //! - nothing is typed before a ready PIN bouncer was read and its entry emptied;
+//! - no key goes to a PIN pad that isn't taking input: a pad that stops taking input after a digit may be checking
+//!   the code (a PIN that confirms itself), and an Enter then could submit it again or land in the app behind;
 //! - the device's disable record ([`DeviceFlag::disable`]) is on disk before the second digit, as on iOS: from it on
 //!   any digit may complete a code the phone checks (the last one, a repeated key, a PIN that confirms itself);
 //! - once the whole code may have been submitted nothing is sent again, and the record is removed only when the
@@ -64,17 +66,18 @@ pub(crate) enum PinOutcome {
     /// The phone is surely unlocked; the record, if one was written, removed
     Unlocked,
     /// Nothing was typed: a phone not unlocked since it started, no PIN bouncer (a password or pattern, only the
-    /// fingerprint screen), a PIN pad not taking input (locked out), an entry that wouldn't empty, a saved code that
-    /// is no PIN. No record was written
+    /// fingerprint screen), a PIN pad not taking input (locked out), an entry that wouldn't empty into a pad taking
+    /// input, a saved code that is no PIN. No record was written
     NotTried(String),
     /// Digits were typed but surely not submitted (one was swallowed, or the record couldn't be written before the
     /// second): the entry emptied as far as it would, no record left. Not a wrong attempt
     NotSubmitted(String),
     /// The whole code was submitted and the phone stayed locked: the record kept, nothing sent again
     Wrong,
-    /// It can't be told whether a code was submitted (the bouncer changed or couldn't be read while typing, the
-    /// entry showed more digits than pressed, the result after the code couldn't be read): the record kept when one
-    /// was written, nothing sent again, the phone still locked or unreadable
+    /// It can't be told whether a code was submitted (the bouncer changed or couldn't be read while typing, the pad
+    /// stopped taking input after a digit, the entry showed more digits than pressed, the result after the code
+    /// couldn't be read): the record kept when one was written, nothing sent again, the phone still locked or
+    /// unreadable
     Unsure(String),
 }
 
@@ -109,14 +112,18 @@ impl Default for PinTiming {
 /// 1. Not unlocked since it started (BFU): [`PinOutcome::NotTried`]. Can't be told: on, the bouncer decides.
 /// 2. Raised, the bouncer read; no PIN bouncer: raised once more and read again. Still none, or a PIN pad that isn't
 ///    ready: [`PinOutcome::NotTried`] ([`PinOutcome::Unlocked`] if there is no bouncer because the phone is unlocked).
-/// 3. Digits left in the entry: deleted, at most their number + 2 times; it doesn't empty: [`PinOutcome::NotTried`].
-/// 4. Each digit pressed, then the entry read: it must show one digit more. The record is written before the second.
+/// 3. Digits left in the entry: deleted, at most their number + 2 times; it doesn't empty one digit at a time into a
+///    ready pad: [`PinOutcome::NotTried`]. The first digit goes only after a read of an empty, ready entry.
+/// 4. Each digit pressed, then the entry read: it must show one digit more and still take input. The record is
+///    written before the second. A pad that no longer takes input may be checking the code: nothing more is sent, the
+///    phone is asked whether it unlocked, and if not, [`PinOutcome::Unsure`].
 ///    One digit short before the last, and the entry then empties one Delete at a time: swallowed, surely not
 ///    submitted ([`PinOutcome::NotSubmitted`], the record removed). One short at the last digit, an entry that won't
 ///    empty that way, more digits than pressed, fewer than one short (an entry emptied, as a wrong code that confirms
 ///    itself leaves it), the bouncer gone or unreadable: the phone is asked whether it unlocked, and if not,
 ///    [`PinOutcome::Unsure`].
-/// 5. All digits in and the bouncer still there: Enter, once.
+/// 5. All digits in and the bouncer read once more, still showing them all and taking input: Enter, once. Read any
+///    other way, it may have confirmed the code itself: no Enter, the phone asked as in 4.
 /// 6. The phone asked for [`PinTiming::confirm`]: unlocked, [`PinOutcome::Unlocked`]; still locked,
 ///    [`PinOutcome::Wrong`].
 pub(crate) async fn enter_pin<K: Keyguard>(k: &mut K, pin: &str, flag: &DeviceFlag, t: &PinTiming) -> PinOutcome {
@@ -160,6 +167,9 @@ pub(crate) async fn enter_pin<K: Keyguard>(k: &mut K, pin: &str, flag: &DeviceFl
         }
         sleep(t.after_key).await;
         match read_entry(k, want, t).await {
+            // not taking input: SystemUI may be checking a PIN that confirms itself (as long as the code typed, or a
+            // saved code longer than the phone's). Another key could submit it again or land in the app behind
+            Ok(Bouncer::Pin(PinPad { ready: false, .. })) => return doubt(k, flag, recorded, t, checking()).await,
             Ok(Bouncer::Pin(PinPad { dots, .. })) if dots == want => {}
             // one short at the last digit: a PIN that confirms itself may have taken it and emptied the entry behind
             // a stale read. Not sure, so the record stays (a digit truly swallowed costs only a false disable)
@@ -185,7 +195,12 @@ pub(crate) async fn enter_pin<K: Keyguard>(k: &mut K, pin: &str, flag: &DeviceFl
             _ => return doubt(k, flag, recorded, t, changed()).await,
         }
     }
-    // 5. Submit, once. 6. Did it open
+    // 5. Submit, once, only to a pad read again with the whole code in and taking input. 6. Did it open
+    match k.bouncer().await {
+        Ok(Bouncer::Pin(PinPad { dots, ready: true })) if dots == digits.len() => {}
+        Ok(Bouncer::Pin(PinPad { ready: false, .. })) => return doubt(k, flag, recorded, t, checking()).await,
+        _ => return doubt(k, flag, recorded, t, changed()).await,
+    }
     tracing::info!("{}", ictl_l10n::log_tr!("PIN 已输完，提交", "PIN entered, submitting"));
     if k.press(PinKey::Enter).await.is_err() {
         return doubt(k, flag, recorded, t, after_code()).await;
@@ -226,12 +241,12 @@ async fn raise_and_read<K: Keyguard>(k: &mut K, t: &PinTiming) -> Result<Bouncer
     k.bouncer().await
 }
 
-/// The entry after the `want`-th digit. One showing fewer is read again, up to [`SETTLE_READS`] times
-/// [`PinTiming::poll`] apart, before it counts
+/// The entry after the `want`-th digit. One showing fewer, and taking input, is read again, up to [`SETTLE_READS`]
+/// times [`PinTiming::poll`] apart, before it counts; one not taking input counts at once
 async fn read_entry<K: Keyguard>(k: &mut K, want: usize, t: &PinTiming) -> Result<Bouncer, Failure> {
     let mut read = k.bouncer().await;
     for _ in 0..SETTLE_READS {
-        if !matches!(&read, Ok(Bouncer::Pin(p)) if p.dots < want) {
+        if !matches!(&read, Ok(Bouncer::Pin(p)) if p.ready && p.dots < want) {
             break;
         }
         sleep(t.poll).await;
@@ -241,8 +256,10 @@ async fn read_entry<K: Keyguard>(k: &mut K, want: usize, t: &PinTiming) -> Resul
 }
 
 /// Deletes the `dots` digits of the entry, reading it after each Delete, at most `dots + 2` times; whether it emptied
-/// one digit at a time. A Delete never submits anything, but an entry that loses more than one digit at a Delete, or
-/// a bouncer gone or unreadable, says the entry wasn't what was read before: `false`
+/// one digit at a time, each read a pad taking input (so `true` ends on a read of an empty, ready entry, or on none
+/// when `dots` is 0). A Delete never submits anything, but an entry that loses more than one digit at a Delete, a pad
+/// that stops taking input (it may be checking a code), or a bouncer gone or unreadable, says the entry wasn't what
+/// was read before: `false`, and no Delete more
 async fn empty_entry<K: Keyguard>(k: &mut K, dots: usize, t: &PinTiming) -> bool {
     let mut left = dots;
     for _ in 0..dots + 2 {
@@ -254,7 +271,7 @@ async fn empty_entry<K: Keyguard>(k: &mut K, dots: usize, t: &PinTiming) -> bool
         }
         sleep(t.after_key).await;
         match k.bouncer().await {
-            Ok(Bouncer::Pin(p)) if p.dots + 1 >= left => left = p.dots,
+            Ok(Bouncer::Pin(p)) if p.ready && p.dots + 1 >= left => left = p.dots,
             _ => return false,
         }
     }
@@ -288,8 +305,8 @@ async fn confirm<K: Keyguard>(k: &mut K, t: &PinTiming) -> Opened {
     }
 }
 
-/// A code may have gone: nothing more is sent. The phone asked whether it opened: [`PinOutcome::Unlocked`], else
-/// [`PinOutcome::Unsure`] with `why`, the record kept
+/// A code may have gone: nothing more is sent, not even a Delete; only the lock state is read. The phone asked whether
+/// it opened: [`PinOutcome::Unlocked`], else [`PinOutcome::Unsure`] with `why`, the record kept
 async fn doubt<K: Keyguard>(
     k: &mut K,
     flag: &DeviceFlag,
@@ -453,6 +470,14 @@ fn changed() -> &'static str {
         "输入途中锁屏界面变了或读不出，没有再输；手机仍锁着，无法确定 PIN 是否已提交",
         "The lock screen changed or couldn't be read while the PIN was being entered; nothing more was typed. The \
          phone is still locked and it can't be told whether the PIN was submitted"
+    )
+}
+
+fn checking() -> &'static str {
+    ictl_l10n::tr!(
+        "输入途中 PIN 键盘不再接受输入(可能正在核对密码),没有再按任何键；手机仍锁着，无法确定 PIN 是否已提交",
+        "The PIN pad stopped taking input while the PIN was being entered (it may be checking the code); no key more \
+         was sent. The phone is still locked and it can't be told whether the PIN was submitted"
     )
 }
 

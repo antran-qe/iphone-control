@@ -67,6 +67,22 @@ struct Fake {
     auto_confirm: bool,
     /// A Delete closes the bouncer and the phone is unlocked (a right PIN that confirmed itself behind a stale read)
     unlock_on_delete: bool,
+    /// `(k, n)`: after the k-th digit the pad checks the entry as SystemUI does a PIN that confirms itself: for the
+    /// next n reads (of the bouncer or the lock state) it shows the entry's dots but takes no input, then the phone
+    /// unlocks if the entry is the PIN, else the entry empties and the pad takes input again. An Enter while it
+    /// checks submits the entry once more (AOSP's ENTER presses OK even with the entry disabled)
+    checking_at: Option<(usize, usize)>,
+    /// With `checking_at`, the check starts only after the first bouncer read following the digit, which still shows
+    /// the pad taking input
+    checking_late: bool,
+    /// A check that starts at the next bouncer read: its number of reads
+    checking_soon: usize,
+    /// Reads left while the pad checks the entry
+    checking: usize,
+    /// The pad stops taking input once a Delete empties the entry
+    not_ready_once_empty: bool,
+    /// Codes the phone checked: an Enter on a ready pad, an entry that confirmed itself, an Enter while checking
+    submits: usize,
     read_errors: bool,
     /// The entry the next `.1` reads show instead of the real one
     stale: Option<(usize, usize)>,
@@ -100,6 +116,12 @@ impl Fake {
             stale_reads_at: None,
             auto_confirm: false,
             unlock_on_delete: false,
+            checking_at: None,
+            checking_late: false,
+            checking_soon: 0,
+            checking: 0,
+            not_ready_once_empty: false,
+            submits: 0,
             read_errors: false,
             stale: None,
             digits: 0,
@@ -116,10 +138,26 @@ impl Fake {
         }
         match self.shows[self.raised.min(self.shows.len()) - 1] {
             Shows::Nothing => Bouncer::None,
-            Shows::Pin => Bouncer::Pin(PinPad { dots: self.entry.len(), ready: self.ready }),
+            Shows::Pin => Bouncer::Pin(PinPad { dots: self.entry.len(), ready: self.ready && self.checking == 0 }),
             Shows::Password => Bouncer::Password,
             Shows::Pattern => Bouncer::Pattern,
             Shows::Other => Bouncer::Other,
+        }
+    }
+
+    /// One read went by while the pad checks the entry; at the last, the check ends
+    fn tick(&mut self) {
+        if self.checking == 0 {
+            return;
+        }
+        self.checking -= 1;
+        if self.checking == 0 {
+            if self.entry == self.pin {
+                self.closed = true;
+                self.unlocked = true;
+            } else {
+                self.entry.clear();
+            }
         }
     }
 
@@ -159,7 +197,12 @@ impl Keyguard for Fake {
             self.stale = Some((dots, n - 1));
             return Ok(Bouncer::Pin(PinPad { dots, ready: self.ready }));
         }
-        Ok(self.showing())
+        let shows = self.showing();
+        self.tick();
+        if self.checking_soon > 0 {
+            self.checking = std::mem::take(&mut self.checking_soon);
+        }
+        Ok(shows)
     }
 
     async fn press(&mut self, key: PinKey) -> Result<(), Failure> {
@@ -192,7 +235,18 @@ impl Keyguard for Fake {
                 {
                     self.stale = Some((before, n));
                 }
+                if let Some((at, n)) = self.checking_at
+                    && at == k
+                {
+                    self.submits += 1;
+                    if self.checking_late {
+                        self.checking_soon = n;
+                    } else {
+                        self.checking = n;
+                    }
+                }
                 if self.auto_confirm && self.entry.len() == self.pin.len() {
+                    self.submits += 1;
                     if self.entry == self.pin {
                         self.closed = true;
                         self.unlocked = true;
@@ -215,10 +269,16 @@ impl Keyguard for Fake {
                 }
                 if self.pad_ready() && !self.stuck_dots {
                     self.entry.pop();
+                    if self.not_ready_once_empty && self.entry.is_empty() {
+                        self.ready = false;
+                    }
                 }
             }
             PinKey::Enter => {
-                if self.pad_ready() {
+                if self.checking > 0 {
+                    self.submits += 1;
+                } else if self.pad_ready() {
+                    self.submits += 1;
                     if self.entry == self.pin {
                         self.unlocked = true;
                     } else {
@@ -233,7 +293,9 @@ impl Keyguard for Fake {
 
     async fn lock_state(&mut self) -> Result<LockCheck, Failure> {
         self.calls.push(Call::LockState);
-        Ok(LockCheck { locked: !self.unlocked, uncertain: false })
+        let check = LockCheck { locked: !self.unlocked, uncertain: false };
+        self.tick();
+        Ok(check)
     }
 }
 
@@ -484,6 +546,91 @@ async fn short_entry_at_last_digit_keeps_record() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn checking_after_last_digit_sends_no_enter_right_pin() {
+    // a PIN that confirms itself: the pad checks it after the last digit, showing every dot but taking no input
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.checking_at = Some((4, 3));
+    assert_eq!(run(&mut f, RIGHT, &r.flag).await, PinOutcome::Unlocked);
+    assert_eq!(f.presses(), keys(RIGHT));
+    assert_eq!(f.count(Call::Press(Enter)), 0);
+    assert_eq!(f.submits, 1);
+    assert!(!r.flag.is_disabled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn checking_after_last_digit_sends_no_enter_wrong_pin() {
+    // the wrong code is checked and the entry empties: no Enter (it would submit the code again), the record kept
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.checking_at = Some((4, 3));
+    assert!(matches!(run(&mut f, WRONG, &r.flag).await, PinOutcome::Unsure(_)));
+    assert_eq!(f.presses(), keys(WRONG));
+    assert_eq!(f.count(Call::Press(Enter)), 0);
+    assert_eq!(f.submits, 1);
+    assert!(r.flag.is_disabled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pad_read_again_before_enter() {
+    // the read after the last digit still shows the pad taking input; the check starts right after. The read just
+    // before Enter sees it: no Enter
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.checking_at = Some((4, 3));
+    f.checking_late = true;
+    assert_eq!(run(&mut f, RIGHT, &r.flag).await, PinOutcome::Unlocked);
+    assert_eq!(f.presses(), keys(RIGHT));
+    assert!(!r.flag.is_disabled());
+
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.checking_at = Some((4, 3));
+    f.checking_late = true;
+    assert!(matches!(run(&mut f, WRONG, &r.flag).await, PinOutcome::Unsure(_)));
+    assert_eq!(f.presses(), keys(WRONG));
+    assert_eq!(f.submits, 1);
+    assert!(r.flag.is_disabled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn checking_mid_entry_sends_no_more_digits() {
+    // a saved code longer than the device's: the pad starts checking before the saved code is all in. A wrong
+    // prefix is checked and refused: no digit more (it would go into a pad that is checking), the record kept
+    let longer = format!("{RIGHT}{}", &WRONG[..2]);
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.checking_at = Some((2, 3));
+    assert!(matches!(run(&mut f, &longer, &r.flag).await, PinOutcome::Unsure(_)));
+    assert_eq!(f.presses(), keys(&longer[..2]));
+    assert_eq!(f.blind_digits, 0);
+    assert_eq!(f.submits, 1);
+    assert!(r.flag.is_disabled());
+
+    // the device's PIN is the saved code's start: it opens, and no digit goes into the app behind it
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.checking_at = Some((4, 3));
+    assert_eq!(run(&mut f, &longer, &r.flag).await, PinOutcome::Unlocked);
+    assert_eq!(f.presses(), keys(RIGHT));
+    assert_eq!(f.blind_digits, 0);
+    assert!(!r.flag.is_disabled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn not_ready_after_clearing_types_nothing() {
+    // the leftover digits deleted, the empty pad isn't taking input: no digit
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.entry = WRONG[..2].into();
+    f.not_ready_once_empty = true;
+    assert!(matches!(run(&mut f, RIGHT, &r.flag).await, PinOutcome::NotTried(_)));
+    assert_eq!(f.presses(), vec![Delete, Delete]);
+    assert_eq!(f.blind_digits, 0);
+    assert!(!r.flag.is_disabled());
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_clear_after_swallow_is_a_doubt() {
     // the entry won't empty after a swallowed digit: not surely unsubmitted, the record kept
     let r = rig();
@@ -589,6 +736,15 @@ fn reasons_never_contain_the_pin() {
         ("emptied", |f| f.empty_after_digit = Some(3), false),
         ("closed", |f| f.close_after_digit = Some(3), false),
         ("read error", |f| f.read_error_after_digit = Some(2), false),
+        ("checking", |f| f.checking_at = Some((2, 3)), false),
+        (
+            "not ready once empty",
+            |f| {
+                f.entry = "99".into();
+                f.not_ready_once_empty = true
+            },
+            false,
+        ),
         ("no record", |_| {}, true),
     ];
     for lang in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
