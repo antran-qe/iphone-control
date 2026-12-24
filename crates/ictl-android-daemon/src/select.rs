@@ -303,7 +303,8 @@ impl Daemon {
 
     /// `ListDevices`: the devices adb reaches, the one controlled marked, who else controls the others, how to switch;
     /// with `links`, how each is reached, and the devices as data. The iOS daemon's `list_devices_text`, its words,
-    /// without its auto-unlock passcodes: Android has none yet, said once at the end
+    /// without its per-device auto-unlock list: how to save a PIN and how to turn auto-unlock back on, said once at
+    /// the end
     pub(crate) fn list_devices_text(&self, g: &Inner, links: bool) -> (String, Option<Data>) {
         let found = &g.found.devices;
         let data = links.then(|| Data::Devices {
@@ -368,7 +369,13 @@ impl Daemon {
             };
             lines.push(switch.into());
         }
-        lines.push(ictl_l10n::tr!("安卓版暂不支持自动解锁", "auto-unlock not available on Android yet").into());
+        lines.push(
+            ictl_l10n::tr!(
+                "自动解锁：iphone-control passcode set 保存 PIN；失败后被停用的，运行 iphone-control unlock-reset 恢复",
+                "auto-unlock: save a PIN with iphone-control passcode set; if a failure turned it off, run iphone-control unlock-reset"
+            )
+            .into(),
+        );
         (lines.join("\n"), data)
     }
 }

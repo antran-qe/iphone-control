@@ -1,8 +1,8 @@
 //! The first-run guide: `iphone-control` with no arguments.
 //!
 //! Until setup has been completed once it walks the user through everything, one step at a time, in a terminal:
-//! language, proxy, the background service, the phone (pairing, Developer Mode, Apple ID, WebDriverAgent), the
-//! optional auto-unlock passcode and notifications, and registering the MCP server with Claude Code and Codex.
+//! language, proxy, the background service, the phone (iOS: pairing, Developer Mode, Apple ID, WebDriverAgent; Android: USB
+//! debugging, the agent's APKs), the optional auto-unlock passcode and notifications, and registering the MCP server with Claude Code and Codex.
 //! Steps that are already done say so and move on, so it is safe to run again. Settings go to
 //! `~/.config/iphone-control/env` ([`crate::envfile`]); the daemon is restarted when they change.
 //!
@@ -146,7 +146,7 @@ async fn setup_inner(cli: &Cli, reconfigure: bool) -> anyhow::Result<()> {
         }
         Item::Passcode => {
             daemon(cli, false, platform).await?;
-            passcode(cli, true).await?;
+            passcode(cli, true, platform).await?;
         }
         Item::Notify => {
             notify_step(cli, &mut env, true, platform).await?;
@@ -175,8 +175,8 @@ enum Item {
     Mcp,
 }
 
-/// The menu of `setup --reconfigure` for `platform`: an Android phone has no Apple ID and no passcode to set, and
-/// no notifications yet (the Android daemon sends none)
+/// The menu of `setup --reconfigure` for `platform`: an Android phone has no Apple ID, and no notifications yet (the
+/// Android daemon sends none)
 fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
     let all = (Item::All, ictl_l10n::tr!("全部重新走一遍", "All of it"));
     let language = (Item::Language, ictl_l10n::tr!("语言", "Language"));
@@ -184,6 +184,7 @@ fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
     let service = (Item::Service, ictl_l10n::tr!("后台服务", "Background service"));
     let notify = (Item::Notify, ictl_l10n::tr!("通知", "Notifications"));
     let mcp = (Item::Mcp, ictl_l10n::tr!("注册 MCP（Claude Code、Codex）", "MCP registration (Claude Code, Codex)"));
+    let passcode = (Item::Passcode, ictl_l10n::tr!("自动解锁密码", "Auto-unlock passcode"));
     match platform {
         Platform::Ios => vec![
             all,
@@ -195,7 +196,7 @@ fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
                 ictl_l10n::tr!("Apple ID（重新登录并重签 WDA）", "Apple ID (sign in again and re-sign WDA)"),
             ),
             (Item::Phone, ictl_l10n::tr!("手机（配对、开发者模式、安装 WDA）", "Phone (pairing, Developer Mode, WDA)")),
-            (Item::Passcode, ictl_l10n::tr!("自动解锁密码", "Auto-unlock passcode")),
+            passcode,
             notify,
             mcp,
         ],
@@ -208,6 +209,7 @@ fn reconfigure_items(platform: Platform) -> Vec<(Item, &'static str)> {
                 Item::Phone,
                 ictl_l10n::tr!("手机（连接、USB 调试、agent 的 APK）", "Phone (connection, USB debugging, agent APKs)"),
             ),
+            passcode,
             mcp,
         ],
     }
@@ -240,15 +242,10 @@ impl Step {
     }
 }
 
-/// The steps after the platform question, in order. An Android phone has no passcode to set (and no Apple ID or Wi-Fi,
-/// which are part of the iOS phone step)
-fn full_steps(platform: Platform) -> Vec<Step> {
-    let mut steps = vec![Step::Language, Step::Proxy, Step::Service, Step::Phone];
-    if platform == Platform::Ios {
-        steps.push(Step::Passcode);
-    }
-    steps.extend([Step::Notify, Step::Mcp]);
-    steps
+/// The steps after the platform question, in order. Both platforms ask for the auto-unlock passcode; an Android
+/// phone has no Apple ID or Wi-Fi, which are part of the iOS phone step
+fn full_steps(_platform: Platform) -> Vec<Step> {
+    vec![Step::Language, Step::Proxy, Step::Service, Step::Phone, Step::Passcode, Step::Notify, Step::Mcp]
 }
 
 /// Writes the platform into the settings: Android is `ICTL_PLATFORM=android`, iOS leaves no key, so a file that
@@ -303,7 +300,7 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
                 Platform::Ios => udid = Some(crate::device_setup(cli).await?),
                 Platform::Android => crate::android_setup::phone(cli).await?,
             },
-            Step::Passcode => passcode(cli, force).await?,
+            Step::Passcode => passcode(cli, force, platform).await?,
             Step::Notify => notify_step(cli, &mut env, force, platform).await?,
             Step::Mcp => register_mcp(cli, force)?,
         }
@@ -569,10 +566,37 @@ async fn reinstall_service(cli: &Cli, platform: Platform) -> anyhow::Result<()> 
     }
 }
 
-async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
-    let cfg = ictl_daemon::Config::from_env(&cli.data_dir);
-    let device = crate::client::target_device(&cli.socket, &cli.data_dir, None).await?;
-    let set = cfg.passcode_file_for(&device.udid).is_file();
+/// Whether a passcode is saved for the phone this run is about (on Android the one the daemon controls, or the only one adb reaches)
+async fn passcode_saved(cli: &Cli, platform: Platform) -> anyhow::Result<bool> {
+    match platform {
+        Platform::Ios => {
+            let cfg = ictl_daemon::Config::from_env(&cli.data_dir);
+            let device = crate::client::target_device(&cli.socket, &cli.data_dir, None).await?;
+            Ok(cfg.passcode_file_for(&device.udid).is_file())
+        }
+        Platform::Android => {
+            let cfg = ictl_android_daemon::Config::from_env(&cli.data_dir)?;
+            let (id, _) = crate::android_target::android_target(&cli.socket, &cfg, None, true).await?;
+            Ok(ictl_android_daemon::secrets::Secrets::new(&cfg.root).has_passcode(&id))
+        }
+    }
+}
+
+/// Sets or deletes the passcode of the phone: the same command as `iphone-control passcode set` / `clear`
+async fn passcode_action(cli: &Cli, platform: Platform, set: bool) -> anyhow::Result<()> {
+    let action = if set {
+        crate::PasscodeAction::Set { device: None }
+    } else {
+        crate::PasscodeAction::Clear { device: None, all: false }
+    };
+    match platform {
+        Platform::Ios => crate::account::passcode_for_ios(&cli.data_dir, &cli.socket, action).await,
+        Platform::Android => crate::account::passcode_for_android(&cli.data_dir, &cli.socket, action).await,
+    }
+}
+
+async fn passcode(cli: &Cli, force: bool, platform: Platform) -> anyhow::Result<()> {
+    let set = passcode_saved(cli, platform).await?;
     println!(
         "{}",
         ictl_l10n::tr!(
@@ -580,6 +604,15 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
             "  When the phone is locked, actions unlock it with the passcode first. Without it, someone has to unlock it by hand."
         )
     );
+    if platform == Platform::Android {
+        println!(
+            "{}",
+            ictl_l10n::tr!(
+                "  Android 只能自动输入 PIN（4 到 16 位数字）；密码或图案锁屏没法自动解锁。",
+                "  Android can only enter a PIN (4 to 16 digits); a password or pattern can't be unlocked automatically."
+            )
+        );
+    }
     if set && !force {
         println!("{}", ictl_l10n::tr!("  这台设备已设置", "  Already set for this device"));
         return Ok(());
@@ -600,18 +633,8 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
         0
     };
     match what {
-        1 => {
-            crate::account::passcode_for_ios(&cli.data_dir, &cli.socket, crate::PasscodeAction::Set { device: None })
-                .await
-        }
-        2 => {
-            crate::account::passcode_for_ios(
-                &cli.data_dir,
-                &cli.socket,
-                crate::PasscodeAction::Clear { device: None, all: false },
-            )
-            .await
-        }
+        1 => passcode_action(cli, platform, true).await,
+        2 => passcode_action(cli, platform, false).await,
         _ => Ok(()),
     }
 }
@@ -1032,29 +1055,48 @@ mod tests {
     }
 
     #[test]
-    fn android_setup_has_no_apple_or_passcode_step() {
+    fn android_setup_has_no_apple_step() {
         assert_eq!(
             full_steps(Platform::Android),
-            [Step::Language, Step::Proxy, Step::Service, Step::Phone, Step::Notify, Step::Mcp]
+            [Step::Language, Step::Proxy, Step::Service, Step::Phone, Step::Passcode, Step::Notify, Step::Mcp]
         );
         let items = reconfigure_items(Platform::Android);
         assert_eq!(
             items.iter().map(|(item, _)| *item).collect::<Vec<_>>(),
-            [Item::All, Item::Language, Item::Proxy, Item::Service, Item::Phone, Item::Mcp]
+            [Item::All, Item::Language, Item::Proxy, Item::Service, Item::Phone, Item::Passcode, Item::Mcp]
         );
         for lang in [Lang::En, Lang::Zh] {
             ictl_l10n::with_lang(lang, || {
                 for (_, label) in reconfigure_items(Platform::Android) {
-                    for word in ["Apple", "passcode", "WDA", "密码", "Developer Mode"] {
+                    for word in ["Apple", "WDA", "Developer Mode"] {
                         assert!(!label.contains(word), "{label}");
                     }
                 }
-                for step in full_steps(Platform::Android) {
-                    let (zh, en) = step.heading();
-                    assert!(!zh.contains("解锁") && !en.contains("Auto-unlock"), "{en}");
-                }
             });
         }
+    }
+
+    #[test]
+    fn android_steps_include_passcode() {
+        let steps = full_steps(Platform::Android);
+        let phone = steps.iter().position(|s| *s == Step::Phone).unwrap();
+        let passcode = steps.iter().position(|s| *s == Step::Passcode).expect("a passcode step");
+        assert_eq!(passcode, phone + 1);
+    }
+
+    #[test]
+    fn android_reconfigure_offers_passcode() {
+        let labels = |lang| {
+            ictl_l10n::with_lang(lang, || {
+                reconfigure_items(Platform::Android)
+                    .into_iter()
+                    .filter(|(item, _)| *item == Item::Passcode)
+                    .map(|(_, label)| label)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(labels(Lang::En), ["Auto-unlock passcode"]);
+        assert_eq!(labels(Lang::Zh), ["自动解锁密码"]);
     }
 
     /// The Android setup promises only what the Android daemon does: no offline alerts (it sends none yet), so no

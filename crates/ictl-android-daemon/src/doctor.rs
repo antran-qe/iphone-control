@@ -68,6 +68,10 @@ pub(crate) struct DeviceFacts {
     pub adb_auth_timeout: Result<String, String>,
     /// A tool was refused at a lock screen with a passcode
     pub passcode_seen: bool,
+    /// A passcode is saved for this device (its file exists; doctor never reads it)
+    pub passcode_saved: bool,
+    /// Auto-unlock was switched off for this device after a failed unlock (`iphone-control unlock-reset` clears it)
+    pub unlock_disabled: bool,
 }
 
 pub(crate) enum AgentFacts {
@@ -194,6 +198,8 @@ impl Daemon {
             stay_on,
             adb_auth_timeout,
             passcode_seen: g.unlock.passcode_at.is_some(),
+            passcode_saved: g.secrets.has_passcode(&current.id),
+            unlock_disabled: g.secrets.flag(&current.id).is_disabled(),
         })
     }
 }
@@ -311,11 +317,23 @@ fn device_group(d: &DeviceFacts, out: &mut Vec<String>) {
 
 /// The phone's own settings that matter. doctor only reads them: each hint says where the user changes one
 fn settings_lines(d: &DeviceFacts, out: &mut Vec<String>) {
-    if d.passcode_seen {
+    if d.passcode_saved && d.unlock_disabled {
+        out.push(hinted(
+            tr!("❌ 一次解锁失败后，自动解锁已关闭", "❌ Auto-unlock is off after a failed unlock"),
+            tr!(
+                "先确认保存的密码是对的（iphone-control passcode set 可以重设），再运行 iphone-control unlock-reset",
+                "check the saved passcode is the right one (iphone-control passcode set saves it again), then run iphone-control unlock-reset"
+            ),
+        ));
+    } else if d.passcode_saved {
+        out.push(
+            tr!("✅ 自动解锁：已为这台手机保存锁屏密码", "✅ Auto-unlock: a passcode is saved for this phone").into(),
+        );
+    } else if d.passcode_seen {
         out.push(
             tr!(
-                "ℹ️ 手机设了锁屏密码：现在没法自动解锁，需要你先手动解锁；之后会支持用密码自动解锁",
-                "ℹ️ The phone has a lock-screen passcode: it can't be unlocked automatically yet, so unlock it by hand first; unlocking with the passcode is planned for later"
+                "ℹ️ 手机设了锁屏密码：运行 iphone-control passcode set 保存它，就能自动解锁",
+                "ℹ️ The phone has a lock-screen passcode; save it with iphone-control passcode set to unlock automatically"
             )
             .into(),
         );

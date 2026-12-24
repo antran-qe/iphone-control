@@ -200,7 +200,9 @@ async fn locked_with_passcode_sends_nothing() {
     // the status says what the last unlock found
     let status = text(call(&r, Request::Status).await);
     assert!(
-        status.contains("\nLocked: locked (automatic unlock isn't available on Android yet; unlock by hand)\n"),
+        status.contains(
+            "\nLocked: locked (no passcode is saved; unlock by hand, or save a PIN with iphone-control passcode set)\n"
+        ),
         "{status}"
     );
 }
@@ -361,4 +363,24 @@ async fn an_uncertain_lock_refuses_input_but_not_a_look() {
     let ops = r.d.inner.lock().await.surface().expect("a device").fake().ops();
     let sent: Vec<_> = ops.iter().filter(|o| !o.starts_with("shell(dumpsys power)")).collect();
     assert_eq!(sent, ["key(224)", "shell(wm dismiss-keyguard)"], "woken and dismissed once, nothing tapped");
+}
+
+/// The status's lock line says what is saved for the phone: nothing yet, a PIN, a PIN whose auto-unlock is off
+#[test]
+fn lock_line_follows_what_is_saved() {
+    use crate::tools::lock_text;
+    let en = |locked, uncertain, seen, saved, disabled| {
+        ictl_l10n::with_lang(ictl_l10n::Lang::En, || lock_text(locked, uncertain, seen, saved, disabled))
+    };
+    assert_eq!(en(false, false, false, true, true), "unlocked");
+    assert_eq!(en(true, false, true, true, false), "locked (actions unlock automatically)");
+    let off = en(true, false, true, true, true);
+    assert!(off.contains("disabled") && off.contains("iphone-control unlock-reset"), "{off}");
+    let none = en(true, false, true, false, false);
+    assert!(none.contains("iphone-control passcode set"), "{none}");
+    assert!(!none.contains("isn't available"), "{none}");
+    let swipe = en(true, false, false, false, false);
+    assert_eq!(swipe, "locked (actions unlock automatically unless a passcode is set)");
+    let zh = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || lock_text(true, false, true, true, true));
+    assert!(zh.contains("unlock-reset") && zh.contains("已锁屏"), "{zh}");
 }

@@ -127,7 +127,8 @@ async fn list_marks_controlled() {
              C (sdk_gphone64_arm64 Android 16, emulator:C)\n\
              Switch: iphone-control select or the iphone_select_device tool (UDID or device name), auto to go back to \
              automatic\n\
-             auto-unlock not available on Android yet"
+             auto-unlock: save a PIN with iphone-control passcode set; if a failure turned it off, \
+             run iphone-control unlock-reset"
         )
     );
     assert_eq!(data, None, "the data only when the links are asked for");
@@ -154,7 +155,8 @@ async fn list_says_the_selection_or_the_pin() {
     assert_eq!(
         s.list(false).await.0,
         format!(
-            "1 connected, IPHONE_UDID pins emulator:A:\n→ controlled {A}\nauto-unlock not available on Android yet"
+            "1 connected, IPHONE_UDID pins emulator:A:\n→ controlled {A}\nauto-unlock: save a PIN with iphone-control passcode set; \
+             if a failure turned it off, run iphone-control unlock-reset"
         )
     );
     s.finish().await;
