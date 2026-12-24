@@ -755,6 +755,39 @@ async fn a_third_failed_start_tells_the_agent_is_down() {
     adb.finish().await;
 }
 
+/// The agent's error quotes the phone's serial (adb's "device '…' not found"): the state keeps it, the alert names the
+/// phone instead
+#[tokio::test]
+async fn agent_down_tells_the_phone_by_name_not_its_serial() {
+    let tmp = tempfile::tempdir().unwrap();
+    let phone = FakeEndpoint::device("0A1B2C3D4E5F", 1)
+        .prop("ro.serialno", "0A1B2C3D4E5F")
+        .prop("ro.product.model", "Pixel 8a")
+        .prop("ro.build.version.release", "16");
+    let adb = FakeAdb::start(vec![phone]).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let error = "device '0A1B2C3D4E5F' not found (nor emulator-5554)";
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), failing(error, starts.clone()));
+    round(&d).await;
+    woken(&d).await;
+    {
+        let mut g = d.inner.lock().await;
+        assert_eq!((g.alerts.agent.failed("first"), g.alerts.agent.failed("second")), (None, None));
+    }
+    round(&d).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    let told = told(&d);
+    assert_eq!(told.len(), 1, "{told:?}");
+    let (title, body) = &told[0];
+    assert!(body.contains("device 'Pixel 8a' not found (nor Pixel 8a)"), "{body}");
+    for serial in ["0A1B2C3D4E5F", "emulator-5554"] {
+        assert!(!title.contains(serial) && !body.contains(serial), "{serial}: {title} / {body}");
+    }
+    let DeviceState::WdaStarting { last_error: Some(e) } = d.snapshot().state else { panic!("{:?}", d.snapshot()) };
+    assert_eq!(e, error, "the state says it as it is");
+    adb.finish().await;
+}
+
 #[tokio::test]
 async fn the_status_answers_while_the_agent_starts() {
     let tmp = tempfile::tempdir().unwrap();

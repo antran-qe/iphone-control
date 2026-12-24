@@ -40,7 +40,8 @@ pub(crate) enum Event {
     UnlockDisabled,
     /// No device can be used and one waits for its USB debugging to be allowed
     NeedsTrust,
-    /// The agent wouldn't get ready, start after start; `why`: its last error
+    /// The agent wouldn't get ready, start after start; `why`: its last error, its serials told as the device's name
+    /// ([`Inner::agent_failed`])
     AgentDown { why: String },
     /// The agent is ready again after [`Event::AgentDown`]
     AgentBack,
@@ -251,6 +252,57 @@ fn short(s: &str, max: usize) -> String {
     match line.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &line[..i]),
         None => line,
+    }
+}
+
+/// `s` with each of `known` (what to find, what to say in its place) and every adb serial of an emulator
+/// (`emulator-<port>`) told as `device`: what an alert says of an error carries no serial. The longest found first, so
+/// a serial inside another (a wireless debugging service's name) goes with it
+fn unserial(s: &str, known: &[(&str, &str)], device: &str) -> String {
+    let mut known: Vec<&(&str, &str)> = known.iter().filter(|(find, _)| !find.is_empty()).collect();
+    known.sort_by_key(|(find, _)| std::cmp::Reverse(find.len()));
+    let mut out = s.to_owned();
+    for (find, told) in known {
+        out = out.replace(find, told);
+    }
+    const EMULATOR: &str = "emulator-";
+    let mut told = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(at) = rest.find(EMULATOR) {
+        let after = &rest[at + EMULATOR.len()..];
+        let port = after.bytes().take_while(u8::is_ascii_digit).count();
+        if port == 0 {
+            told.push_str(&rest[..at + EMULATOR.len()]);
+        } else {
+            told.push_str(&rest[..at]);
+            told.push_str(device);
+        }
+        rest = &after[port..];
+    }
+    told.push_str(rest);
+    told
+}
+
+impl Inner {
+    /// A start of the agent on the device controlled that didn't bring it to work, `why` its error, counted
+    /// ([`AgentWatch::failed`]). The alert it may make carries no serial ([`unserial`]): the device's serial and id are
+    /// told as its name (the device when it has none), and so are `others` (the id of another device found on its
+    /// serial), as another device. `why` stays as it is for the log and the state
+    pub(crate) fn agent_failed(&mut self, why: &str, others: &[String]) {
+        let unnamed = ictl_l10n::tr!("设备", "the device");
+        let another = ictl_l10n::tr!("另一台设备", "another device");
+        let (serial, id, name) = match &self.current {
+            Some(c) => {
+                let name = c.info.name.trim();
+                (c.serial.clone(), c.id.to_string(), if name.is_empty() { unnamed } else { name }.to_owned())
+            }
+            None => (String::new(), String::new(), unnamed.to_owned()),
+        };
+        let mut known = vec![(serial.as_str(), name.as_str()), (id.as_str(), name.as_str())];
+        known.extend(others.iter().map(|o| (o.as_str(), another)));
+        if let Some(e) = self.alerts.agent.failed(&unserial(why, &known, &name)) {
+            self.alerts.push(e);
+        }
     }
 }
 

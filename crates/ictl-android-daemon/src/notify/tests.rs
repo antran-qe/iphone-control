@@ -134,6 +134,45 @@ fn long_words_are_cut() {
     assert!(body.contains(&format!("{}…", "a".repeat(80))) && !body.contains(&"a".repeat(81)), "{body}");
 }
 
+/// The agent's error as adb and the start say it quotes the serial ("device '…' not found", "… is another device
+/// now (…)"): the alert names the device instead, the other device as another one, any emulator's serial too
+#[tokio::test]
+async fn agent_down_never_carries_a_serial() {
+    // an emulator on emulator-5554
+    let r = rig(device()).await;
+    let mut g = r.d.inner.lock().await;
+    let why = "device 'emulator-5554' not found; emulator-5556 neither; emulator:Pixel_9a";
+    (0..3).for_each(|_| g.agent_failed(why, &[]));
+    r.d.flush_alerts(&mut g);
+    // a phone on wireless debugging: its serial inside the service's name, and another phone's id
+    let wireless = format!("adb-{SERIAL}-x1y2z3._adb-tls-connect._tcp");
+    let phone = g.current.as_mut().unwrap();
+    (phone.id, phone.serial, phone.info.name) = (DeviceId::parse(SERIAL).unwrap(), wireless.clone(), "Pixel 8a".into());
+    g.alerts.controlling(&DeviceId::parse(SERIAL).unwrap());
+    let why = format!("{wireless} is another device now (9Z8Y7X6W5V4U); device '{SERIAL}' not found");
+    (0..3).for_each(|_| g.agent_failed(&why, &["9Z8Y7X6W5V4U".into()]));
+    r.d.flush_alerts(&mut g);
+    drop(g);
+    let told = told(&r.d);
+    assert_eq!(told.len(), 2, "{told:?}");
+    for (title, body) in &told {
+        for serial in [SERIAL, "emulator-5554", "emulator-5556", "emulator:", "9Z8Y7X6W5V4U", "_adb-tls"] {
+            assert!(!title.contains(serial) && !body.contains(serial), "{serial}: {title} / {body}");
+        }
+    }
+    assert!(told[0].1.contains("device 'Pixel_9a' not found; Pixel_9a neither; Pixel_9a"), "{:?}", told[0]);
+    let another = ictl_l10n::in_own_lang(|| ictl_l10n::tr!("另一台设备", "another device"));
+    assert!(told[1].1.contains(&format!("Pixel 8a is another device now ({another}); device 'Pixel 8a' not found")));
+}
+
+#[test]
+fn unserial_leaves_the_rest() {
+    let known = [("emulator-5554", "Pixel_9a")];
+    assert_eq!(unserial("emulator- emulator-x emulator-5554x", &known, "d"), "emulator- emulator-x Pixel_9ax");
+    assert_eq!(unserial("a emulator-12 b", &[("", "never")], "d"), "a d b");
+    assert_eq!(unserial("改不了：emulator-5556。", &known, "设备"), "改不了：设备。");
+}
+
 #[test]
 fn restarts_count_the_ones_in_the_last_hour() {
     let (title, body) = words(&Event::DaemonRestarted { recent: 1, suppressed: 0 }, Lang::En);
