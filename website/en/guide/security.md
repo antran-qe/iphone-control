@@ -12,7 +12,7 @@ This page has the essentials. What is stored, who can reach it and the details o
 
 - **The data directory** holds the signing key and the Apple ID session (WDA only), and, with auto-unlock on, the passcode in **plain text**. Keep it and its backups as safe as a password. The Apple ID password is never stored. Pairing records aren't in it: the system's usbmuxd keeps them in `/var/lib/lockdown` (Linux) or `/var/db/lockdown` (macOS).
 - **The control socket** is a Unix socket with mode 0600, and whoever can connect to it controls the phone: root on the host and the user the daemon runs as.
-- **Notification keys** are in the settings file `~/.config/iphone-control/env`, mode 0600.
+- **Notification keys** (the Bark key, the Telegram token and the Slack webhook URL) are in the settings file `~/.config/iphone-control/env`, mode 0600. The Slack webhook URL is a secret: anyone who has it can post to your channel. It is never printed (not in `status`, `doctor`, logs or errors) and is hidden from the control page's AI agents. If it leaks, revoke it in your Slack app under Incoming Webhooks and add a new one.
 
 ## Built-in protections
 

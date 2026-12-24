@@ -25,7 +25,7 @@ description: iphone-control 典型使用场景、实战 Prompt 示例，以及�
 
 - 守护进程以 `systemd` 用户服务后台常驻，手机拔插、USB/Wi-Fi 切换、重启或偶发 `axauditd`/WDA 卡死都能自动恢复。
 - 按需开启 `iphone-control viewer --lan` 提供局域网 HTTPS 控制台和远程 HTTP MCP（`/mcp`），支持普通操作令牌和只读令牌（`viewer token add`）。
-- 配置 [Bark 或 Telegram 通知](./notifications)，手机离线、重启后等待首次解锁或异常重启时第一时间提醒你。
+- 配置 [Bark、Telegram 或 Slack 通知](./notifications)，手机离线、重启后等待首次解锁或异常重启时第一时间提醒你。
 
 ### 3. 免 Mac 的真机 UI 自动化与 WebView 调试
 

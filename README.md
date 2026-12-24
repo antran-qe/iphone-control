@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 - **USB or Wi-Fi.** Run `wifi on` once over USB, then unplug. The same MCP session continues over Wi-Fi within seconds.
 - **Built for agents.** There are 18 MCP tools. Elements can be tapped by their text, and typed text is read back to check it. Any action can return the settled screen. `iphone_batch` runs up to 20 steps in one call.
 - **A person stays in charge.** You can pause, take over or redirect a running task. The agent has to wait for your approval before it pays, deletes or sends anything, and it can't approve its own task.
-- **Runs unattended.** It recovers from replugs, reboots, lost connections and USB/Wi-Fi handoffs. It can send Telegram or Bark alerts and run a health check on every layer (`doctor`).
+- **Runs unattended.** It recovers from replugs, reboots, lost connections and USB/Wi-Fi handoffs. It can send Telegram, Bark or Slack alerts and run a health check on every layer (`doctor`).
 - **Scales out.** Switch between devices, or give each device its own named instance so several agents work at the same time.
 - **Optional control page.** Watch the live screen in a browser, at about 60 fps of the phone's own hardware video on iOS 27+. You can tap on it, hand tasks to a local Claude Code or Codex, and serve MCP over HTTPS to other machines.
 

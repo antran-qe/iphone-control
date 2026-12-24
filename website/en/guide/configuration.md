@@ -61,7 +61,7 @@ iphone-control service restart
 | `RESIGN_CHECK_HOURS` | `6` | How often to check; it is also checked within a minute after the phone reconnects or you switch devices (WDA devices only) |
 | `ICTL_WIFI_HANDOFF_SECS` | 30 | Seconds to wait for the same phone after USB disconnects. |
 | `ICTL_WIFI_DISCOVERY` | `auto` | Who finds phones on Wi-Fi. `self`: the daemon looks for them on the local network (Bonjour) and keeps them alive, so usbmuxd needn't support network devices; `usbmuxd`: the network devices usbmuxd lists. `auto` is `self` on Linux and `usbmuxd` on macOS |
-| `OFFLINE_ALERT_MIN` | `10` | Notify after the phone has been offline this many minutes; `0` disables |
+| `OFFLINE_ALERT_MIN` | `10` | Notify after the phone has been offline this many minutes; `0` disables. On Android it is counted for the device under test, even if the daemon controls another one meanwhile (see [Notifications](./notifications#android)) |
 | `IPHONE_CONTROL_HID_IDLE_SECS` | `120` | Seconds without a touch before closing an idle HID session under native control or HID fallback (stops the screen media stream so the phone can auto-lock); range `10`–`3600`. Lower lets the phone lock sooner; higher avoids rebuilding the stream between AI thinking turns. Under native control, the accessibility session idle timeout (default 180 s) is also kept at least this long |
 | `IPHONE_CONTROL_TAP_KNOWN` | off | `1`: under native control, a tap by text whose target the last read had asks that element alone (same kind, text and place) and asks the phone which element is on top at the tap point (the target or its text; for UIKit's own rows and buttons, which answer with an element the read doesn't list, that element asked alone has to be a plain piece of the target). When both check out, it taps without reading the screen again (about 0.1 s instead of 0.35 s) and the result says so; otherwise (changed, moved, covered by a keyboard or alert, a read older than 2 minutes) it reads the screen as before. The target is the one the last read had: an element with the same text that appeared since isn't considered |
 
@@ -69,7 +69,7 @@ The AI client starts the MCP server, and variables set in its registration win o
 
 For clients configured with JSON, see [Connect an AI Client](./mcp-clients#claude-desktop-cursor-and-others).
 
-Notification variables: see [Notifications](./notifications).
+Notification variables (`TG_BOT_TOKEN`, `TG_CHAT_ID`, `BARK_SERVER`, `BARK_KEY` and `SLACK_WEBHOOK_URL`, the Slack webhook URL, which is a secret): see [Notifications](./notifications).
 
 ## Advanced
 

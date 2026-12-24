@@ -61,7 +61,7 @@ iphone-control service restart
 | `RESIGN_CHECK_HOURS` | `6` | 每隔几小时检查一次；手机重新连上或切换设备后 1 分钟内也查一次（仅 WDA 设备） |
 | `ICTL_WIFI_HANDOFF_SECS` | 30 | 拔线后等待同一台手机通过 Wi-Fi 出现的秒数。 |
 | `ICTL_WIFI_DISCOVERY` | `auto` | 谁来发现经 Wi-Fi 的手机。`self`：守护进程自己在局域网里找（Bonjour）并保活，不需要 usbmuxd 支持网络设备；`usbmuxd`：用 usbmuxd 列出的网络设备。`auto` 在 Linux 上是 `self`，在 macOS 上是 `usbmuxd` |
-| `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒 |
+| `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒。Android 上算的是被测设备，即使守护进程这期间改去控制另一台（见[通知](./notifications#android)） |
 | `IPHONE_CONTROL_HID_IDLE_SECS` | `120` | 原生控制或 HID 后备路线在最后一次触摸后，空闲几秒关闭 HID 会话（停止屏幕媒体流、恢复手机自动锁屏）；范围 `10`～`3600`。调小可让手机更快锁屏，调大可减少 AI 思考间隙反复重建媒体流；原生控制下无障碍会话的空闲关闭时间（默认 180 秒）也会至少保持同样长 |
 | `IPHONE_CONTROL_TAP_KNOWN` | 关闭 | `1`：原生控制下按名字点击，目标在上次读到的界面里时，先单独问它（种类、文字、位置没变），再问手机点击处最上层是哪个元素（是它或它里面的文字；UIKit 自带的列表行和按钮会答一个读取里没有的元素，单独问它，须是目标的一部分），都对得上就不再重读屏幕直接点（约 0.1 秒，原来约 0.35 秒），结果里会注明；对不上（变了、挪了、被键盘或弹窗盖住、上次读取超过 2 分钟）照旧读屏幕。点的是上次读到的那个：之后才出现的同名元素不在考虑之内 |
 
@@ -69,7 +69,7 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 
 用 JSON 配置的客户端见[接入 AI 客户端](./mcp-clients#claude-desktop、cursor-等)。
 
-通知相关的变量见[通知](./notifications)。
+通知相关的变量（`TG_BOT_TOKEN`、`TG_CHAT_ID`、`BARK_SERVER`、`BARK_KEY`，以及 Slack 的 webhook 地址 `SLACK_WEBHOOK_URL`，它是秘密）见[通知](./notifications)。
 
 ## 高级
 

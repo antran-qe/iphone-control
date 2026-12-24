@@ -112,7 +112,7 @@ iOS 27 及以上的手机走原生控制，引导会跳过登录 Apple ID 和签
 | 等待手机准备好（iOS 27 及以上） | 保持手机解锁，通常几秒到半分钟 |
 | 等待 WDA 启动（iOS 26 及以下） | 手机上：设置 → 通用 → VPN 与设备管理 → 信任你的 Apple ID（要联网）；如果弹出「为 XCTest 输入 iPhone 密码」，输入锁屏密码 |
 | 自动解锁（可选） | 要的话输入锁屏密码，见[自动解锁](./auto-unlock) |
-| 通知（可选） | 选 Bark 或 Telegram，填 key 或 token，会发一条测试通知，见[通知](./notifications) |
+| 通知（可选） | 选 Bark、Telegram 或 Slack，填 key、token 或 webhook 地址，会发一条测试通知，见[通知](./notifications) |
 | 注册 MCP | 找到 Claude Code 或 Codex 时，回车注册到它 |
 | Wi-Fi 无线控制（可选） | 手机经 USB 配对就绪后，引导会询问是否同时启用 Wi-Fi 无线控制；跳过后也可随时用 `iphone-control wifi on` 开启 |
 

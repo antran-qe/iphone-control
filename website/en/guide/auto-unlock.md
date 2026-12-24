@@ -69,7 +69,7 @@ Android phones and emulators can be unlocked too. It is off by default, the pass
 - **Any doubt turns it off:** the pad closing midway, an entry that can't be read, the last digit not showing up, an extra dot appearing or a wrong code turns auto-unlock off for **that phone** until you run `iphone-control unlock-reset [--device <id>]`; after a failure it doesn't try again for 30 s. A digit confirmed lost before the whole code was sent is cleaned up and does not count as a failed try or turn it off.
 - **Always needs a person:** a phone that hasn't been unlocked since it booted (BFU), and a phone in lockout ("try again in ...").
 - The tool's answer says the phone was locked and was unlocked first, and how long that took. `doctor` shows ✅ saved / ❌ off after a failure (run `unlock-reset`) / ℹ️ the phone has a passcode (save it with `passcode set`).
-- **Notifications:** a failed auto-unlock on Android does **not** send a notification yet (on iPhone it does); a later release adds it.
+- **Notifications:** when auto-unlock turns itself off for an Android phone, you get an `unlock` alert (see [Notifications](./notifications#android)), as on iPhone.
 - **What is supported:** only SystemUI's standard PIN screen, tested on a Pixel running Android 16. Lock screens customised by other makers may be refused; unlock those by hand.
 
 Getting going again after it was turned off works as above: unlock by hand, run `passcode set` if the passcode changed, then `unlock-reset`.

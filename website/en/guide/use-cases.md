@@ -25,7 +25,7 @@ No Mac required. Plug a spare iPhone or iPad into a home Linux server, Raspberry
 
 - The daemon runs as a `systemd` user service and recovers automatically from cable replugs, USB/Wi-Fi handoffs, device reboots, and stuck `axauditd` or WebDriverAgent processes.
 - Optionally run `iphone-control viewer --lan` for an HTTPS control page and remote HTTP MCP (`/mcp`) protected by login tokens (including read-only tokens via `viewer token add`).
-- Enable [Telegram or Bark notifications](./notifications) to get alerted when the device goes offline, needs a post-reboot unlock, or hits an abnormal restart.
+- Enable [Telegram, Bark or Slack notifications](./notifications) to get alerted when the device goes offline, needs a post-reboot unlock, or hits an abnormal restart.
 
 ### 3. Mac-Free Real-Device QA & WebView Inspection
 
