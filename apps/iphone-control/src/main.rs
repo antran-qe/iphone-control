@@ -24,6 +24,7 @@ use viewer_cmd::{ViewerAt, viewer_token};
 
 mod account;
 mod android_setup;
+mod android_target;
 mod bridge;
 mod client;
 mod completions;
@@ -138,8 +139,8 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("解除一台设备的自动解锁停用（输错或中途出错后停用，只停用出错的那台）。只删停用标记，不核对密码：先确认保存的密码对，必要时 passcode set 重设", "Re-enable auto-unlock for one device after it was disabled there (by a wrong passcode or an error midway; only that device is disabled). Only removes the flag, doesn't check the passcode: make sure the saved one is right first, or set it again with passcode set"))]
     UnlockReset {
-        #[arg(help = ictl_l10n::tr!("哪台设备的 UDID（iphone-control devices 列出；只收 UDID，不收设备名：名字会变）；不给就是守护进程正在控制的那台", "The UDID of the device (listed by iphone-control devices; a UDID only, not a name: names change); defaults to the one the daemon controls"))]
-        #[arg(long, value_name = "UDID")]
+        #[arg(help = ictl_l10n::tr!("哪台设备的 ID（iPhone 的 UDID，Android 的设备 ID；iphone-control devices 列出；只收 ID，不收设备名：名字会变）；不给就是守护进程正在控制的那台", "The ID of the device (an iPhone's UDID, an Android device's ID; listed by iphone-control devices; an ID only, not a name: names change); defaults to the one the daemon controls"))]
+        #[arg(long, value_name = "ID")]
         device: Option<String>,
     },
     #[command(about = ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的设备，标出正在控制哪台", "List devices connected over USB or Wi-Fi and mark the one being controlled"))]
@@ -308,12 +309,12 @@ enum ViewerServiceAction {
 #[derive(Subcommand)]
 enum PasscodeAction {
     Set {
-        #[arg(help = ictl_l10n::tr!("哪台设备（UDID 或设备名）；不给就是守护进程正在控制的那台", "Which device (UDID or name); defaults to the one the daemon controls"))]
+        #[arg(help = ictl_l10n::tr!("哪台设备（UDID 或设备名；Android 只收设备 ID）；不给就是守护进程正在控制的那台", "Which device (UDID or name; an Android device takes its ID only); defaults to the one the daemon controls"))]
         #[arg(long)]
         device: Option<String>,
     },
     Clear {
-        #[arg(help = ictl_l10n::tr!("哪台设备（UDID 或设备名）；不给就是守护进程正在控制的那台", "Which device (UDID or name); defaults to the one the daemon controls"))]
+        #[arg(help = ictl_l10n::tr!("哪台设备（UDID 或设备名；Android 只收设备 ID）；不给就是守护进程正在控制的那台", "Which device (UDID or name; an Android device takes its ID only); defaults to the one the daemon controls"))]
         #[arg(long)]
         device: Option<String>,
         #[arg(help = ictl_l10n::tr!("删掉所有设备的密码", "Delete the passcodes of all devices"))]
@@ -482,16 +483,14 @@ fn registered_platform(ios_registry: &Path, socket: &Path) -> Option<Platform> {
     })
 }
 
-/// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, the auto-unlock passcode,
-/// WDA, Wi-Fi pairing), by the name they are typed with. `doctor` is not one: the Android daemon answers it with its
-/// own checks
+/// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, WDA, Wi-Fi pairing), by the
+/// name they are typed with. `doctor` is not one: the Android daemon answers it with its own checks. Nor are
+/// `passcode` and `unlock-reset`: an Android phone has its own PIN auto-unlock
 fn ios_only_name(command: Option<&Command>) -> Option<&'static str> {
     Some(match command? {
         Command::Login { .. } => "login",
         Command::Sign => "sign",
         Command::Resign { .. } => "resign",
-        Command::Passcode { .. } => "passcode",
-        Command::UnlockReset { .. } => "unlock-reset",
         Command::Wifi { .. } => "wifi",
         Command::WdaBridge { .. } => "wda-bridge",
         _ => return None,
@@ -953,6 +952,28 @@ mod tests {
         assert_eq!(ios_only_name(Some(&Command::Doctor)), None);
         assert_eq!(ios_only_name(Some(&Command::Sign)), Some("sign"));
         assert_eq!(ios_only_name(None), None);
+    }
+
+    /// An Android phone has a PIN to unlock with and a record of it being disabled: both commands are its own too
+    #[test]
+    fn passcode_and_unlock_reset_are_not_ios_only() {
+        use super::{Cli, Command, ios_only_name};
+        use clap::Parser;
+        for args in [
+            &["passcode", "set"][..],
+            &["passcode", "clear", "--all"],
+            &["passcode", "clear", "--device", "0A1B2C3D4E5F"],
+            &["unlock-reset"],
+            &["unlock-reset", "--device", "emulator:ictl-ci"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).unwrap();
+            assert_eq!(ios_only_name(cli.command.as_ref()), None, "{args:?}");
+        }
+        assert!(matches!(Cli::try_parse_from(["iphone-control", "wifi"]).unwrap().command, Some(Command::Wifi { .. })));
+        assert_eq!(
+            ios_only_name(Cli::try_parse_from(["iphone-control", "wifi"]).unwrap().command.as_ref()),
+            Some("wifi")
+        );
     }
 
     /// Only the commands that print once and end get SIGPIPE's default disposition back

@@ -65,6 +65,8 @@ pub(crate) async fn status(g: &mut Inner) -> (String, StatusData) {
     }
     let platform = g.current.as_ref().map(|c| platform_line(&c.props)).unwrap_or_default();
     let passcode = g.unlock.passcode_at.is_some();
+    let saved = g.current.as_ref().map(|c| &c.id).is_some_and(|id| g.secrets.has_passcode(id));
+    let disabled = g.current.as_ref().map(|c| &c.id).is_some_and(|id| g.secrets.flag(id).is_disabled());
     let dev = match device(g) {
         Ok(dev) => dev,
         Err(f) => return (format!("{daemon_line}\n{f}"), StatusData::default()),
@@ -82,7 +84,7 @@ pub(crate) async fn status(g: &mut Inner) -> (String, StatusData) {
         Err(f) => return (format!("{daemon_line}\n{f}"), ready),
     };
     let LockCheck { locked, uncertain } = check;
-    let lock = lock_text(locked, uncertain, passcode);
+    let lock = lock_text(locked, uncertain, passcode, saved, disabled);
     let data = StatusData {
         locked: Some(locked || uncertain),
         possibly_locked: uncertain,
@@ -100,9 +102,10 @@ pub(crate) async fn status(g: &mut Inner) -> (String, StatusData) {
     (text, data)
 }
 
-/// The status's lock line, in the shape of the iOS daemon's `lock_text` (`ictl-daemon/src/tools/mod.rs`). `passcode`:
-/// the last unlock found one ([`crate::unlock::Unlock::passcode_at`])
-pub(crate) fn lock_text(locked: bool, uncertain: bool, passcode: bool) -> String {
+/// The status's lock line, in the shape of the iOS daemon's `lock_text` (`ictl-daemon/src/tools/mod.rs`). `seen`: the
+/// last unlock found a passcode ([`crate::unlock::Unlock::passcode_at`]); `saved`: a PIN is saved for the phone
+/// ([`crate::secrets::Secrets::has_passcode`]); `disabled`: auto-unlock is off after a failure
+pub(crate) fn lock_text(locked: bool, uncertain: bool, seen: bool, saved: bool, disabled: bool) -> String {
     if uncertain {
         ictl_l10n::tr!(
             "可能已锁屏(读不准锁屏状态;操作照常进行,不先解锁)",
@@ -110,10 +113,17 @@ pub(crate) fn lock_text(locked: bool, uncertain: bool, passcode: bool) -> String
         )
     } else if !locked {
         ictl_l10n::tr!("未锁屏", "unlocked")
-    } else if passcode {
+    } else if saved && disabled {
         ictl_l10n::tr!(
-            "已锁屏(安卓版暂不支持自动解锁,需要人工解锁)",
-            "locked (automatic unlock isn't available on Android yet; unlock by hand)"
+            "已锁屏(自动解锁之前失败过已停用,需要人工解锁,核对密码后运行 iphone-control unlock-reset)",
+            "locked (auto-unlock was disabled after an earlier failure; unlock by hand, check the passcode, then run iphone-control unlock-reset)"
+        )
+    } else if saved {
+        ictl_l10n::tr!("已锁屏(操作时会自动解锁)", "locked (actions unlock automatically)")
+    } else if seen {
+        ictl_l10n::tr!(
+            "已锁屏(没保存锁屏密码,需要人工解锁;数字 PIN 可以用 iphone-control passcode set 保存)",
+            "locked (no passcode is saved; unlock by hand, or save a PIN with iphone-control passcode set)"
         )
     } else {
         ictl_l10n::tr!(
@@ -285,4 +295,5 @@ mod tests {
     mod logs;
     mod observe;
     mod text;
+    mod unlock;
 }

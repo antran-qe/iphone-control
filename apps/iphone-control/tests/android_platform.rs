@@ -44,9 +44,6 @@ fn ios_only_commands_refuse_on_android_before_doing_anything() {
         ("login", &["login", "--reprovision-anisette"]),
         ("sign", &["sign"]),
         ("resign", &["resign", "--force"]),
-        ("passcode", &["passcode", "set"]),
-        ("passcode", &["passcode", "clear", "--all"]),
-        ("unlock-reset", &["unlock-reset"]),
         ("wifi", &["wifi", "on"]),
         ("wda-bridge", &["wda-bridge"]),
     ] {
@@ -70,7 +67,7 @@ fn the_refusal_is_in_the_language_and_ios_is_not_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_iphone-control"));
     let out = cmd
-        .args(["passcode", "clear", "--all"])
+        .args(["sign"])
         .env_clear()
         .env("HOME", tmp.path().join("home"))
         .env("XDG_CONFIG_HOME", tmp.path().join("config"))
@@ -81,7 +78,7 @@ fn the_refusal_is_in_the_language_and_ios_is_not_refused() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        "这条命令只用于 iPhone/iPad：passcode\nAndroid 的对应功能会在以后的版本提供。\n"
+        "这条命令只用于 iPhone/iPad：sign\nAndroid 的对应功能会在以后的版本提供。\n"
     );
     for platform in [None, Some("ios"), Some("android")] {
         let out = run(tmp.path(), platform, &["doctor"]);

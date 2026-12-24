@@ -136,14 +136,14 @@ Linux 上守护进程自己在局域网里找打开了 Wi-Fi 控制的手机并�
 
 ## 自动解锁
 
-见[自动解锁](./auto-unlock)。`--device` 接 UDID 或设备名，设备要接着；不给就是正在控制的那台。
+见[自动解锁](./auto-unlock)。iPhone 和 Android 实例都能用。`--device` 在 iPhone 上接 UDID 或设备名，设备要接着；在 Android 上只接设备 id（`ro.serialno`，模拟器是 `emulator:<AVD 名>`），只有 `passcode set` 要手机接着，`passcode clear --device` 和 `unlock-reset --device` 没接着的手机的 id 也接；不给就是正在控制的那台。Android 只支持 4～16 位的 PIN。
 
 | 命令 | 作用 |
 |---|---|
 | `passcode set [--device <设备>]` | 保存这台设备的锁屏密码，开启自动解锁 |
 | `passcode clear [--device <设备>]` | 删除这台设备的密码 |
-| `passcode clear --all` | 删除所有设备的密码 |
-| `unlock-reset [--device <UDID>]` | 这台设备的自动解锁被停用后恢复（只停用出错的那台）。它不核对密码，先自己确认密码没错 |
+| `passcode clear --all` | 删除所有设备的密码（iPhone 和 Android 都在内） |
+| `unlock-reset [--device <UDID 或 Android id>]` | 这台设备的自动解锁被停用后恢复（只停用出错的那台）。它不核对密码，先自己确认密码没错 |
 
 ## 其他
 

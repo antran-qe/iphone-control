@@ -6,6 +6,9 @@
 //! * `focused_field` and `ime_shown` answer from queues ([`FakeDevice::with_focused`],
 //!   [`FakeDevice::with_ime`]); once a queue runs out its last answer repeats. No field and no
 //!   keyboard when nothing is queued.
+//! * `bouncer` answers from a queue too ([`FakeDevice::with_bouncers`]); [`Bouncer::None`] when
+//!   nothing is queued. Unlike other reads it is recorded in [`FakeDevice::ops`] as `bouncer`, so
+//!   a test can tell that it was read before an input was sent.
 //! * `shell` answers with the output of the first [`FakeDevice::with_shell`] rule whose prefix
 //!   starts the command. A rule is used up when a later rule has the same prefix, so rules for
 //!   one prefix are a queue whose last one repeats. A command no rule matches prints nothing and
@@ -16,6 +19,7 @@
 //!   `key`, `set_text`, `input_text_ascii`, `shell`, `install`) is recorded in [`FakeDevice::ops`], in call order,
 //!   failed ones included: the call was made. Reads are not recorded.
 
+use crate::keyguard::Bouncer;
 use crate::ops::{AndroidOps, FocusedField, ShellOutput, check_input_text};
 use ictl_behavior::fake::FakeSurface;
 use ictl_behavior::{Failure, LockCheck, Surface};
@@ -55,6 +59,8 @@ pub struct FakeDevice {
     last_focused: Option<FocusedField>,
     imes: VecDeque<bool>,
     last_ime: bool,
+    bouncers: VecDeque<Result<Bouncer, Failure>>,
+    last_bouncer: Result<Bouncer, Failure>,
     shells: Vec<(String, ShellOutput)>,
     failures: HashMap<&'static str, VecDeque<Failure>>,
     ops: Vec<String>,
@@ -79,6 +85,8 @@ impl FakeDevice {
             last_focused: None,
             imes: VecDeque::new(),
             last_ime: false,
+            bouncers: VecDeque::new(),
+            last_bouncer: Ok(Bouncer::None),
             shells: Vec::new(),
             failures: HashMap::new(),
             ops: Vec::new(),
@@ -112,6 +120,12 @@ impl FakeDevice {
     /// Queue the answers of `focused_field()`; the last one repeats.
     pub fn with_focused(mut self, fields: impl IntoIterator<Item = Option<FocusedField>>) -> Self {
         self.focused.extend(fields);
+        self
+    }
+
+    /// Queue the answers of `bouncer()`; the last one repeats, a failure included.
+    pub fn with_bouncers(mut self, reads: impl IntoIterator<Item = Result<Bouncer, Failure>>) -> Self {
+        self.bouncers.extend(reads);
         self
     }
 
@@ -266,6 +280,11 @@ impl AndroidOps for FakeDevice {
         Ok(next(&mut self.imes, &mut self.last_ime))
     }
 
+    async fn bouncer(&mut self) -> Result<Bouncer, Failure> {
+        self.ops.push("bouncer".to_string());
+        next(&mut self.bouncers, &mut self.last_bouncer)
+    }
+
     async fn shell(&mut self, cmd: &str, _timeout: Duration) -> Result<ShellOutput, Failure> {
         self.act("shell", format!("shell({cmd})"))?;
         Ok(self.shell_output(cmd))
@@ -391,6 +410,21 @@ mod tests {
             ]
         );
         assert!(d.surface().inputs().is_empty(), "not the surface's taps or swipes");
+    }
+
+    #[tokio::test]
+    async fn fake_bouncer_is_a_queue_whose_last_read_repeats() {
+        use crate::keyguard::PinPad;
+        let pin = Bouncer::Pin(PinPad { dots: 0, ready: true });
+        let mut d = FakeDevice::new(SCREEN);
+        assert_eq!(d.bouncer().await, Ok(Bouncer::None), "nothing queued");
+        let mut d =
+            FakeDevice::new(SCREEN).with_bouncers([Ok(pin.clone()), Err(Failure::msg("lost")), Ok(Bouncer::None)]);
+        assert_eq!(d.bouncer().await, Ok(pin));
+        assert_eq!(d.bouncer().await.unwrap_err().message, "lost");
+        assert_eq!(d.bouncer().await, Ok(Bouncer::None));
+        assert_eq!(d.bouncer().await, Ok(Bouncer::None));
+        assert_eq!(d.ops(), ["bouncer"; 4]);
     }
 
     #[test]

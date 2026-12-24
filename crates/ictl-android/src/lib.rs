@@ -15,6 +15,7 @@ pub mod display;
 pub mod fake;
 pub mod http;
 pub mod identity;
+pub mod keyguard;
 pub mod oem;
 pub mod ops;
 pub mod surface;

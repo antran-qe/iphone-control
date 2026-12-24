@@ -7,6 +7,7 @@
 //! failed one carries what is known of its delivery and is never sent again, not even another
 //! way (`input text` after a `setText` that may have landed).
 
+use crate::keyguard::Bouncer;
 use ictl_behavior::{Failure, Surface};
 use ictl_types::DisplayGeometry;
 use std::collections::BTreeMap;
@@ -97,6 +98,10 @@ pub trait AndroidOps: Surface + Send {
 
     /// Whether the keyboard is up (`mInputShown=true` in `dumpsys input_method`).
     fn ime_shown(&mut self) -> impl Future<Output = Result<bool, Failure>> + Send;
+
+    /// What the keyguard asks for, read from the agent's hierarchy now ([`Bouncer::None`] when no
+    /// bouncer is up). A read: it sends nothing to the device.
+    fn bouncer(&mut self) -> impl Future<Output = Result<Bouncer, Failure>> + Send;
 
     /// Run `cmd` in the device's shell. Exiting non-zero is not an error: see
     /// [`ShellOutput::code`].

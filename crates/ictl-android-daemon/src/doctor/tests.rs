@@ -36,6 +36,8 @@ fn device() -> DeviceFacts {
         stay_on: Ok("3".into()),
         adb_auth_timeout: Ok("0".into()),
         passcode_seen: false,
+        passcode_saved: false,
+        unlock_disabled: false,
     }
 }
 
@@ -217,24 +219,69 @@ fn adb_auth_timeout_zero_is_fine_and_other_values_say_where_to_turn_it_off() {
     }
 }
 
+/// The line of the report that is about the passcode, and the lines of the "Device settings" group
+fn passcode_line(lang: Lang, text: &str) -> Option<String> {
+    let word = if lang == Lang::En { "nlock" } else { "解锁" };
+    let settings = if lang == Lang::En { "== Device settings" } else { "== 设备设置" };
+    let group: Vec<&str> =
+        text.lines().skip_while(|l| *l != settings).skip(1).take_while(|l| !l.starts_with("== ")).collect();
+    // a setting of the phone's: in that group, not in the device's
+    let lines: Vec<&str> = group.into_iter().filter(|l| l.contains(word) && !l.starts_with("     → ")).collect();
+    assert!(lines.len() <= 1, "{lang:?}: {lines:?}");
+    let all: Vec<&str> = text.lines().filter(|l| l.contains(word) && !l.starts_with("     → ")).collect();
+    assert_eq!(all.len(), lines.len(), "{lang:?}: a passcode line outside the settings group\n{text}");
+    lines.first().map(|l| (*l).to_owned())
+}
+
 #[test]
-fn passcode_seen_mentions_auto_unlock_later() {
+fn doctor_saved_passcode_is_ok() {
+    let d = DeviceFacts { passcode_saved: true, passcode_seen: true, ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        let line = passcode_line(lang, &text).expect("a passcode line");
+        let want = if lang == Lang::En {
+            "✅ Auto-unlock: a passcode is saved for this phone"
+        } else {
+            "✅ 自动解锁：已为这台手机保存锁屏密码"
+        };
+        assert_eq!(line, want, "{lang:?}");
+    }
+}
+
+#[test]
+fn doctor_disabled_says_unlock_reset() {
+    let d = DeviceFacts { passcode_saved: true, unlock_disabled: true, ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        let line = passcode_line(lang, &text).expect("a passcode line");
+        assert!(line.starts_with("❌ "), "{lang:?}: {line}");
+        has(&text, lang, "iphone-control unlock-reset");
+        has(&text, lang, if lang == Lang::En { "saved passcode" } else { "保存的密码" });
+    }
+}
+
+#[test]
+fn doctor_seen_without_saved_says_passcode_set() {
     let d = DeviceFacts { passcode_seen: true, ..device() };
     for (lang, text) in both(&host(), Some(&d)) {
-        let line = text
-            .lines()
-            .find(|l| l.contains(if lang == Lang::En { "passcode" } else { "密码" }))
-            .expect("a passcode line");
+        let line = passcode_line(lang, &text).expect("a passcode line");
         assert!(line.starts_with("ℹ️ "), "{lang:?}: {line}");
-        has(line, lang, if lang == Lang::En { "later" } else { "之后" });
-        // a setting of the phone's: in that group, not in the device's
-        let settings = if lang == Lang::En { "== Device settings" } else { "== 设备设置" };
-        let group: Vec<&str> =
-            text.lines().skip_while(|l| *l != settings).skip(1).take_while(|l| !l.starts_with("== ")).collect();
-        assert!(group.contains(&line), "{lang:?}: not under {settings}\n{text}");
+        has(&line, lang, "iphone-control passcode set");
     }
+}
+
+#[test]
+fn doctor_nothing_seen_nothing_saved_says_nothing() {
     for (lang, text) in both(&host(), Some(&device())) {
+        assert_eq!(passcode_line(lang, &text), None, "{lang:?}");
         assert!(!text.contains(if lang == Lang::En { "passcode" } else { "密码" }), "{lang:?}\n{text}");
+    }
+}
+
+#[test]
+fn doctor_never_prints_a_digit_of_a_passcode_line() {
+    let d = DeviceFacts { passcode_saved: true, unlock_disabled: true, passcode_seen: true, ..device() };
+    for (lang, text) in both(&host(), Some(&d)) {
+        let line = passcode_line(lang, &text).unwrap();
+        assert!(!line.chars().any(|c| c.is_ascii_digit()), "{lang:?}: {line}");
     }
 }
 
@@ -329,6 +376,8 @@ fn every_line_uses_the_ios_markers() {
         stay_on: Ok("0".into()),
         adb_auth_timeout: Err("x".into()),
         passcode_seen: true,
+        passcode_saved: true,
+        unlock_disabled: true,
         ..device()
     };
     let cases = [(&broken, None), (&unauthorized, None), (&host(), Some(&device())), (&host(), Some(&d_all))];
@@ -431,6 +480,29 @@ mod daemon {
         assert_eq!(sent.len(), 3, "each read once: {sent:?}");
         // the device's own agent was not asked anything either
         assert!(r.ops().await.is_empty());
+        adb.finish().await;
+    }
+
+    /// The passcode line comes from what is saved for the controlled phone: nothing, a PIN, a PIN whose auto-unlock
+    /// is off. doctor reads the files' existence only, never the PIN
+    #[tokio::test]
+    async fn doctor_reports_what_is_saved_for_the_controlled_phone() {
+        let adb = FakeAdb::start(vec![emulator().shell(STAY_ON, "3\n").shell(AUTH_TIME, "0\n")]).await;
+        let r = rig_on(Some(adb.adb()), Some(crate::dispatch::tests::device()), DeviceState::Ready).await;
+        let id = ictl_android::identity::DeviceId::parse(crate::dispatch::tests::EMULATOR).unwrap();
+        let secrets = crate::secrets::Secrets::new(&r.d.cfg.root);
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(!said.contains("Auto-unlock"), "nothing saved, nothing seen: {said}");
+        let file = secrets.passcode_file(&id);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "1234").unwrap();
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("✅ Auto-unlock: a passcode is saved for this phone"), "{said}");
+        assert!(!said.contains("1234"), "{said}");
+        secrets.flag(&id).disable("t").unwrap();
+        let said = text(r.call(Request::Doctor, CallCtx::default()).await);
+        assert!(said.contains("❌ Auto-unlock is off after a failed unlock"), "{said}");
+        assert!(said.contains("iphone-control unlock-reset"), "{said}");
         adb.finish().await;
     }
 

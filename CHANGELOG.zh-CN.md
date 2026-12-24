@@ -19,6 +19,7 @@
 - Android：`iphone-control setup` 发现安装里没有代理（agent）的两个 APK 文件时，可以替你从 GitHub 下载，哈希（SHA-256）对上才保留；`ICTL_U2_SERVER_APK`、`ICTL_U2_TEST_APK` 指定的路径不会被下载覆盖。
 - Android：发布的压缩包、`.deb` 和 Homebrew formula 自带代理（agent）的两个官方 APK 文件（原样、不重新签名，附 LICENSE），`install.sh` 把它们逐个装到 `<prefix>/share/iphone-control/android-agent/`，那里别的东西（比如 `setup` 下载的文件）不动，正常安装后 `setup` 不用再下载。
 - Android：`iphone-control doctor` 现在能用在 Android 实例上：检查 adb、代理的 APK 文件、手机上的代理、手机的“保持唤醒”和 adb 授权超时，以及手机品牌自己的注意事项，每项有问题都给出办法；代理是否就绪直接问代理本身。它只读取，就算 adb 或手机不回应，几秒内也会答复。设置完成后，Android 的提示和 iOS 一样指向 `iphone-control doctor` 排查问题。
+- Android：用 PIN 自动解锁，默认关闭。`iphone-control passcode set [--device <id>]` 给一台手机保存 4～16 位的 PIN（隐藏输入、输两遍，提示里写手机型号和遮住大半的 id），`passcode clear [--device <id>]` 删除，`passcode clear --all` 删除所有设备的密码（iPhone 和 Android 都在内）；`setup` 有一步可选的密码设置。手机锁着时，要操作（或要看屏幕）的工具会先唤醒手机、打开 PIN 键盘，每个数字单独发一次按键，每发一位核对点数；从第 2 位前先写这台设备的停用记录，只按一次 Enter，从不重试。任何存疑（键盘中途消失、读不到输入框、最后一位没显示出来、多出一个点、密码错误）都会让这台手机停用自动解锁，直到 `unlock-reset [--device <id>]`，失败后 30 秒内不再试。密码和图案锁会被拒绝，开机后还没解锁过或正在锁定等待的手机总要人工解锁。工具的返回会说手机原本锁着、已先解锁以及用了多久；`doctor` 显示有没有存 PIN、自动解锁是否已停用。密码和停用记录用和 iPhone 相同的目录和文件名。Android 上失败时暂时不推送通知，后续版本会加上。只支持 SystemUI 的标准 PIN 界面（在 Android 16 的 Pixel 上测过）。
 
 ## [0.5.1] - 2026-12-12
 

@@ -136,14 +136,14 @@ On macOS, if the device disappears after unplugging, reconnect it over USB. In F
 
 ## Auto-unlock
 
-See [Auto-unlock](./auto-unlock). `--device` takes a UDID or name, and the device must be connected; without it, the controlled device is used.
+See [Auto-unlock](./auto-unlock). These work on iPhone and Android instances. `--device` takes a UDID or name on an iPhone, and only the device id on Android (`ro.serialno`, or `emulator:<AVD name>`); without it the controlled device is used. On an iPhone the device must be connected. On Android only `passcode set` needs the phone connected: `passcode clear --device` and `unlock-reset --device` also take the id of a phone that isn't. Android takes a PIN of 4 to 16 digits only.
 
 | Command | What it does |
 |---|---|
 | `passcode set [--device <device>]` | Save this device's passcode and turn auto-unlock on |
 | `passcode clear [--device <device>]` | Delete this device's passcode |
-| `passcode clear --all` | Delete every device's passcode |
-| `unlock-reset [--device <UDID>]` | Turn auto-unlock back on for this device after it was disabled (only the device that failed is). It doesn't check the passcode, so make sure it's right first |
+| `passcode clear --all` | Delete every device's passcode (iPhone and Android) |
+| `unlock-reset [--device <UDID or Android id>]` | Turn auto-unlock back on for this device after it was disabled (only the device that failed is). It doesn't check the passcode, so make sure it's right first |
 
 ## Other
 

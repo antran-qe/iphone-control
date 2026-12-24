@@ -231,7 +231,7 @@ async fn ios_only_request_says_not_on_android() {
     assert_eq!(message, "Not available on Android (resign)");
     assert_eq!(failure, PREFLIGHT);
     let touch = Request::Touch { phase: ictl_protocol::TouchPhase::Down, x: 1.0, y: 2.0 };
-    for req in [Request::WifiList, Request::ScreenStream, Request::UnlockReset, touch] {
+    for req in [Request::WifiList, Request::ScreenStream, Request::WebTargets, touch] {
         let (message, failure) = error(r.call(req, CallCtx::default()).await);
         assert!(message.starts_with("Not available on Android ("), "{message}");
         assert_eq!(failure, PREFLIGHT);
@@ -736,4 +736,116 @@ async fn a_link_whose_look_up_fails_is_refused_not_asked() {
     assert_eq!(failure, PREFLIGHT);
     assert!(asked_nothing(&events(&task).await));
     assert_eq!(r.ops().await, [format!("shell({URL_HANDLER} -d '{URL}')")], "nothing opened");
+}
+
+fn reset_device(udid: Option<&str>) -> Request {
+    Request::UnlockResetDevice { udid: udid.map(str::to_owned) }
+}
+
+fn flag(r: &Rig, id: &str) -> ictl_unlock::DeviceFlag {
+    crate::secrets::Secrets::new(&r.d.cfg.root).flag(&DeviceId::parse(id).unwrap())
+}
+
+#[tokio::test]
+async fn unlock_reset_clears_the_record_of_the_current_device() {
+    let r = rig(device()).await;
+    flag(&r, EMULATOR).disable("t").unwrap();
+    assert!(flag(&r, EMULATOR).is_disabled());
+    r.d.inner.lock().await.unlock.passcode_at = Some(Instant::now());
+    // the request of an older client, and the one that names no device, both mean the device controlled
+    let said = text(r.call(Request::UnlockReset, CallCtx::default()).await);
+    assert!(said.starts_with("Auto-unlock re-enabled for Pixel_9a"), "{said}");
+    assert!(!flag(&r, EMULATOR).is_disabled());
+    assert!(r.d.inner.lock().await.unlock.passcode_at.is_none(), "the lock screen is looked at again");
+    let said = text(r.call(reset_device(None), CallCtx::default()).await);
+    assert!(said.starts_with("Auto-unlock wasn't disabled for Pixel_9a"), "{said}");
+}
+
+#[tokio::test]
+async fn unlock_reset_with_device_names_any_id() {
+    let r = rig(device()).await;
+    flag(&r, "emulator:ictl-ci").disable("t").unwrap();
+    flag(&r, EMULATOR).disable("t").unwrap();
+    // not connected, and another than the one controlled; the id is trimmed
+    let said = text(r.call(reset_device(Some(" emulator:ictl-ci ")), CallCtx::default()).await);
+    assert_eq!(said, "Auto-unlock re-enabled for emulator:ictl-ci");
+    assert!(!flag(&r, "emulator:ictl-ci").is_disabled());
+    assert!(flag(&r, EMULATOR).is_disabled(), "the device controlled keeps its record");
+    let said = text(r.call(reset_device(Some("emulator:ictl-ci")), CallCtx::default()).await);
+    assert_eq!(said, "Auto-unlock wasn't disabled for emulator:ictl-ci");
+}
+
+#[tokio::test]
+async fn unlock_reset_without_device_and_none_controlled_is_refused() {
+    let r = rig(device()).await;
+    r.d.inner.lock().await.current = None;
+    let (message, _) = error(r.call(reset_device(None), CallCtx::default()).await);
+    assert_eq!(message, "no device controlled; pass --device");
+    let (message, _) = error(r.call(reset_device(Some("  ")), CallCtx::default()).await);
+    assert_eq!(message, "no device controlled; pass --device");
+}
+
+#[tokio::test]
+async fn unlock_reset_while_the_device_is_busy_is_not_sent() {
+    let r = rig(device()).await;
+    flag(&r, EMULATOR).disable("t").unwrap();
+    let held = r.d.inner.lock().await;
+    let (message, failure) = error(r.call(Request::UnlockReset, CallCtx::default()).await);
+    drop(held);
+    assert!(
+        message.contains("may be entering the passcode") && message.contains("run unlock-reset again"),
+        "{message}"
+    );
+    assert_eq!(failure, PREFLIGHT);
+    assert!(flag(&r, EMULATOR).is_disabled(), "nothing was changed");
+}
+
+#[tokio::test]
+async fn an_ai_task_cannot_re_enable_auto_unlock() {
+    let r = rig(device()).await;
+    let (_task, token) = r.open(&[]).await;
+    flag(&r, EMULATOR).disable("t").unwrap();
+    let (message, failure) = error(r.call(Request::UnlockReset, with_token(&token)).await);
+    assert!(message.starts_with("An AI task can't re-enable auto-unlock"), "{message}");
+    assert_eq!(failure, PREFLIGHT);
+    assert!(flag(&r, EMULATOR).is_disabled());
+}
+
+#[tokio::test]
+async fn snapshot_reports_passcode_and_disabled() {
+    let r = rig(device()).await;
+    let secrets = crate::secrets::Secrets::new(&r.d.cfg.root);
+    let id = DeviceId::parse(EMULATOR).unwrap();
+    let s = r.d.snapshot();
+    assert!(!s.auto_unlock && !s.unlock_disabled);
+    let file = secrets.passcode_file(&id);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "12a4").unwrap();
+    assert!(!r.d.snapshot().auto_unlock, "not a PIN");
+    std::fs::write(&file, "1234\n").unwrap();
+    assert!(r.d.snapshot().auto_unlock);
+    flag(&r, EMULATOR).disable("t").unwrap();
+    let s = r.d.snapshot();
+    assert!(s.auto_unlock && s.unlock_disabled);
+    // no device controlled: nothing is saved or disabled for it
+    r.d.inner.lock().await.current = None;
+    {
+        let g = r.d.inner.lock().await;
+        r.d.publish(&g);
+    }
+    let s = r.d.snapshot();
+    assert!(!s.auto_unlock && !s.unlock_disabled);
+}
+
+#[tokio::test]
+async fn start_up_migrates_an_older_versions_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = config(tmp.path());
+    std::fs::create_dir_all(cfg.root.join("logs")).unwrap();
+    std::fs::write(cfg.root.join("logs/UNLOCK-DISABLED"), "1700000000 x\n").unwrap();
+    let d = Daemon::new(cfg);
+    let secrets = &d.inner.lock().await.secrets.clone();
+    assert!(secrets.disabled().legacy(), "kept as the flag for every device");
+    assert!(!d.cfg.root.join("logs/UNLOCK-DISABLED").exists());
+    assert!(secrets.flag(&DeviceId::parse(EMULATOR).unwrap()).is_disabled());
 }

@@ -17,6 +17,7 @@ pub mod lease;
 mod mjpeg;
 pub mod registry;
 mod scope;
+pub mod secrets;
 mod select;
 mod server;
 pub mod state;

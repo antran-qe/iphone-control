@@ -188,22 +188,101 @@ pub(crate) async fn login(data_dir: &Path, email: Option<String>) -> anyhow::Res
     Ok(())
 }
 
-/// Stops an iOS-only command on an Android machine: the one rule `main` and [`passcode`] both apply
-pub(crate) fn refuse_on_android(
-    platform: ictl_daemon::protocol::platform::Platform,
-    command: &str,
-) -> anyhow::Result<()> {
-    if platform == ictl_daemon::protocol::platform::Platform::Android {
-        anyhow::bail!("{}", crate::android_refusal(command));
+/// `passcode set|clear` as typed, for the platform this machine is for
+pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
+    match crate::cli_platform() {
+        ictl_daemon::protocol::platform::Platform::Android => passcode_for_android(data_dir, socket, action).await,
+        ictl_daemon::protocol::platform::Platform::Ios => passcode_for_ios(data_dir, socket, action).await,
+    }
+}
+
+/// The iOS daemon's configuration with its data root replaced by the Android daemon's, so the passcode is written
+/// and removed by the iOS crate's own functions (atomic write, lock, 0600) into the directory the Android daemon
+/// reads (`ictl_android_daemon::secrets`). The two name the file alike, which a test pins
+fn passcodes_at(data_dir: &Path, android: &ictl_android_daemon::Config) -> ictl_daemon::Config {
+    let mut cfg = ictl_daemon::Config::from_env(data_dir);
+    cfg.root = android.root.clone();
+    cfg
+}
+
+/// The PIN Android takes: 4 to 16 digits
+fn check_android_pin(pin: &str) -> anyhow::Result<()> {
+    if !(4..=16).contains(&pin.len()) || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("{}", ictl_l10n::tr!("只支持 4 到 16 位的纯数字 PIN", "Only a PIN of 4 to 16 digits is supported"));
     }
     Ok(())
 }
 
-/// `passcode set|clear` as typed: refused on an Android machine (`main` has refused it already; this keeps any other
-/// caller from writing a passcode file for an Android phone)
-pub(crate) async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
-    refuse_on_android(crate::cli_platform(), "passcode")?;
-    passcode_for_ios(data_dir, socket, action).await
+/// The PIN typed twice: the same both times, and one Android takes. Nothing it says quotes either entry
+fn confirm_android_pin(first: &str, second: &str) -> anyhow::Result<String> {
+    check_android_pin(first)?;
+    if first != second {
+        bail!("{}", ictl_l10n::tr!("两次输入不一致，没有保存", "The two entries are not the same, nothing was saved"));
+    }
+    Ok(first.to_owned())
+}
+
+/// `passcode set|clear` for an Android phone. The phone is the one the daemon controls (else the one adb reaches),
+/// by the id the daemon names its files with ([`crate::android_target`])
+pub(crate) async fn passcode_for_android(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
+    let android = ictl_android_daemon::Config::from_env(data_dir)?;
+    let cfg = passcodes_at(data_dir, &android);
+    match action {
+        PasscodeAction::Clear { all: true, .. } => {
+            cfg.clear_all_passcodes()?;
+            println!(
+                "{}",
+                ictl_l10n::tr!(
+                    "已删除所有设备的锁屏密码（iPhone 和 Android 共用同一个目录，两边的都删了），自动解锁关闭。",
+                    "Deleted the passcodes of all devices, iPhone and Android alike (they share one directory), auto-unlock is off."
+                )
+            );
+        }
+        PasscodeAction::Clear { device, .. } => {
+            let (id, label) = crate::android_target::android_target(socket, &android, device.as_deref(), false).await?;
+            cfg.clear_passcode(&id.to_string())?;
+            println!(
+                "{}",
+                ictl_l10n::trf!(
+                    "已删除 {} 的锁屏密码，这台的自动解锁关闭。",
+                    "Deleted the passcode of {}, auto-unlock is off for it.",
+                    label
+                )
+            );
+        }
+        PasscodeAction::Set { device } => {
+            let (id, label) = crate::android_target::android_target(socket, &android, device.as_deref(), true).await?;
+            println!("{}", ictl_l10n::trf!("设备：{}", "Device: {}", label));
+            println!(
+                "{}",
+                ictl_l10n::tr!(
+                    "自动解锁：锁屏后，MCP 操作前会用这个 PIN 解锁手机。",
+                    "Auto-unlock: when the phone is locked, MCP actions use this PIN to unlock it first."
+                )
+            );
+            println!(
+                "{}",
+                ictl_l10n::tr!(
+                    "风险：能登录这台机器、或能调用这个 MCP 的人，都能解锁你的手机。",
+                    "Risk: anyone who can log in to this machine or call this MCP server can unlock your phone."
+                )
+            );
+            println!(
+                "{}",
+                ictl_l10n::tr!(
+                    "保护：每按一位都核对；整串输完手机仍锁着，就停用这台的自动解锁，不会累计输错。只支持 4 到 16 位的纯数字 PIN。",
+                    "Safeguards: every digit is checked; if the phone is still locked after the whole PIN, auto-unlock is turned off for it, so wrong attempts don't pile up. PIN only, 4–16 digits."
+                )
+            );
+            let first = read_secret(ictl_l10n::tr!("PIN(输入不显示): ", "PIN (hidden): "))?;
+            check_android_pin(&first)?;
+            let second = read_secret(ictl_l10n::tr!("再输入一次: ", "Enter it again: "))?;
+            let pin = confirm_android_pin(&first, &second)?;
+            cfg.write_passcode(&id.to_string(), &pin)?;
+            println!("{}", ictl_l10n::tr!("已保存（只用于这台设备）。", "Saved (for this device only)."));
+        }
+    }
+    Ok(())
 }
 
 /// The same for the setup guide, which has already asked which platform the machine is for: a machine that was Android
@@ -340,5 +419,62 @@ mod tests {
         .unwrap();
         assert_eq!(got, "plain");
         assert_eq!(*ops.borrow(), ["-echo"]);
+    }
+
+    fn android_at(root: &Path) -> ictl_android_daemon::Config {
+        let mut android = ictl_android_daemon::Config::from_env_with(root, Ok(None)).unwrap();
+        android.root = root.join("android-root");
+        android
+    }
+
+    #[test]
+    fn android_and_ios_name_the_passcode_file_alike() {
+        use ictl_android::identity::DeviceId;
+        use ictl_android_daemon::secrets::Secrets;
+        let tmp = tempfile::tempdir().unwrap();
+        let android = android_at(tmp.path());
+        let cfg = passcodes_at(tmp.path(), &android);
+        assert_eq!(cfg.root, android.root);
+        let secrets = Secrets::new(&android.root);
+        for id in ["0A1B2C3D4E5F", "0a1b2c3d4e5f", "emulator:ictl-ci"] {
+            assert_eq!(cfg.passcode_file_for(id), secrets.passcode_file(&DeviceId::parse(id).unwrap()), "{id}");
+        }
+    }
+
+    #[test]
+    fn written_passcode_is_read_by_the_daemon() {
+        use ictl_android::identity::DeviceId;
+        use ictl_android_daemon::secrets::Secrets;
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let android = android_at(tmp.path());
+        let cfg = passcodes_at(tmp.path(), &android);
+        let secrets = Secrets::new(&android.root);
+        for id in ["0A1B2C3D4E5F", "emulator:ictl-ci"] {
+            let device = DeviceId::parse(id).unwrap();
+            cfg.write_passcode(&device.to_string(), "1234").unwrap();
+            assert_eq!(secrets.read_passcode(&device).unwrap().as_deref(), Some("1234"), "{id}");
+            let mode = std::fs::metadata(secrets.passcode_file(&device)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{id}");
+        }
+        // clearing one leaves the other; clearing all leaves none
+        cfg.clear_passcode("0A1B2C3D4E5F").unwrap();
+        assert!(!secrets.has_passcode(&DeviceId::parse("0A1B2C3D4E5F").unwrap()));
+        assert!(secrets.has_passcode(&DeviceId::parse("emulator:ictl-ci").unwrap()));
+        cfg.clear_all_passcodes().unwrap();
+        assert!(!secrets.has_passcode(&DeviceId::parse("emulator:ictl-ci").unwrap()));
+    }
+
+    #[test]
+    fn an_android_pin_is_4_to_16_digits_typed_twice_alike() {
+        for ok in ["1234", "0471", "1234567890123456"] {
+            assert_eq!(confirm_android_pin(ok, ok).unwrap(), ok);
+        }
+        for bad in ["", "123", "12345678901234567", "12a4", "12 34", "１２３４"] {
+            assert!(check_android_pin(bad).is_err(), "{bad:?}");
+            assert!(confirm_android_pin(bad, bad).is_err(), "{bad:?}");
+        }
+        let err = confirm_android_pin("1234", "9999").unwrap_err().to_string();
+        assert!(!err.contains("1234") && !err.contains("9999"), "{err}");
     }
 }

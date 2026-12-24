@@ -23,6 +23,7 @@ use crate::unlock::with_unlock_note;
 
 mod check;
 mod lock;
+mod reset;
 
 use check::not_on_android;
 pub(crate) use check::{bad_button, button_keycode, check_request, checks_endpoint};
@@ -95,6 +96,16 @@ impl Daemon {
         if let Err(e) = check_request(&req) {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        let reset = matches!(req, Request::UnlockReset | Request::UnlockResetDevice { .. });
+        // re-enabling auto-unlock is the user's decision, after checking the passcode: never an AI task's, which could
+        // also name a device other than the one it is bound to
+        if reset && ctx.task.is_some() {
+            return Response::error(ictl_l10n::tr!(
+                "AI 任务不能恢复自动解锁：要由人核对密码后在命令行里运行 iphone-control unlock-reset",
+                "An AI task can't re-enable auto-unlock: a person runs iphone-control unlock-reset after checking the passcode"
+            ))
+            .with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
         // the connection the request arrived on: an action isn't carried out on the next one
         let received = self.attachment.load(Ordering::SeqCst);
         // a task's actions and looks stay on the connection they arrived on
@@ -124,6 +135,9 @@ impl Daemon {
                 Ok(g) => gated = g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             }
+        }
+        if reset {
+            return self.unlock_reset_now(&req, ctx.expect_udid.as_deref()).await;
         }
         // held while the task was paused or waiting for the user: the time in the queue starts now
         let queued_at = if waited || gated.asked { Instant::now() } else { queued_at };
@@ -388,7 +402,8 @@ impl Daemon {
             },
             // answered before the device lock is held here: the snapshot, the tasks' requests, what Android has no
             // counterpart for ([`not_on_android`]), install and uninstall ([`Self::handle_apart`]), the selection
-            // ([`Daemon::select_admitted`]), `doctor` ([`Self::handle_doctor`]). Every request is listed, so a new one
+            // ([`Daemon::select_admitted`]), `doctor` ([`Self::handle_doctor`]), `unlock-reset`
+            // ([`Daemon::unlock_reset_now`]). Every request is listed, so a new one
             // is given its place
             Request::Daemon
             | Request::InstallApp { .. }

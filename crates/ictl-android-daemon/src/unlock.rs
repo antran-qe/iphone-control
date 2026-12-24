@@ -1,18 +1,27 @@
-//! The lock screen before a tool looks or acts: a phone without a passcode is woken and its keyguard dismissed, one
-//! with a passcode is left alone and the tool refused before anything is sent (unlocking with the passcode is phase
-//! 4). A dark screen with no keyguard (no screen lock, the screen timed out) is woken too: a dark display drops what
-//! is injected. The iOS daemon's `ensure_unlocked` (`ictl-daemon/src/tools/mod.rs`), its cache and its note in the
-//! answer.
+//! The lock screen before a tool looks or acts. A phone locked with a PIN saved for it (`iphone-control passcode
+//! set`) is unlocked with that PIN ([`pin`], through the device: [`OnDevice`]); one with a passcode and no PIN saved,
+//! or whose auto-unlock is off after a failure, is left alone and the tool refused before anything is sent; one
+//! without a passcode is woken and its keyguard dismissed. A dark screen with no keyguard (no screen lock, the screen
+//! timed out) is woken too: a dark display drops what is injected. The iOS daemon's `ensure_unlocked`
+//! (`ictl-daemon/src/tools/mod.rs`), its cache and its note in the answer.
 
 use std::time::{Duration, Instant};
 
-use ictl_android::ops::{AndroidOps, WAKEUP};
-use ictl_behavior::{Failure, Surface};
-use ictl_protocol::Response;
+use ictl_android::identity::DeviceId;
+use ictl_android::keyguard::Bouncer;
+use ictl_android::ops::{AndroidOps, ENTER, WAKEUP};
+use ictl_behavior::{Failure, LockCheck, Surface};
+use ictl_protocol::{Delivery, FailureStage, Response};
+use ictl_unlock::DeviceFlag;
 
 use crate::core::Inner;
 use crate::dispatch::agent_unavailable;
+use crate::secrets::Secrets;
 use crate::tools::keys::read_screen_dark;
+
+use pin::{Keyguard, PinKey, PinOutcome, PinTiming, enter_pin};
+
+mod pin;
 
 /// How long the phone seen unlocked counts as unlocked without asking again (the iOS daemon's `UNLOCK_CACHE_TTL`)
 pub(crate) const UNLOCK_CACHE_TTL: Duration = Duration::from_millis(1500);
@@ -26,14 +35,25 @@ const UNLOCK_POLL: Duration = Duration::from_millis(100);
 /// `wm dismiss-keyguard` returns at once; this only stops a frozen device from holding the request
 const DISMISS_TIMEOUT: Duration = Duration::from_secs(10);
 const DISMISS_KEYGUARD: &str = "wm dismiss-keyguard";
+/// The longest a shell command of the PIN's unlock may take (the spec's step 7: every step has a short timeout)
+const PIN_SHELL_TIMEOUT: Duration = Duration::from_secs(3);
+/// Between the wake and the swipe that brings up the bouncer (the Pixel spike)
+const WAKE_TO_SWIPE: Duration = Duration::from_millis(600);
+/// Whether the user was unlocked since the phone started: its state's name, the same in every language
+const USER_STATE: &str = "am get-started-user-state 0";
+/// `KEYCODE_0`; `KEYCODE_1` to `KEYCODE_9` follow it
+const KEYCODE_0: u32 = 7;
+/// `KEYCODE_DEL`
+const KEYCODE_DEL: u32 = 67;
 
 /// What is known of the lock screen, kept with the device ([`Inner::unlock`])
 #[derive(Debug, Default)]
 pub(crate) struct Unlock {
     /// When the phone was last seen unlocked: within [`UNLOCK_CACHE_TTL`] it isn't asked again
     pub(crate) unlocked_at: Option<Instant>,
-    /// When the last unlock found a passcode (the keyguard stayed once dismissed); `None` once the phone is seen
-    /// unlocked. Within [`PASSCODE_RECHECK`] a locked phone isn't woken again
+    /// When the last unlock found a passcode (the keyguard stayed once dismissed) or failed with the saved PIN;
+    /// `None` once the phone is seen unlocked. Within [`PASSCODE_RECHECK`] a locked phone isn't woken (nor its PIN
+    /// tried) again
     pub(crate) passcode_at: Option<Instant>,
     /// The phone was unlocked for the request being answered, which took this long (the answer says so,
     /// [`with_unlock_note`])
@@ -47,17 +67,19 @@ pub(crate) struct Unlock {
     pub(crate) woke: bool,
 }
 
-/// The phone unlocked before a tool looks or acts. Not locked: `None`. Locked: woken (`WAKEUP`), its keyguard
-/// dismissed, and asked again until it is surely gone: `Some(took)`. A keyguard that stays (or can't be told gone)
-/// has a passcode: refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] a phone still locked is
-/// refused without being woken again, as it is within an uncertain lock's while ([`Unlock::uncertain_at`]). Not
-/// locked but dark: woken ([`wake_dark`]).
+/// The phone unlocked before a tool looks or acts. Not locked: `None`. Locked, with a PIN saved for it: unlocked
+/// with the PIN ([`enter_pin`]), `Some(took)`; any other end of it refused before anything of the tool is sent. With a
+/// PIN saved but auto-unlock off after a failure: refused, not even woken. Locked with no PIN saved: woken (`WAKEUP`),
+/// its keyguard dismissed, and asked again until it is surely gone: `Some(took)`; a keyguard that stays (or can't be
+/// told gone) has a passcode: refused before anything of the tool is sent. After either refusal, for
+/// [`PASSCODE_RECHECK`] a phone still locked is refused without being woken again (nor its PIN tried), as it is
+/// within an uncertain lock's while ([`Unlock::uncertain_at`]). Not locked but dark: woken ([`wake_dark`]).
 ///
-/// A lock state that can't be told for sure (`uncertain`) isn't taken as unlocked before input: the phone is woken
-/// and its keyguard dismissed once, then read again ([`dismiss`]); sure it is unlocked, it goes ahead (`None`: it
-/// may not have been locked), still not sure, refused before anything of the tool is sent, as a passcode is, and for
-/// [`PASSCODE_RECHECK`] ([`Unlock::uncertain_at`]) only read again, not woken. Within a passcode's
-/// [`PASSCODE_RECHECK`] it is refused at once. A look goes on whatever: [`ensure_unlocked_for_look`]
+/// A lock state that can't be told for sure (`uncertain`) isn't taken as unlocked before input, and no PIN is typed
+/// for it: the phone is woken and its keyguard dismissed once, then read again ([`dismiss`]); sure it is unlocked, it
+/// goes ahead (`None`: it may not have been locked), still not sure, refused before anything of the tool is sent, as
+/// a passcode is, and for [`PASSCODE_RECHECK`] ([`Unlock::uncertain_at`]) only read again, not woken. Within a
+/// passcode's [`PASSCODE_RECHECK`] it is refused at once. A look goes on whatever: [`ensure_unlocked_for_look`]
 pub(crate) async fn ensure_unlocked(g: &mut Inner) -> Result<Option<Duration>, Failure> {
     ensure(g, Use::Input).await
 }
@@ -87,6 +109,9 @@ async fn ensure(g: &mut Inner, to: Use) -> Result<Option<Duration>, Failure> {
     let passcode_lately = g.unlock.passcode_at.is_some_and(|t| t.elapsed() < PASSCODE_RECHECK);
     let uncertain_lately = g.unlock.uncertain_at.is_some_and(|t| t.elapsed() < PASSCODE_RECHECK);
     let why = agent_unavailable(&g.state);
+    // read before the device is taken (it holds `g`): what is saved to unlock it, looked at only once locked
+    let secrets = g.secrets.clone();
+    let id = g.current.as_ref().map(|c| c.id.clone());
     let Some(dev) = g.surface() else { return Err(Failure::preflight(why)) };
     let check = dev.lock_state().await.map_err(not_sent)?;
     if check.uncertain {
@@ -104,7 +129,7 @@ async fn ensure(g: &mut Inner, to: Use) -> Result<Option<Duration>, Failure> {
             g.unlock.uncertain_at = Some(Instant::now());
         }
         if !sure && to == Use::Input {
-            return Err(passcode_refusal());
+            return Err(refusal(&secrets, id.as_ref()));
         }
         // woken (a look after the round, too): a picture taken now may still be black as the screen comes on, and
         // what was read may be the lock screen
@@ -128,18 +153,40 @@ async fn ensure(g: &mut Inner, to: Use) -> Result<Option<Duration>, Failure> {
         }
         return Ok(None);
     }
-    // within either cooldown a locked phone was woken and dismissed a moment ago: not again (its PIN screen raised
-    // at every call); refused at once
+    // within either cooldown a locked phone was woken and dismissed (or its PIN tried) a moment ago: not again (its
+    // PIN screen raised at every call); refused at once
     let woken_lately = passcode_lately || uncertain_lately;
-    let gone = if woken_lately { Ok(false) } else { dismiss(dev).await };
+    if woken_lately {
+        g.unlock.unlocked_at = None;
+        return Err(refusal(&secrets, id.as_ref()));
+    }
+    match saved(&secrets, id.as_ref()) {
+        // a failure turned auto-unlock off: the phone isn't even woken until unlock-reset
+        Saved::Off => {
+            g.unlock.unlocked_at = None;
+            return Err(disabled_refusal());
+        }
+        // `wm dismiss-keyguard` only raises the fingerprint bouncer of a phone with a passcode: the PIN instead
+        Saved::Pin(pin, flag) => {
+            let out = enter_pin(&mut OnDevice(dev), &pin, &flag, &PinTiming::default()).await;
+            drop(pin);
+            return after_pin(g, out, &flag, t0);
+        }
+        Saved::Nothing => {}
+    }
+    let gone = dismiss(dev).await;
     g.unlock.unlocked_at = None;
     if !gone? {
         // a passcode is said to be known only once a dismiss ran here and the keyguard stayed
-        if !woken_lately {
-            g.unlock.passcode_at = Some(Instant::now());
-        }
-        return Err(passcode_refusal());
+        g.unlock.passcode_at = Some(Instant::now());
+        return Err(refusal(&secrets, id.as_ref()));
     }
+    Ok(Some(unlocked(g, t0)))
+}
+
+/// The phone was surely unlocked for this request, `t0` when it began: kept as unlocked, the time it took for the
+/// answer's note ([`with_unlock_note`]), and what was read of the lock screen forgotten
+fn unlocked(g: &mut Inner, t0: Instant) -> Duration {
     let took = t0.elapsed();
     tracing::info!(
         "{}",
@@ -149,16 +196,163 @@ async fn ensure(g: &mut Inner, to: Use) -> Result<Option<Duration>, Failure> {
     // what was read was the lock screen
     g.cache.elements = None;
     g.cache.screenshot = None;
-    Ok(Some(took))
+    took
 }
 
-/// A phone that stays locked once woken and dismissed: it has a passcode (or its lock can't be told gone), refused
-/// before anything of the tool is sent
-fn passcode_refusal() -> Failure {
+/// What is saved to unlock the phone controlled ([`saved`])
+enum Saved {
+    /// No PIN (or no device): the phone is woken and its keyguard dismissed, as without a passcode
+    Nothing,
+    /// A PIN, and the device's record of auto-unlock being disabled, which isn't there
+    Pin(String, DeviceFlag),
+    /// A PIN, but auto-unlock is off for the device after a failure
+    Off,
+}
+
+/// The PIN saved for `id`, read now (never kept past this unlock). A passcode file that can't be read counts as none,
+/// which the log says (without its content)
+fn saved(secrets: &Secrets, id: Option<&DeviceId>) -> Saved {
+    let Some(id) = id else { return Saved::Nothing };
+    match secrets.read_passcode(id) {
+        Ok(Some(pin)) => {
+            let flag = secrets.flag(id);
+            if flag.is_disabled() { Saved::Off } else { Saved::Pin(pin, flag) }
+        }
+        Ok(None) => Saved::Nothing,
+        Err(e) => {
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_trf!(
+                    "读不了锁屏密码文件，当作没保存:{e}",
+                    "Couldn't read the passcode file, so it counts as not saved: {e}"
+                )
+            );
+            Saved::Nothing
+        }
+    }
+}
+
+/// How the PIN's unlock ended, for the request: unlocked, it goes on as a dismiss that worked; anything else is
+/// refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] the phone isn't tried nor woken again
+fn after_pin(g: &mut Inner, out: PinOutcome, flag: &DeviceFlag, t0: Instant) -> Result<Option<Duration>, Failure> {
+    // what was read was the lock screen, which the attempt changed
+    g.cache.elements = None;
+    g.cache.screenshot = None;
+    let why = match out {
+        PinOutcome::Unlocked => return Ok(Some(unlocked(g, t0))),
+        PinOutcome::NotTried(why) | PinOutcome::NotSubmitted(why) => why,
+        PinOutcome::Wrong => {
+            tracing::warn!(
+                "{}",
+                ictl_l10n::log_tr!(
+                    "保存的锁屏密码没能解锁手机，这台设备的自动解锁已停用(unlock-reset 可恢复)",
+                    "The saved passcode didn't unlock the phone; auto-unlock is off for this device until unlock-reset"
+                )
+            );
+            ictl_l10n::tr!(
+                "保存的锁屏密码没能解锁手机，这台手机的自动解锁已停用。请用 iphone-control passcode set 核对密码，再运行 iphone-control unlock-reset",
+                "The saved passcode didn't unlock the phone; auto-unlock is now off for it. Check it with iphone-control \
+                 passcode set, then run iphone-control unlock-reset"
+            )
+            .to_owned()
+        }
+        // the record says whether auto-unlock is off now: one written before the doubt stays
+        PinOutcome::Unsure(why) if flag.is_disabled() => ictl_l10n::trf!(
+            "{why}。这台手机的自动解锁已停用：请手动解锁，用 iphone-control passcode set 核对密码，再运行 iphone-control unlock-reset",
+            "{why}. Auto-unlock is now off for this phone: unlock it by hand, check the passcode with iphone-control \
+             passcode set, then run iphone-control unlock-reset"
+        ),
+        PinOutcome::Unsure(why) => {
+            ictl_l10n::trf!("{why}。请手动解锁", "{why}. Unlock it by hand")
+        }
+    };
+    g.unlock.unlocked_at = None;
+    g.unlock.passcode_at = Some(Instant::now());
+    Err(Failure::preflight(why))
+}
+
+/// A phone that stays locked and wasn't unlocked here, refused before anything of the tool is sent, in the words of
+/// what is saved for it: no PIN, a PIN whose auto-unlock is off, or a PIN not tried this time (tried a moment ago,
+/// or the lock state can't be told)
+fn refusal(secrets: &Secrets, id: Option<&DeviceId>) -> Failure {
+    match id {
+        Some(id) if secrets.has_passcode(id) && secrets.flag(id).is_disabled() => disabled_refusal(),
+        Some(id) if secrets.has_passcode(id) => Failure::preflight(ictl_l10n::tr!(
+            "手机已锁定，这次没有用保存的 PIN 自动解锁(刚试过，或读不准锁屏状态);请手动解锁",
+            "The phone is locked and wasn't unlocked with the saved PIN this time (it was tried a moment ago, or the \
+             lock state can't be told for sure); unlock it by hand"
+        )),
+        _ => Failure::preflight(ictl_l10n::tr!(
+            "手机已锁定且设有锁屏密码，没有保存它的 PIN;请手动解锁，或者如果是数字 PIN,用 iphone-control passcode set 保存后即可自动解锁",
+            "The phone is locked with a passcode and no PIN is saved for it; unlock it by hand, or, if it is a PIN, \
+             save it with iphone-control passcode set to unlock automatically"
+        )),
+    }
+}
+
+/// A phone with a PIN saved whose auto-unlock is off after an earlier failure: not woken, refused
+fn disabled_refusal() -> Failure {
     Failure::preflight(ictl_l10n::tr!(
-        "手机已锁定且设有锁屏密码，安卓版暂不支持自动解锁；请手动解锁",
-        "The phone is locked with a passcode; automatic unlock isn't available on Android yet, unlock it by hand"
+        "手机已锁定且设有锁屏密码；自动解锁之前失败过已停用，请手动解锁、核对密码后运行 iphone-control unlock-reset",
+        "The phone is locked with a passcode; auto-unlock is off after an earlier failure. Unlock it by hand, check the \
+         passcode, then run iphone-control unlock-reset"
     ))
+}
+
+/// The device as [`enter_pin`] needs it. The keys go one shell command each (`input keyevent`), never the code in
+/// one line; nothing here logs a key or quotes its command
+struct OnDevice<'a, D>(&'a mut D);
+
+impl<D: AndroidOps> Keyguard for OnDevice<'_, D> {
+    /// `am get-started-user-state 0`: `RUNNING_UNLOCKED` once the user was unlocked since the start, `RUNNING_LOCKED`
+    /// before (BFU), names the same in every language
+    async fn user_unlocked(&mut self) -> Result<Option<bool>, Failure> {
+        let out = self.0.shell(USER_STATE, PIN_SHELL_TIMEOUT).await?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        Ok(if said.contains("RUNNING_UNLOCKED") {
+            Some(true)
+        } else if said.contains("RUNNING_LOCKED") {
+            Some(false)
+        } else {
+            None
+        })
+    }
+
+    /// `WAKEUP`, a moment for the screen to come on, then a swipe up from mid-screen. The wait for the bouncer after
+    /// it is [`enter_pin`]'s
+    async fn raise(&mut self) -> Result<(), Failure> {
+        self.0.key(WAKEUP).await?;
+        tokio::time::sleep(WAKE_TO_SWIPE).await;
+        let s = self.0.screen().await?;
+        let x = s.width / 2.0;
+        self.0.swipe((x, s.height * 0.62), (x, s.height * 0.12), 0.1).await
+    }
+
+    async fn bouncer(&mut self) -> Result<Bouncer, Failure> {
+        self.0.bouncer().await
+    }
+
+    /// Any failure (an error, a command that didn't exit 0) is one fixed message: the command, the device's words
+    /// about it, would show the key
+    async fn press(&mut self, key: PinKey) -> Result<(), Failure> {
+        let code = match key {
+            PinKey::Digit(d) => KEYCODE_0 + u32::from(d),
+            PinKey::Delete => KEYCODE_DEL,
+            PinKey::Enter => ENTER,
+        };
+        match self.0.shell(&format!("input keyevent {code}"), PIN_SHELL_TIMEOUT).await {
+            Ok(out) if out.code == 0 => Ok(()),
+            _ => Err(Failure::action(
+                Delivery::Unknown,
+                FailureStage::Send,
+                ictl_l10n::tr!("有一个键没能发到锁屏", "A key couldn't be sent to the lock screen"),
+            )),
+        }
+    }
+
+    async fn lock_state(&mut self) -> Result<LockCheck, Failure> {
+        self.0.lock_state().await
+    }
 }
 
 /// Wakes the phone and dismisses its keyguard; whether it went within [`UNLOCK_WAIT`]. Only a read that is sure the

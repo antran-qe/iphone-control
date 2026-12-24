@@ -1,10 +1,10 @@
 ---
-description: "Configure optional passcode auto-unlock on real iPhones and iPads with per-digit verification, single-failure lockout, and security considerations."
+description: "Configure optional passcode auto-unlock on real iPhones, iPads and Android phones with per-digit verification, single-failure lockout, and security considerations."
 ---
 
 # Auto-unlock
 
-Off by default. When enabled, MCP actions unlock the phone with your saved passcode if it is locked, and so do the read-only screenshot, element-list and `iphone_wait_for` tools. Native control (iOS 27 and later) follows the same rules as WDA; a device on WDA isn't unlocked while WDA is unavailable.
+Off by default. This page starts with iPhone and iPad; Android phones follow different rules, see [Android phones](#android) at the end. When enabled, MCP actions unlock the phone with your saved passcode if it is locked, and so do the read-only screenshot, element-list and `iphone_wait_for` tools. Native control (iOS 27 and later) follows the same rules as WDA; a device on WDA isn't unlocked while WDA is unavailable.
 
 ::: danger Understand the risk first
 The passcode is stored **in plain text** in the data directory. Anyone who can log in to the host, read backups of the data directory, or call this MCP server can unlock your phone. Only enable it on a host you fully control, preferably with a phone dedicated to automation.
@@ -57,6 +57,22 @@ If it stopped because of an error during entry or a killed process, the passcode
 `unlock-reset` re-enables the device the daemon controls; for another one add `--device <UDID>` (it must be connected; a UDID only, not a name, since names change: see `iphone-control devices`). It is refused while the daemon is busy with the device (it may be entering the passcode): run it again in a moment. AI tasks can't run it. A daemon of 0.3.2 or earlier refuses the new `unlock-reset`: upgrade the daemon first.
 
 When you upgrade from 0.3.2 or earlier and the old version had disabled auto-unlock, it didn't record which device failed, so after the upgrade **every device stays disabled**: check each one's passcode and run `unlock-reset` for each (`doctor` says so). Once every device with a saved passcode is re-enabled, the old version's flag is removed, and devices connected later aren't affected.
+
+## Android phones {#android}
+
+Android phones and emulators can be unlocked too. It is off by default, the passcode is kept in plain text (the warning above applies), and the rules are narrower than on an iPhone:
+
+- **PIN only (4 to 16 digits).** Password and pattern locks are refused and nothing is typed: unlock those by hand. Fingerprint and face are never used; a lock screen that shows only the fingerprint prompt is passed by opening the PIN pad first.
+- **Save it:** `iphone-control passcode set`, hidden and typed twice. The prompt shows the phone's model and its id with most of it masked, so you can check it is the right phone. With several phones connected, add `--device <id>`; the id is the phone's `ro.serialno`, or `emulator:<AVD name>` for an emulator; without `--device` and with several connected, the command refuses and lists the ids to pick from. `passcode clear [--device <id>]` removes one device's passcode and `passcode clear --all` removes **every device's**, iPhone and Android alike. On Android, `setup` (and `setup --reconfigure`) has an optional passcode step too, which defaults to no.
+- **Where it lives:** the same directory and rules as on an iPhone: the passcode in `secrets/passcodes/<device id>` (plain text, mode 0600) and each device's stop record in `secrets/unlock-disabled/<device id>`.
+- **How it unlocks:** it wakes the phone, swipes up from mid-screen to open the PIN pad, sends each digit as its own key press and checks the dots in the PIN field after every one. The stop record is written before the second digit, Enter is pressed once after the whole code, and it never retries.
+- **Any doubt turns it off:** the pad closing midway, an entry that can't be read, the last digit not showing up, an extra dot appearing or a wrong code turns auto-unlock off for **that phone** until you run `iphone-control unlock-reset [--device <id>]`; after a failure it doesn't try again for 30 s. A digit confirmed lost before the whole code was sent is cleaned up and does not count as a failed try or turn it off.
+- **Always needs a person:** a phone that hasn't been unlocked since it booted (BFU), and a phone in lockout ("try again in ...").
+- The tool's answer says the phone was locked and was unlocked first, and how long that took. `doctor` shows ✅ saved / ❌ off after a failure (run `unlock-reset`) / ℹ️ the phone has a passcode (save it with `passcode set`).
+- **Notifications:** a failed auto-unlock on Android does **not** send a notification yet (on iPhone it does); a later release adds it.
+- **What is supported:** only SystemUI's standard PIN screen, tested on a Pixel running Android 16. Lock screens customised by other makers may be refused; unlock those by hand.
+
+Getting going again after it was turned off works as above: unlock by hand, run `passcode set` if the passcode changed, then `unlock-reset`.
 
 ::: tip Don't need auto-unlock?
 Set *Settings → Display & Brightness → Auto-Lock* to *Never* on the phone, and it won't lock by itself.
