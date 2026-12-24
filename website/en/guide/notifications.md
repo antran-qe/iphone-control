@@ -22,6 +22,7 @@ The Android events are in [their own section](#android) below.
 | **Wi-Fi connection blocked** (`wifi-identity`) | Wi-Fi | Once until re-paired / re-enrolled over USB | — | The wireless TLS public key or handshake signature did not match the pairing record, so Wi-Fi access for this device was blocked; check the LAN, then re-pair over USB and run `wifi on` again |
 | **Phone offline** (`offline`, default 10 min; Wi-Fi offline also uses `offline`, with Wi-Fi-specific wording) | All | Once until back online | ✅ Back online (`online`) | USB: check cable, charging limit and host; Wi-Fi: the phone may be asleep or off the network — wake it or reconnect USB |
 | **Daemon unexpected exit / watchdog restart** (`daemon`) | All | **30 min cooldown** (persisted in `run-state.json`; summarizes suppressed restarts and 1 h total after cooldown) | — | Inspect `status` or `logs/daemon.log`; clean stops, manual `service restart` and updates never trigger it |
+| **AI task waiting for you** (`task-waiting`) | All | Each question once | — | Open the control page and approve or reject; the task waits until you answer. Only the task's title and the action it asks for are sent, each cut to 80 characters |
 
 Except for `daemon` (persisted in `run-state.json`), dedup records live in memory and reset when the daemon restarts. Device-scoped alert titles include the device's name from *Settings › General › About* (e.g. "My iPhone offline for 10 minutes"); see [Several devices](./multi-device).
 
@@ -92,7 +93,7 @@ iphone-control notify-test           # one per event type, titled "[test]" (or "
 iphone-control notify-test offline   # one type
 ```
 
-The types follow the platform you control. iPhone: `resign`, `session`, `pin`, `pin-recovered`, `unlock`, `offline`, `online`, `cert`, `daemon`. Android: `offline`, `online`, `unlock`, `trust`, `agent`, `agent-back`, `daemon`, `task-waiting`. With no channel configured the command says so and sends nothing; `iphone-control status` shows whether notifications are configured, on Android too.
+The types follow the platform you control. iPhone: `resign`, `session`, `pin`, `pin-recovered`, `unlock`, `offline`, `online`, `cert`, `daemon`, `task-waiting`. Android: `offline`, `online`, `unlock`, `trust`, `agent`, `agent-back`, `daemon`, `task-waiting`. With no channel configured the command says so and sends nothing; `iphone-control status` shows whether notifications are configured, on Android too.
 
 ::: info No notification if the daemon isn't restarted or the host is down
 Notifications come from the daemon. When the background service restarts it after a crash or watchdog exit, the new process sends a restart alert; if no service restarts it, or the host itself goes down, watching the host still needs separate monitoring, which this project doesn't provide.

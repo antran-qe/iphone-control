@@ -22,6 +22,7 @@ Android 的事件见下面[单独一节](#android)。
 | **Wi-Fi 身份校验失败已停用** (`wifi-identity`) | 经 Wi-Fi | 推一次直至经 USB 重新配对/授权 | — | Wi-Fi TLS 证书公钥或握手签名与配对记录不符，守护进程已阻断该设备的无线连接；排查局域网异常后经 USB 重配并重新 `wifi on` |
 | **手机离线超阈值** (`offline`，默认 10 分钟；Wi-Fi 离线也走 `offline`，仅通知文案不同) | 全部 | 推一次直至恢复 | ✅ 恢复在线 (`online`) | USB：检查数据线、供电上限和主机；Wi-Fi：手机可能锁屏休眠或断网，按电源键唤醒或插回 USB |
 | **守护进程异常退出 / 看门狗重启** (`daemon`) | 全部 | **30 分钟冷却**（持久化在 `run-state.json`，冷却后汇总合并次数与近 1 小时重启数） | — | 看 `status` 或 `logs/daemon.log` 排查原因；正常停止、手动 `service restart` 与升级不会触发 |
+| **AI 任务在等你确认** (`task-waiting`) | 全部 | 每个问题推一次 | — | 打开控制台同意或拒绝；不答复的话任务会一直等着。只发任务标题和它要做的动作，各截到 80 个字符 |
 
 除 `daemon` 的冷却状态持久化在 `run-state.json` 外，其余去重记录仅存内存（守护进程重启后清空，未解决的问题会再推一次）。设备相关通知的标题会带上手机名称（手机「设置 › 通用 › 关于本机」中的名称，如「我的 iPhone 已离线 10 分钟」），多台设备时一眼可辨，见[多台设备](./multi-device)。
 
@@ -92,7 +93,7 @@ iphone-control notify-test            # 每类事件各发一条，标题带「[
 iphone-control notify-test offline    # 只发一类
 ```
 
-可选的类型跟你控制的平台走。iPhone：`resign`、`session`、`pin`、`pin-recovered`、`unlock`、`offline`、`online`、`cert`、`daemon`。Android：`offline`、`online`、`unlock`、`trust`、`agent`、`agent-back`、`daemon`、`task-waiting`。没配渠道时命令会说明并且什么都不发；`iphone-control status` 会显示通知是否已配置，Android 上也一样。
+可选的类型跟你控制的平台走。iPhone：`resign`、`session`、`pin`、`pin-recovered`、`unlock`、`offline`、`online`、`cert`、`daemon`、`task-waiting`。Android：`offline`、`online`、`unlock`、`trust`、`agent`、`agent-back`、`daemon`、`task-waiting`。没配渠道时命令会说明并且什么都不发；`iphone-control status` 会显示通知是否已配置，Android 上也一样。
 
 ::: info 没被拉起或主机宕机时发不了通知
 通知由守护进程发出。守护进程异常退出或看门狗触发重启后，后台服务自动拉起的新进程会发重启告警；但如果服务没装/没拉起，或主机直接宕机，仍需要宿主机侧的外部监控，本项目没有提供。
