@@ -3146,32 +3146,6 @@ async fn daemon_try_new_backs_up_corrupt_state_json_before_saving_empty_state() 
     assert_eq!(std::fs::read(&backup).unwrap(), corrupt_bytes, "backup remains intact after new save");
 }
 
-/// B1-8(1): repeated corruptions never overwrite an earlier `.corrupt` backup; each corruption gets a distinct
-/// backup filename beside `state.json`.
-#[test]
-fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let state_path = dir.join("state.json");
-
-    let mut backups = Vec::new();
-    for (i, payload) in [b"{corrupt-first".as_slice(), b"{corrupt-second".as_slice(), b"{corrupt-third".as_slice()]
-        .into_iter()
-        .enumerate()
-    {
-        std::fs::write(&state_path, payload).unwrap();
-        let b = crate::core::persist::backup_corrupt_file(&state_path).unwrap();
-        assert!(!state_path.exists(), "corruption #{i} must move original path away");
-        assert!(!backups.contains(&b), "corruption #{i} reused existing backup path {b:?}");
-        backups.push(b);
-    }
-
-    assert_eq!(backups[0], dir.join("state.json.corrupt"));
-    assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{corrupt-first");
-    assert_eq!(std::fs::read(&backups[1]).unwrap(), b"{corrupt-second");
-    assert_eq!(std::fs::read(&backups[2]).unwrap(), b"{corrupt-third");
-}
-
 #[tokio::test]
 async fn list_apps_request_filters_hidden_system_services_from_text_and_data() {
     let d = test_daemon("list-apps-hidden-filter");

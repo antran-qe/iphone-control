@@ -255,7 +255,7 @@ fn load_state(path: &Path) -> (PersistedRunState, bool) {
     };
     match serde_json::from_slice(&bytes) {
         Ok(s) => (s, false),
-        Err(e) => match backup_corrupt_file(path) {
+        Err(e) => match ictl_fs::backup_corrupt_file(path) {
             Ok(backup) => {
                 tracing::warn!(
                     "{}",
@@ -288,64 +288,6 @@ fn save_state(path: &Path, state: &PersistedRunState) {
     if let Err(e) = r {
         tracing::warn!("{}", ictl_l10n::log_trf!("保存 run-state.json 失败：{e}", "Saving run-state.json failed: {e}"));
     }
-}
-
-/// Atomically moves a corrupt JSON file beside itself as `<name>.corrupt` (or `<name>.corrupt.<unix_secs>[.<n>]`
-/// when a previous backup already exists so earlier corruptions are never overwritten) and fsyncs its parent directory.
-fn backup_corrupt_file(path: &Path) -> std::io::Result<std::path::PathBuf> {
-    let base = path.file_name().ok_or_else(|| std::io::Error::other("path has no file name"))?.to_os_string();
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-
-    let try_move_no_clobber = |candidate: &Path| -> std::io::Result<bool> {
-        match std::fs::hard_link(path, candidate) {
-            Ok(()) => {
-                std::fs::remove_file(path)?;
-                if let Some(d) = dir {
-                    ictl_fs::sync_dir(d)?;
-                }
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) => {
-                if candidate.try_exists()? {
-                    return Ok(false);
-                }
-                std::fs::rename(path, candidate)?;
-                if let Some(d) = dir {
-                    ictl_fs::sync_dir(d)?;
-                }
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
-    };
-
-    let make_candidate = |suffix: &str| {
-        let mut name = base.clone();
-        name.push(suffix);
-        path.with_file_name(name)
-    };
-
-    let first = make_candidate(".corrupt");
-    if try_move_no_clobber(&first)? {
-        return Ok(first);
-    }
-    let stamped = make_candidate(&format!(".corrupt.{ts}"));
-    if try_move_no_clobber(&stamped)? {
-        return Ok(stamped);
-    }
-    for n in 1u32..=1000 {
-        let candidate = make_candidate(&format!(".corrupt.{ts}.{n}"));
-        if try_move_no_clobber(&candidate)? {
-            return Ok(candidate);
-        }
-    }
-    let fallback = make_candidate(&format!(".corrupt.{ts}.{}", uuid::Uuid::new_v4()));
-    if try_move_no_clobber(&fallback)? {
-        return Ok(fallback);
-    }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique .corrupt backup name"))
 }
 
 #[cfg(test)]

@@ -470,6 +470,64 @@ fn parent(p: &Path) -> &Path {
     }
 }
 
+/// Atomically moves a corrupt JSON file beside itself as `<name>.corrupt` (or `<name>.corrupt.<unix_secs>[.<n>]`
+/// when a previous backup already exists so earlier corruptions are never overwritten) and fsyncs its parent directory.
+pub fn backup_corrupt_file(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    let base = path.file_name().ok_or_else(|| std::io::Error::other("path has no file name"))?.to_os_string();
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+
+    let try_move_no_clobber = |candidate: &Path| -> std::io::Result<bool> {
+        match std::fs::hard_link(path, candidate) {
+            Ok(()) => {
+                std::fs::remove_file(path)?;
+                if let Some(d) = dir {
+                    sync_dir(d)?;
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) => {
+                if candidate.try_exists()? {
+                    return Ok(false);
+                }
+                std::fs::rename(path, candidate)?;
+                if let Some(d) = dir {
+                    sync_dir(d)?;
+                }
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
+    };
+
+    let make_candidate = |suffix: &str| {
+        let mut name = base.clone();
+        name.push(suffix);
+        path.with_file_name(name)
+    };
+
+    let first = make_candidate(".corrupt");
+    if try_move_no_clobber(&first)? {
+        return Ok(first);
+    }
+    let stamped = make_candidate(&format!(".corrupt.{ts}"));
+    if try_move_no_clobber(&stamped)? {
+        return Ok(stamped);
+    }
+    for n in 1u32..=1000 {
+        let candidate = make_candidate(&format!(".corrupt.{ts}.{n}"));
+        if try_move_no_clobber(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    let fallback = make_candidate(&format!(".corrupt.{ts}.{}", uuid::Uuid::new_v4()));
+    if try_move_no_clobber(&fallback)? {
+        return Ok(fallback);
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique .corrupt backup name"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,5 +806,31 @@ mod tests {
             "dangling symlink must not be clobbered or followed"
         );
         assert!(!dangling_target.exists(), "dangling symlink target must not be created");
+    }
+
+    /// B1-8(1): repeated corruptions never overwrite an earlier `.corrupt` backup; each corruption gets a distinct
+    /// backup filename beside `state.json`.
+    #[test]
+    fn backup_corrupt_file_preserves_previous_backups_on_repeated_corruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let state_path = dir.join("state.json");
+
+        let mut backups = Vec::new();
+        for (i, payload) in [b"{corrupt-first".as_slice(), b"{corrupt-second".as_slice(), b"{corrupt-third".as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            std::fs::write(&state_path, payload).unwrap();
+            let b = backup_corrupt_file(&state_path).unwrap();
+            assert!(!state_path.exists(), "corruption #{i} must move original path away");
+            assert!(!backups.contains(&b), "corruption #{i} reused existing backup path {b:?}");
+            backups.push(b);
+        }
+
+        assert_eq!(backups[0], dir.join("state.json.corrupt"));
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), b"{corrupt-first");
+        assert_eq!(std::fs::read(&backups[1]).unwrap(), b"{corrupt-second");
+        assert_eq!(std::fs::read(&backups[2]).unwrap(), b"{corrupt-third");
     }
 }

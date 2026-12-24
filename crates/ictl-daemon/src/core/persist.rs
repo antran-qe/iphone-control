@@ -478,7 +478,7 @@ impl Persisted {
         match serde_json::from_slice(&bytes) {
             Ok(p) => Ok(p),
             Err(e) => {
-                let backup = backup_corrupt_file(path)?;
+                let backup = ictl_fs::backup_corrupt_file(path)?;
                 tracing::warn!(
                     "{}",
                     ictl_l10n::log_trf!(
@@ -519,64 +519,6 @@ impl Persisted {
         let snapshot = self.clone();
         tokio::task::spawn_blocking(move || snapshot.try_save(&path)).await.map_err(std::io::Error::other)?
     }
-}
-
-/// Atomically moves a corrupt JSON file beside itself as `<name>.corrupt` (or `<name>.corrupt.<unix_secs>[.<n>]`
-/// when a previous backup already exists so earlier corruptions are never overwritten) and fsyncs its parent directory.
-pub(crate) fn backup_corrupt_file(path: &Path) -> std::io::Result<std::path::PathBuf> {
-    let base = path.file_name().ok_or_else(|| std::io::Error::other("path has no file name"))?.to_os_string();
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-
-    let try_move_no_clobber = |candidate: &Path| -> std::io::Result<bool> {
-        match std::fs::hard_link(path, candidate) {
-            Ok(()) => {
-                std::fs::remove_file(path)?;
-                if let Some(d) = dir {
-                    ictl_fs::sync_dir(d)?;
-                }
-                Ok(true)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV)) => {
-                if candidate.try_exists()? {
-                    return Ok(false);
-                }
-                std::fs::rename(path, candidate)?;
-                if let Some(d) = dir {
-                    ictl_fs::sync_dir(d)?;
-                }
-                Ok(true)
-            }
-            Err(e) => Err(e),
-        }
-    };
-
-    let make_candidate = |suffix: &str| {
-        let mut name = base.clone();
-        name.push(suffix);
-        path.with_file_name(name)
-    };
-
-    let first = make_candidate(".corrupt");
-    if try_move_no_clobber(&first)? {
-        return Ok(first);
-    }
-    let stamped = make_candidate(&format!(".corrupt.{ts}"));
-    if try_move_no_clobber(&stamped)? {
-        return Ok(stamped);
-    }
-    for n in 1u32..=1000 {
-        let candidate = make_candidate(&format!(".corrupt.{ts}.{n}"));
-        if try_move_no_clobber(&candidate)? {
-            return Ok(candidate);
-        }
-    }
-    let fallback = make_candidate(&format!(".corrupt.{ts}.{}", uuid::Uuid::new_v4()));
-    if try_move_no_clobber(&fallback)? {
-        return Ok(fallback);
-    }
-    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique .corrupt backup name"))
 }
 
 /// 从手机上的描述文件（原始内容）里挑 WDA 的：app-id 是「团队 ID.WDA Bundle ID」（不知道团队 ID 时只看 Bundle ID）、
