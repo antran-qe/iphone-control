@@ -68,7 +68,8 @@ pub(crate) struct DeviceFacts {
     pub adb_auth_timeout: Result<String, String>,
     /// A tool was refused at a lock screen with a passcode
     pub passcode_seen: bool,
-    /// A passcode is saved for this device (its file exists; doctor never reads it)
+    /// A passcode is saved for this device: its file holds a PIN. The file is read only to check that; the passcode
+    /// is never printed
     pub passcode_saved: bool,
     /// Auto-unlock was switched off for this device after a failed unlock (`iphone-control unlock-reset` clears it)
     pub unlock_disabled: bool,
