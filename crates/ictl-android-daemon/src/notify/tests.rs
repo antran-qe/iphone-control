@@ -233,6 +233,21 @@ async fn an_unanswered_question_is_told() {
     assert!(r.d.inner.lock().await.alerts.take().is_empty(), "flushed");
 }
 
+/// The agent told down passes a check: told back, once
+#[tokio::test]
+async fn an_agent_ready_after_down_is_told_back() {
+    let r = rig(device()).await;
+    let mut g = r.d.inner.lock().await;
+    let down = (1..=3).filter_map(|i| g.alerts.agent.failed(&format!("start {i}"))).count();
+    assert_eq!(down, 1);
+    r.d.supervise(&mut g).await;
+    r.d.supervise(&mut g).await;
+    r.d.flush_alerts(&mut g);
+    drop(g);
+    let name = r.d.inner.lock().await.current.as_ref().unwrap().info.name.clone();
+    assert_eq!(told(&r.d), [ictl_l10n::in_own_lang(|| Event::AgentBack.title_body(&name))]);
+}
+
 #[tokio::test]
 async fn snapshot_says_whether_notify_is_configured() {
     let tmp = tempfile::tempdir().unwrap();

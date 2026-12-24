@@ -8,9 +8,14 @@ use std::future::Future;
 use std::sync::{Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+use ictl_android::identity::DeviceId;
+use ictl_protocol::DeviceState;
 use tokio::task::{JoinError, JoinSet};
 
-use crate::core::{Daemon, Inner};
+use crate::core::{Current, Daemon, Inner};
+
+mod watch;
+pub(crate) use watch::{AgentWatch, OfflineWatch};
 
 /// What Bark collects the Android daemon's alerts under
 const GROUP: &str = "Android";
@@ -249,14 +254,40 @@ fn short(s: &str, max: usize) -> String {
     }
 }
 
-/// The alerts found and not yet told, and what was told ([`Inner::alerts`])
-#[derive(Debug, Default)]
+/// The alerts found and not yet told, what was told, and what watches for them ([`Inner::alerts`])
+#[derive(Debug)]
 pub(crate) struct Alerts {
     outbox: Vec<Event>,
     pub(crate) dedup: ictl_notify::Dedup,
+    /// The device under test ([`Daemon::watch`])
+    pub(crate) offline: OfflineWatch,
+    /// The agent's starts that failed on the device controlled ([`crate::supervise`])
+    pub(crate) agent: AgentWatch,
+    /// The device [`Self::agent`] counts for: another one forgets what it counted ([`Self::controlling`])
+    agent_device: Option<DeviceId>,
 }
 
 impl Alerts {
+    /// Nothing found yet; no device controlled from `started`
+    pub(crate) fn new(started: Instant) -> Self {
+        Self {
+            outbox: Vec::new(),
+            dedup: ictl_notify::Dedup::default(),
+            offline: OfflineWatch::new(started),
+            agent: AgentWatch::default(),
+            agent_device: None,
+        }
+    }
+
+    /// `id` is controlled from now: the agent's failures counted on another device are forgotten, the ones of this
+    /// device kept, across a time away too (connected again)
+    pub(crate) fn controlling(&mut self, id: &DeviceId) {
+        if self.agent_device.as_ref() != Some(id) {
+            self.agent.forget();
+            self.agent_device = Some(id.clone());
+        }
+    }
+
     /// `e` told at the next flush ([`Daemon::flush_alerts`])
     pub(crate) fn push(&mut self, e: Event) {
         self.outbox.push(e);
@@ -324,6 +355,24 @@ fn log_join_error(res: Result<(), JoinError>) {
 }
 
 impl Daemon {
+    /// After a round, what it found of the device under test ([`OfflineWatch`]), and a device waiting for its USB
+    /// debugging to be allowed while none can be used: told once, until the state is another
+    pub(crate) fn watch(&self, g: &mut Inner) {
+        let chosen = self.cfg.device.as_deref().or(g.saved.selected.as_deref()).and_then(|d| DeviceId::parse(d.trim()));
+        let current = g.current.as_ref().map(|c| (&c.id, called(c)));
+        let present = |id: &DeviceId| g.found.device(id).is_some();
+        let offline =
+            g.alerts.offline.observe(Instant::now(), self.cfg.offline_alert, current, chosen.as_ref(), &present);
+        if let Some(e) = offline {
+            g.alerts.push(e);
+        }
+        if g.state == DeviceState::NeedsTrust {
+            g.alerts.push(Event::NeedsTrust);
+        } else {
+            g.alerts.dedup.clear(Event::NeedsTrust.key());
+        }
+    }
+
     /// Tells the alerts pushed so far ([`Alerts::push`]): each one its dedup lets through is logged, in the daemon's
     /// own language (a request in another one may have found it), and sent in the background when a channel is set
     /// up. Waits for nothing: the device lock `g` is let go of before anything is sent
@@ -333,8 +382,7 @@ impl Daemon {
             return;
         }
         let now = Instant::now();
-        let device =
-            g.current.as_ref().map(|c| c.info.name.trim()).filter(|n| !n.is_empty()).unwrap_or(ANY_DEVICE).to_owned();
+        let device = g.current.as_ref().map_or(ANY_DEVICE, called).to_owned();
         for e in events {
             if !g.alerts.dedup.should_send(e.key(), e.cooldown(), now) {
                 continue;
@@ -351,6 +399,12 @@ impl Daemon {
             }
         }
     }
+}
+
+/// What an alert calls the device `c`: its name, Android when it has none
+fn called(c: &Current) -> &str {
+    let name = c.info.name.trim();
+    if name.is_empty() { ANY_DEVICE } else { name }
 }
 
 /// Tells each question a task left unanswered (`unanswered`: [`ictl_tasks::Tasks::unanswered`]), until the daemon

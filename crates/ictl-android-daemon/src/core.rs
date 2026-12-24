@@ -201,7 +201,7 @@ impl Daemon {
                 unlock: Unlock::default(),
                 secrets,
                 apps: Installed::default(),
-                alerts: Alerts::default(),
+                alerts: Alerts::new(Instant::now()),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
@@ -278,6 +278,7 @@ impl Daemon {
             // a task on this device (back after a while away, too) looks again; one on another ends ([`Self::publish`])
             if let Some(next) = &next {
                 self.tasks.connection_changed(&next.info.udid);
+                g.alerts.controlling(&next.id);
             }
         }
         g.current = next;
@@ -306,6 +307,7 @@ impl Daemon {
         let Ok(mut g) = self.inner.try_lock() else { return false };
         self.round(&mut g).await;
         self.supervise(&mut g).await;
+        self.watch(&mut g);
         self.publish(&g);
         self.flush_alerts(&mut g);
         true

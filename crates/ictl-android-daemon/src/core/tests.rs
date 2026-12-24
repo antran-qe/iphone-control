@@ -10,6 +10,7 @@ use ictl_protocol::{Data, DeviceState, Link, Request, Response, StatusData, inst
 
 use super::*;
 use crate::fake_adb::{FakeAdb, FakeEndpoint};
+use crate::notify::{AgentWatch, Event};
 
 fn config(root: &Path, adb: ictl_android::adb::Adb) -> Config {
     Config {
@@ -623,6 +624,134 @@ async fn remote_install_uses_the_transport_id() {
     assert_eq!(shell.action, Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Connect }));
     assert_eq!(adb.shells().len(), 2, "nothing ran on the device there now: {:?}", adb.shells());
     assert!(adb.transports()[read..].iter().all(|t| t == "host:transport-id:1"), "{:?}", adb.transports());
+    adb.finish().await;
+}
+
+// ------------------------------------------------------------------ alerts ([`crate::notify`])
+
+/// What the daemon told so far, (title, body) each
+fn told(d: &Daemon) -> Vec<(String, String)> {
+    d.told.lock().unwrap().clone()
+}
+
+/// `e`'s words as the daemon tells them, about `device`
+fn words(e: &Event, device: &str) -> (String, String) {
+    ictl_l10n::in_own_lang(|| e.title_body(device))
+}
+
+#[tokio::test]
+async fn needs_trust_is_told_once_until_trusted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![FakeEndpoint::unauthorized("0A1B2C3D4E5F")]).await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    for _ in 0..3 {
+        round(&d).await;
+    }
+    let trust = words(&Event::NeedsTrust, "Android");
+    assert_eq!(told(&d), std::slice::from_ref(&trust), "once over three rounds");
+    // allowed: a device controlled, the alert cleared
+    adb.set(vec![emulator("emulator-5554", "Pixel_9a", 1)]);
+    round(&d).await;
+    assert!(!d.inner.lock().await.alerts.dedup.was_sent(Event::NeedsTrust.key()));
+    assert_eq!(told(&d).len(), 1);
+    // asking again: told again
+    adb.set(vec![FakeEndpoint::unauthorized("0A1B2C3D4E5F")]);
+    round(&d).await;
+    round(&d).await;
+    assert_eq!(told(&d), [trust.clone(), trust]);
+    assert!(told(&d).iter().all(|(t, b)| !t.contains("0A1B2C3D4E5F") && !b.contains("0A1B2C3D4E5F")));
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn an_unauthorized_second_device_while_one_works_is_not_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb =
+        FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1), FakeEndpoint::unauthorized("0A1B2C3D4E5F")])
+            .await;
+    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    round(&d).await;
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    assert_eq!(told(&d), []);
+    adb.finish().await;
+}
+
+/// The device controlled gone past the limit (a millisecond here) is told by its name, and once when it is back
+#[tokio::test]
+async fn a_device_gone_past_the_limit_is_told_by_name_and_when_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let mut cfg = config(tmp.path(), adb.adb());
+    cfg.offline_alert = Duration::from_millis(1);
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    adb.set(vec![]);
+    round(&d).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    round(&d).await;
+    round(&d).await;
+    let offline = Event::DeviceOffline { minutes: 0, name: Some("Pixel_9a".into()), now_using: None };
+    assert_eq!(told(&d), [words(&offline, "Android")], "once");
+    adb.set(vec![emulator("emulator-5554", "Pixel_9a", 2)]);
+    round(&d).await;
+    round(&d).await;
+    let online = Event::DeviceOnline { minutes: 0, name: "Pixel_9a".into(), still_using: None };
+    assert_eq!(told(&d), [words(&offline, "Android"), words(&online, "Pixel_9a")]);
+    assert!(told(&d).iter().all(|(t, b)| !t.contains("emulator") && !b.contains("emulator")), "{:?}", told(&d));
+    adb.finish().await;
+}
+
+/// The maintenance lease an update holds stops a start, and isn't the agent's failure
+#[tokio::test]
+async fn a_lease_failure_is_not_an_agent_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), failing("no agent", starts.clone()));
+    let mut g = d.inner.lock().await;
+    d.round(&mut g).await;
+    // an update holds the maintenance lease (its directory made as the daemon makes it)
+    drop(d.cfg.maintenance_shared().unwrap());
+    let dir = d.cfg.maintenance_dir.clone().unwrap();
+    let _update = ictl_fs::FileLock::try_lock_exclusive(&dir.join("maintenance.lock")).unwrap();
+    d.supervise(&mut g).await;
+    assert!(matches!(g.state, DeviceState::WdaStarting { last_error: Some(_) }), "{:?}", g.state);
+    assert_eq!(starts.load(Ordering::SeqCst), 0, "not started");
+    assert_eq!(g.alerts.agent, AgentWatch::default(), "nothing counted");
+    drop(g);
+    adb.finish().await;
+}
+
+/// A failed start counts toward [`Event::AgentDown`], kept across a reconnection of the device and forgotten with
+/// another device
+#[tokio::test]
+async fn a_third_failed_start_tells_the_agent_is_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), failing("no agent", starts.clone()));
+    round(&d).await;
+    woken(&d).await;
+    // two starts failed before, on this device
+    {
+        let mut g = d.inner.lock().await;
+        assert_eq!((g.alerts.agent.failed("first"), g.alerts.agent.failed("second")), (None, None));
+    }
+    // connected again: still counted
+    adb.set(vec![]);
+    round(&d).await;
+    adb.set(vec![emulator("emulator-5554", "Pixel_9a", 2)]);
+    round(&d).await;
+    woken(&d).await;
+    round(&d).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    let down = Event::AgentDown { why: "no agent".into() };
+    assert_eq!(told(&d), [words(&down, "Pixel_9a")]);
+    // another device: counted from none
+    adb.set(vec![emulator("emulator-5556", "Other", 3)]);
+    round(&d).await;
+    assert_eq!(d.inner.lock().await.alerts.agent, AgentWatch::default());
     adb.finish().await;
 }
 

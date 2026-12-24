@@ -363,6 +363,9 @@ impl Daemon {
             tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", stopped_answering()));
             // gone with it: nothing is sent to an agent that doesn't answer
             g.agent.running = None;
+            if let Some(e) = g.alerts.agent.failed(&stopped_answering()) {
+                g.alerts.push(e);
+            }
             g.state = DeviceState::WdaStarting { last_error: Some(stopped_answering()) };
         }
         match action {
@@ -370,7 +373,12 @@ impl Daemon {
             AgentAction::Start | AgentAction::Restart => self.spawn_start(g, conn),
         }
         match health {
-            Health::Ready => g.state = DeviceState::Ready,
+            Health::Ready => {
+                g.state = DeviceState::Ready;
+                if let Some(e) = g.alerts.agent.ready() {
+                    g.alerts.push(e);
+                }
+            }
             Health::Missed => tracing::debug!("the agent's health check failed"),
             Health::NotRunning => {}
         }
@@ -430,6 +438,9 @@ impl Daemon {
                     )
                 );
                 g.agent.machine.start_failed(ended);
+                if let Some(down) = g.alerts.agent.failed(&e) {
+                    g.alerts.push(down);
+                }
                 g.state = DeviceState::WdaStarting { last_error: Some(e) };
                 false
             }
