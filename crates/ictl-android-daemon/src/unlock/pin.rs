@@ -113,9 +113,11 @@ impl Default for PinTiming {
 ///    ready: [`PinOutcome::NotTried`] ([`PinOutcome::Unlocked`] if there is no bouncer because the phone is unlocked).
 /// 3. Digits left in the entry: deleted, at most their number + 2 times; it doesn't empty: [`PinOutcome::NotTried`].
 /// 4. Each digit pressed, then the entry read: it must show one digit more. The record is written before the second.
-///    One digit short: swallowed, surely not submitted ([`PinOutcome::NotSubmitted`], the record removed). More digits
-///    than pressed, fewer than one short (an entry emptied, as a wrong code that confirms itself leaves it), the
-///    bouncer gone or unreadable: the phone is asked whether it unlocked, and if not, [`PinOutcome::Unsure`].
+///    One digit short before the last, and the entry then empties one Delete at a time: swallowed, surely not
+///    submitted ([`PinOutcome::NotSubmitted`], the record removed). One short at the last digit, an entry that won't
+///    empty that way, more digits than pressed, fewer than one short (an entry emptied, as a wrong code that confirms
+///    itself leaves it), the bouncer gone or unreadable: the phone is asked whether it unlocked, and if not,
+///    [`PinOutcome::Unsure`].
 /// 5. All digits in and the bouncer still there: Enter, once.
 /// 6. The phone asked for [`PinTiming::confirm`]: unlocked, [`PinOutcome::Unlocked`]; still locked,
 ///    [`PinOutcome::Wrong`].
@@ -161,9 +163,17 @@ pub(crate) async fn enter_pin<K: Keyguard>(k: &mut K, pin: &str, flag: &DeviceFl
         sleep(t.after_key).await;
         match read_entry(k, want, t).await {
             Ok(Bouncer::Pin(PinPad { dots, .. })) if dots == want => {}
-            // one short and the bouncer still there: the digit didn't register, the code can't have gone
+            // one short at the last digit: a PIN that confirms itself may have taken it and emptied the entry behind
+            // a stale read. Not sure, so the record stays (a digit truly swallowed costs only a false disable)
+            Ok(Bouncer::Pin(PinPad { dots, .. })) if dots + 1 == want && want == digits.len() => {
+                return doubt(k, flag, recorded, t, changed()).await;
+            }
+            // one short before the last and the bouncer still there: the digit didn't register, the code can't have
+            // gone. Surely so only once the entry empties one Delete at a time; else the read may have been stale
             Ok(Bouncer::Pin(PinPad { dots, .. })) if dots + 1 == want => {
-                empty_entry(k, dots, t).await;
+                if !empty_entry(k, dots, t).await {
+                    return doubt(k, flag, recorded, t, changed()).await;
+                }
                 return not_submitted(flag, recorded, swallowed());
             }
             // a key taken twice: nothing more is typed (another may complete the code), the entry emptied
@@ -232,8 +242,9 @@ async fn read_entry<K: Keyguard>(k: &mut K, want: usize, t: &PinTiming) -> Resul
     read
 }
 
-/// Deletes the `dots` digits of the entry, reading it after each Delete, at most `dots + 2` times; whether it is
-/// empty. A Delete never submits anything
+/// Deletes the `dots` digits of the entry, reading it after each Delete, at most `dots + 2` times; whether it emptied
+/// one digit at a time. A Delete never submits anything, but an entry that loses more than one digit at a Delete, or
+/// a bouncer gone or unreadable, says the entry wasn't what was read before: `false`
 async fn empty_entry<K: Keyguard>(k: &mut K, dots: usize, t: &PinTiming) -> bool {
     let mut left = dots;
     for _ in 0..dots + 2 {
@@ -245,7 +256,7 @@ async fn empty_entry<K: Keyguard>(k: &mut K, dots: usize, t: &PinTiming) -> bool
         }
         sleep(t.after_key).await;
         match k.bouncer().await {
-            Ok(Bouncer::Pin(p)) => left = p.dots,
+            Ok(Bouncer::Pin(p)) if p.dots + 1 >= left => left = p.dots,
             _ => return false,
         }
     }

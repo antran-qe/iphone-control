@@ -59,8 +59,17 @@ struct Fake {
     empty_after_digit: Option<usize>,
     /// The first read after the k-th digit doesn't show it yet
     late_dot_at: Option<usize>,
+    /// `(k, n)`: the n reads after the k-th digit show the entry as it was before it, whatever happened since (a
+    /// stale tree)
+    stale_reads_at: Option<(usize, usize)>,
+    /// The PIN confirms itself once the entry is as long as it: the right one unlocks, a wrong one is counted and
+    /// the entry empties (Pixel, six digits or more, when turned on)
+    auto_confirm: bool,
+    /// A Delete closes the bouncer and the phone is unlocked (a right PIN that confirmed itself behind a stale read)
+    unlock_on_delete: bool,
     read_errors: bool,
-    stale_reads: usize,
+    /// The entry the next `.1` reads show instead of the real one
+    stale: Option<(usize, usize)>,
     digits: usize,
     calls: Vec<Call>,
     disabled_at_digit: Vec<bool>,
@@ -88,8 +97,11 @@ impl Fake {
             read_error_after_digit: None,
             empty_after_digit: None,
             late_dot_at: None,
+            stale_reads_at: None,
+            auto_confirm: false,
+            unlock_on_delete: false,
             read_errors: false,
-            stale_reads: 0,
+            stale: None,
             digits: 0,
             calls: Vec::new(),
             disabled_at_digit: Vec::new(),
@@ -141,14 +153,13 @@ impl Keyguard for Fake {
         if self.read_errors {
             return Err(Failure::msg("the agent didn't answer"));
         }
-        let mut b = self.showing();
-        if self.stale_reads > 0
-            && let Bouncer::Pin(p) = &mut b
+        if let Some((dots, n)) = self.stale
+            && n > 0
         {
-            self.stale_reads -= 1;
-            p.dots -= 1;
+            self.stale = Some((dots, n - 1));
+            return Ok(Bouncer::Pin(PinPad { dots, ready: self.ready }));
         }
-        Ok(b)
+        Ok(self.showing())
     }
 
     async fn press(&mut self, key: PinKey) -> Result<(), Failure> {
@@ -163,6 +174,7 @@ impl Keyguard for Fake {
                     return Ok(());
                 }
                 let c = char::from(b'0' + d);
+                let before = self.entry.len();
                 if self.swallow_digit_at != Some(k) {
                     self.entry.push(c);
                 }
@@ -173,7 +185,20 @@ impl Keyguard for Fake {
                     self.entry.clear();
                 }
                 if self.late_dot_at == Some(k) {
-                    self.stale_reads = 1;
+                    self.stale = Some((before, 1));
+                }
+                if let Some((at, n)) = self.stale_reads_at
+                    && at == k
+                {
+                    self.stale = Some((before, n));
+                }
+                if self.auto_confirm && self.entry.len() == self.pin.len() {
+                    if self.entry == self.pin {
+                        self.closed = true;
+                        self.unlocked = true;
+                    } else {
+                        self.entry.clear();
+                    }
                 }
                 if self.close_after_digit == Some(k) {
                     self.closed = true;
@@ -184,6 +209,10 @@ impl Keyguard for Fake {
                 }
             }
             PinKey::Delete => {
+                if self.unlock_on_delete {
+                    self.closed = true;
+                    self.unlocked = true;
+                }
                 if self.pad_ready() && !self.stuck_dots {
                     self.entry.pop();
                 }
@@ -430,6 +459,50 @@ async fn entry_emptied_mid_entry_is_unsure() {
     assert!(matches!(run(&mut f, RIGHT, &r.flag).await, PinOutcome::Unsure(_)));
     assert!(r.flag.is_disabled());
     assert_eq!(f.presses(), keys(&RIGHT[..3]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_entry_at_last_digit_keeps_record() {
+    // a wrong PIN that confirms itself at the last digit empties the entry; a stale tree still shows one digit short
+    // through every settle read. That may have been an attempt: no Delete, no Enter, the record kept
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.auto_confirm = true;
+    f.stale_reads_at = Some((4, 1 + SETTLE_READS));
+    assert!(matches!(run(&mut f, WRONG, &r.flag).await, PinOutcome::Unsure(_)));
+    assert_eq!(f.presses(), keys(WRONG));
+    assert!(r.flag.is_disabled());
+
+    // the right PIN behind the same stale tree: the phone is read unlocked
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.auto_confirm = true;
+    f.stale_reads_at = Some((4, 1 + SETTLE_READS));
+    assert_eq!(run(&mut f, RIGHT, &r.flag).await, PinOutcome::Unlocked);
+    assert_eq!(f.presses(), keys(RIGHT));
+    assert!(!r.flag.is_disabled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_clear_after_swallow_is_a_doubt() {
+    // the entry won't empty after a swallowed digit: not surely unsubmitted, the record kept
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.swallow_digit_at = Some(3);
+    f.stuck_dots = true;
+    assert!(matches!(run(&mut f, RIGHT, &r.flag).await, PinOutcome::Unsure(_)));
+    assert_eq!(f.presses(), with(keys(&RIGHT[..3]), &[Delete; 4]));
+    assert_eq!(f.count(Call::Press(Enter)), 0);
+    assert!(r.flag.is_disabled());
+
+    // the bouncer goes at the Delete and the phone is unlocked: Unlocked, the record removed
+    let r = rig();
+    let mut f = Fake::new(RIGHT, &r.flag);
+    f.swallow_digit_at = Some(3);
+    f.unlock_on_delete = true;
+    assert_eq!(run(&mut f, RIGHT, &r.flag).await, PinOutcome::Unlocked);
+    assert_eq!(f.presses(), with(keys(&RIGHT[..3]), &[Delete]));
+    assert!(!r.flag.is_disabled());
 }
 
 #[tokio::test(start_paused = true)]
