@@ -52,6 +52,13 @@ pub(crate) fn config(root: &Path) -> Config {
     }
 }
 
+/// A Slack webhook on a local port nothing listens on: a channel set up, whose sends fail at once. reqwest has no TLS
+/// provider of its own (`rustls-no-provider`): the program installs one at startup, this for the tests
+pub(crate) fn closed_slack() -> String {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    format!("http://{}/services/T000/B000/XXXX", closed_port())
+}
+
 /// A daemon controlling the emulator [`EMULATOR`] (a Google one), its agent's surface `fake` when there is one. No
 /// supervision round ever runs
 pub(crate) struct Rig {

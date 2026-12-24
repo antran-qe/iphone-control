@@ -1649,6 +1649,7 @@ dependencies = [
  "ictl-ui",
  "ictl-unlock",
  "libc",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,6 +1,7 @@
 //! The control socket: one JSON request per line, one JSON response per line, the same protocol and limits as the
 //! iOS daemon (`ictl-daemon/src/lib.rs`).
 
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -86,9 +87,26 @@ pub async fn run(cfg: Config) -> anyhow::Result<()> {
     }
     // up again: clients that waited for the restart connect now (`ictl_protocol::connect`)
     let _ = std::fs::remove_file(stopping_marker(&socket));
-    let r = serve(daemon, listener).await;
+    let r = match stop_signal() {
+        Ok(stop) => {
+            serve(daemon, listener, stop).await;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    };
     let _ = std::fs::remove_file(&socket);
     r
+}
+
+/// Resolves at SIGTERM or SIGINT: what stops the daemon
+fn stop_signal() -> std::io::Result<impl Future<Output = ()>> {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    })
 }
 
 fn running(socket: &Path) -> String {
@@ -135,8 +153,9 @@ async fn single_instance(socket: &Path, wait: Duration) -> anyhow::Result<ictl_f
     }
 }
 
-async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyhow::Result<()> {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+/// Serves the control socket and supervises the device until `stop` resolves ([`stop_signal`]), then shuts down
+async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener, stop: impl Future<Output = ()>) {
+    tokio::pin!(stop);
     tracing::info!("{}", ictl_l10n::log_tr!("安卓守护进程启动", "Android daemon started"));
     // only once the socket's lock is held: a daemon that doesn't start because another one runs would take the running
     // one's mark for an unclean exit
@@ -167,8 +186,7 @@ async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyho
         }
         tokio::select! {
             biased;
-            _ = term.recv() => break,
-            _ = tokio::signal::ctrl_c() => break,
+            () = &mut stop => break,
             r = async { (&mut ticking.as_mut().expect("guarded").0).await }, if ticking.is_some() => {
                 let asked = ticking.take().is_some_and(|(_, asked)| asked);
                 if let Err(e) = &r
@@ -244,7 +262,6 @@ async fn serve(daemon: Arc<Daemon>, listener: tokio::net::UnixListener) -> anyho
     // the alerts still being sent get a moment
     daemon.sends.drain(NOTIFY_DRAIN).await;
     run_state.mark_clean_shutdown();
-    Ok(())
 }
 
 /// The daemon before this one ended without shutting down cleanly (`incident`): logged, and told unless within the
@@ -811,5 +828,69 @@ mod tests {
         // the page gone, the agent's side is let go of
         drop(stream);
         tokio::time::timeout(Duration::from_secs(2), agent).await.expect("the picture's stream closed").unwrap();
+    }
+
+    /// The words a restart alert has, for the daemon's own language and no device known
+    fn restart_words(recent: u32, suppressed: u32) -> (String, String) {
+        ictl_l10n::in_own_lang(|| Event::DaemonRestarted { recent, suppressed }.title_body("Android"))
+    }
+
+    /// A run that ended without its clean-stop mark is logged and told at the next start, and told again only after
+    /// the cooldown (the ones in between counted in it); a run stopped through `serve`'s own shutdown leaves no mark,
+    /// so the start after it tells nothing
+    #[tokio::test]
+    async fn abnormal_restart_is_told_once_per_cooldown_and_a_clean_stop_is_not() {
+        use crate::dispatch::tests::{closed_slack, config};
+        let logs = crate::tools::tests::unlock::capture();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("android-run-state.json");
+        let daemon = || Daemon::new(config(tmp.path()));
+        let base = 1_000_000u64;
+        assert!(RunState::new(file.clone()).on_startup_at(base, 1001, true).is_none(), "the first start");
+        // 1001 went without stopping cleanly: told
+        let d1 = daemon();
+        let first = RunState::new(file.clone()).on_startup_at(base + 10, 1002, true).expect("an unclean exit");
+        report_abnormal_restart(&d1, first).await;
+        assert_eq!(*d1.told.lock().unwrap(), [restart_words(1, 0)]);
+        assert!(logs.lock().unwrap().contains("pid 1001"), "logged: {}", logs.lock().unwrap());
+        // 1002 too, a moment later: within the cooldown, logged alone
+        let d2 = daemon();
+        let storm = RunState::new(file.clone()).on_startup_at(base + 15, 1003, true).expect("an unclean exit");
+        assert_eq!((storm.suppressed_by_cooldown, storm.alert.is_none()), (Some(1), true));
+        report_abnormal_restart(&d2, storm).await;
+        assert!(d2.told.lock().unwrap().is_empty(), "not told within the cooldown");
+        assert!(logs.lock().unwrap().contains("pid 1002"), "still logged: {}", logs.lock().unwrap());
+        // 1003 after the cooldown: told, with the one held back and the three in the hour
+        let d3 = daemon();
+        let after = base + 10 + ictl_notify::run_state::ALERT_COOLDOWN.as_secs();
+        let later = RunState::new(file).on_startup_at(after, 1004, true).expect("an unclean exit");
+        report_abnormal_restart(&d3, later).await;
+        assert_eq!(*d3.told.lock().unwrap(), [restart_words(3, 1)]);
+
+        // through `serve`: the run before left its mark, so this start tells it; its stop clears its own
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config(tmp.path());
+        cfg.notify.slack_webhook = Some(closed_slack());
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let file = cfg.run_state_file();
+        assert!(RunState::new(file.clone()).on_startup_at(base, 4242, true).is_none(), "the run before");
+        let d = Daemon::new(cfg);
+        let listener = tokio::net::UnixListener::bind(&d.cfg.socket).unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let served = tokio::spawn(serve(d.clone(), listener, async {
+            let _ = stopped.await;
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while d.told.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the restart wasn't told");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*d.told.lock().unwrap(), [restart_words(1, 0)]);
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), served).await.expect("stopped").unwrap();
+        assert!(
+            RunState::new(file).on_startup_at(base + 60, 4343, true).is_none(),
+            "a clean stop: nothing to tell at the next start"
+        );
     }
 }

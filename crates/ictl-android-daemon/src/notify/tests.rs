@@ -8,7 +8,7 @@ use ictl_l10n::{Lang, with_lang};
 
 use super::*;
 use crate::Daemon;
-use crate::dispatch::tests::{config, device, rig};
+use crate::dispatch::tests::{closed_slack, config, device, rig};
 
 /// A serial as the docs write one: no alert may carry it
 const SERIAL: &str = "0A1B2C3D4E5F";
@@ -183,9 +183,7 @@ async fn flush_without_channels_logs_and_sends_nothing() {
 async fn a_configured_channel_sends_in_the_background() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = config(tmp.path());
-    // a port nothing listens on: the send fails at once, logged
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    cfg.notify.slack_webhook = Some(format!("http://127.0.0.1:{port}/services/T000/B000/XXXX"));
+    cfg.notify.slack_webhook = Some(closed_slack());
     let d = Daemon::new(cfg);
     let mut g = d.inner.lock().await;
     g.alerts.push(Event::AgentBack);

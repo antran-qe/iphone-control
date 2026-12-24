@@ -188,7 +188,7 @@ impl tracing::Subscriber for Capture {
 }
 
 /// What is logged on this thread from now on (the test's runtime is this thread alone)
-fn capture() -> Arc<Mutex<String>> {
+pub(crate) fn capture() -> Arc<Mutex<String>> {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| tracing::subscriber::set_global_default(Capture).expect("no other global subscriber"));
     let buf = Arc::new(Mutex::new(String::new()));
