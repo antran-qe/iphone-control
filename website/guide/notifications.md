@@ -16,7 +16,7 @@ description: "为 iphone-control 配置 Telegram 或 Bark 推送通知，在设�
 | **Apple ID 会话失效** (`session`，每天检查一次；网络/Anisette 瞬断会自动重试并在 1 小时后复查，不误报) | 仅 WDA | 20 小时内不重复 | — | 运行 `iphone-control login` 重新登录 |
 | **重启后要输 UI 自动化密码** (`pin`) | 仅 WDA | 推一次直至恢复 | ✅ WDA 已恢复 (`pin-recovered`) | 在手机上输入锁屏密码 |
 | **签名证书换了** (`cert`，新建或吊销了旧证书) | 仅 WDA | 每次都推 | — | 本机受影响设备会自动重签；其他机器或侧载工具需在那边重签（见[常见问题](../troubleshoot/faq#cert)） |
-| **自动解锁失败已停用** (`unlock`) | 全部 | 每台设备推一次（停用后这台不再尝试，直至 `unlock-reset`） | — | 先人工解锁并核对密码，见[自动解锁](./auto-unlock) |
+| **自动解锁失败已停用** (`unlock`) | iPhone/iPad（Android 暂无，后续版本加入） | 每台设备推一次（停用后这台不再尝试，直至 `unlock-reset`） | — | 先人工解锁并核对密码，见[自动解锁](./auto-unlock) |
 | **Wi-Fi 身份校验失败已停用** (`wifi-identity`) | 经 Wi-Fi | 推一次直至经 USB 重新配对/授权 | — | Wi-Fi TLS 证书公钥或握手签名与配对记录不符，守护进程已阻断该设备的无线连接；排查局域网异常后经 USB 重配并重新 `wifi on` |
 | **手机离线超阈值** (`offline`，默认 10 分钟；Wi-Fi 离线也走 `offline`，仅通知文案不同) | 全部 | 推一次直至恢复 | ✅ 恢复在线 (`online`) | USB：检查数据线、供电上限和主机；Wi-Fi：手机可能锁屏休眠或断网，按电源键唤醒或插回 USB |
 | **守护进程异常退出 / 看门狗重启** (`daemon`) | 全部 | **30 分钟冷却**（持久化在 `run-state.json`，冷却后汇总合并次数与近 1 小时重启数） | — | 看 `status` 或 `logs/daemon.log` 排查原因；正常停止、手动 `service restart` 与升级不会触发 |
