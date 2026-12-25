@@ -282,12 +282,24 @@ impl Daemon {
     /// The new device's lease. A probe holding it is waited for a moment; an instance holding it is an error naming it
     /// (the iOS daemon's `claim_for_switch`)
     async fn claim_for_switch(&self, id: &DeviceId, target: &DeviceInfo, label: &str) -> Result<Lease, String> {
+        self.claim_waiting(id, target, label, held_by).await
+    }
+
+    /// The lease of `id` (`target`, `label` for people): a probe holding it is waited for a moment; an instance
+    /// holding it is `held(label, instance)`
+    pub(crate) async fn claim_waiting(
+        &self,
+        id: &DeviceId,
+        target: &DeviceInfo,
+        label: &str,
+        held: fn(&str, &str) -> String,
+    ) -> Result<Lease, String> {
         let deadline = Instant::now() + PROBE_WAIT;
         loop {
             match self.claim(id, self.holder(target)).await {
                 Ok(Claim::Got(l)) => return Ok(l),
                 Ok(Claim::Held(Some(h))) if h.instance_name().is_some_and(|n| n != self.cfg.instance_name()) => {
-                    return Err(held_by(label, h.instance_name().unwrap_or_default()));
+                    return Err(held(label, h.instance_name().unwrap_or_default()));
                 }
                 Ok(Claim::Held(_)) if Instant::now() < deadline => tokio::time::sleep(PROBE_GAP).await,
                 Ok(Claim::Held(_)) => {
@@ -304,7 +316,8 @@ impl Daemon {
     /// `ListDevices`: the devices adb reaches, the one controlled marked, who else controls the others, how to switch;
     /// with `links`, how each is reached, and the devices as data. The iOS daemon's `list_devices_text`, its words,
     /// without its per-device auto-unlock list: how to save a PIN and how to turn auto-unlock back on, said once at
-    /// the end
+    /// the end. The network connections no one turned on Wi-Fi control for ([`crate::devices::Found::ignored_wifi`])
+    /// are named last, with how to use one
     pub(crate) fn list_devices_text(&self, g: &Inner, links: bool) -> (String, Option<Data>) {
         let found = &g.found.devices;
         let data = links.then(|| Data::Devices {
@@ -312,10 +325,14 @@ impl Daemon {
         });
         let pinned = self.cfg.device.clone().or_else(|| g.saved.selected.clone());
         if found.is_empty() {
-            let text = match pinned {
+            let mut text = match pinned {
                 Some(p) => ictl_l10n::trf!("没有接着设备(选定的是 {p})", "No device connected (selected: {p})"),
                 None => ictl_l10n::tr!("没有接着设备", "No device connected").into(),
             };
+            if let Some(note) = ignored_wifi(g) {
+                text.push('\n');
+                text.push_str(&note);
+            }
             return (text, data);
         }
         let current = g.current.as_ref().map(|c| &c.id);
@@ -376,8 +393,22 @@ impl Daemon {
             )
             .into(),
         );
+        lines.extend(ignored_wifi(g));
         (lines.join("\n"), data)
     }
+}
+
+/// The network connections adb lists that Wi-Fi control wasn't turned on for here, ignored, and how to use one;
+/// `None` when there are none
+fn ignored_wifi(g: &Inner) -> Option<String> {
+    let ignored = &g.found.ignored_wifi;
+    (!ignored.is_empty()).then(|| {
+        ictl_l10n::trf!(
+            "忽略了没用 wifi on 打开的网络连接：{}；要经 Wi-Fi 控制，用 USB 接上这台手机，运行 iphone-control wifi on",
+            "Ignored network connections not turned on with wifi on: {}; to control the phone over Wi-Fi, plug it in by USB and run iphone-control wifi on",
+            ignored.join(ictl_l10n::tr!("、", ", "))
+        )
+    })
 }
 
 /// How `device` is reached now (its first link: a cable first), as the iOS daemon's `link_label` says it; an emulator
@@ -393,7 +424,7 @@ fn link_label(device: &Device) -> &'static str {
 }
 
 /// Why [`resolve_device`] found no device
-enum Unresolved {
+pub(crate) enum Unresolved {
     /// None connected is it: it may be selected ahead by its id ([`offline_id`])
     Missing(String),
     /// Several are
@@ -402,7 +433,7 @@ enum Unresolved {
 
 /// The device `query` names among `devices` (the iOS daemon's `resolve_device`, its words): its id (in any case), its
 /// whole name, else the one name holding it (in any case)
-fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Unresolved> {
+pub(crate) fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Unresolved> {
     let q = query.trim();
     let listed = || devices.iter().map(device_label).collect::<Vec<_>>().join(ictl_l10n::tr!("、", ", "));
     if devices.is_empty() {
@@ -436,7 +467,7 @@ fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Unresolv
 /// The device a query not connected names, when it is written as a device's id: `emulator:<AVD>`, or a serial (6 or
 /// more letters and digits, a digit among them). A name, or an adb serial (`emulator-5554`, an address), is none: it
 /// is looked for among the devices connected alone (as the iOS daemon selects ahead only a UDID)
-fn offline_id(query: &str) -> Option<DeviceId> {
+pub(crate) fn offline_id(query: &str) -> Option<DeviceId> {
     let id = DeviceId::parse(query)?;
     let ok = match &id {
         DeviceId::Emulator(avd) => avd.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),

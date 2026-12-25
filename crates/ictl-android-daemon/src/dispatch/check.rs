@@ -6,9 +6,9 @@ use ictl_protocol::{MAX_SCROLL_ROWS, MAX_SEARCH_SCROLLS, MAX_SEQUENCE_POINTS, MA
 
 use crate::core::{MAX_GESTURE_SECONDS, MAX_WAIT_MS};
 
-/// The operation's name (`op`) when Android has no counterpart for `req`: re-signing and setting up WDA, Wi-Fi
-/// pairing, Web Inspector, the device's own screen stream and live touch (the control
-/// page's picture is the agent's MJPEG, served by the connection before this: [`crate::mjpeg`], spec 5.13)
+/// The operation's name (`op`) when Android has no counterpart for `req`: re-signing and setting up WDA, Web
+/// Inspector, the device's own screen stream and live touch (the control page's picture is the agent's MJPEG, served
+/// by the connection before this: [`crate::mjpeg`], spec 5.13)
 pub(super) fn not_on_android(req: &Request) -> Option<String> {
     let ios_only = matches!(
         req,
@@ -19,8 +19,6 @@ pub(super) fn not_on_android(req: &Request) -> Option<String> {
             | Request::ScreenStream
             | Request::WebTargets
             | Request::WebEval { .. }
-            | Request::Wifi { .. }
-            | Request::WifiList
             | Request::Touch { .. }
     );
     ios_only.then(|| {

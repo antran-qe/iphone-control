@@ -61,7 +61,6 @@ impl WifiRecords {
     }
 
     /// Keep `record`: written whole to a temporary file beside it and renamed into place, so a reader never sees half
-    #[cfg_attr(not(test), allow(dead_code, reason = "written by `wifi on` and `wifi off`, a later task"))]
     pub(crate) fn save(&self, record: &WifiRecord) -> std::io::Result<()> {
         let id = DeviceId::parse(&record.id)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a device id"))?;
@@ -76,7 +75,6 @@ impl WifiRecords {
     }
 
     /// Forget the phone `id`: whether there was a record to remove
-    #[cfg_attr(not(test), allow(dead_code, reason = "written by `wifi on` and `wifi off`, a later task"))]
     pub(crate) fn remove(&self, id: &DeviceId) -> std::io::Result<bool> {
         match std::fs::remove_file(self.path(id)) {
             Ok(()) => Ok(true),
