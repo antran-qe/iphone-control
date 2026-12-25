@@ -30,6 +30,7 @@ fn config(dir: &Path) -> Config {
         agent_apks: (dir.join("server.apk"), dir.join("test.apk")),
         agent_source: ictl_android_daemon::config::ApkSource::DataDir,
         offline_alert: Duration::from_secs(600),
+        wifi_handoff: Duration::from_secs(30),
         notify: ictl_notify::NotifyConfig::default(),
         maintenance_dir: Some(dir.join("maintenance")),
         adb: ictl_android::adb::Adb::new(closed_port()),

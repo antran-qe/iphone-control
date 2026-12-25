@@ -302,6 +302,12 @@ impl Supervisor {
         *self = Self::default();
     }
 
+    /// An agent runs, or is being started, on `conn`: turning Wi-Fi back on there would end it
+    pub(crate) fn on(&self, conn: &Conn) -> bool {
+        self.running.as_ref().is_some_and(|a| a.conn == *conn)
+            || self.starting.as_ref().is_some_and(|s| s.conn == *conn)
+    }
+
     /// The supervisor's health checks of the agent running that failed in a row ([`AgentMachine::misses`])
     pub(crate) fn missed_checks(&self) -> u32 {
         self.machine.misses()
@@ -417,6 +423,10 @@ impl Daemon {
                 }
             }
         };
+        if health == Health::NotRunning && g.keeper.reenabling() {
+            // Wi-Fi is being turned back on: adbd restarts, the agent is started where the device is after that
+            return;
+        }
         let action = g.agent.machine.on_tick(Instant::now(), health);
         if action == AgentAction::Restart || g.agent.machine.lost() {
             tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", stopped_answering()));
@@ -427,7 +437,8 @@ impl Daemon {
         }
         match action {
             AgentAction::None => {}
-            AgentAction::Start | AgentAction::Restart => self.spawn_start(g, conn),
+            AgentAction::Start | AgentAction::Restart if !g.keeper.reenabling() => self.spawn_start(g, conn),
+            AgentAction::Start | AgentAction::Restart => {}
         }
         match health {
             Health::Ready => {

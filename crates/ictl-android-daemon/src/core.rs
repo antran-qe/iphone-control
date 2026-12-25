@@ -27,6 +27,7 @@ use crate::select::Apart;
 use crate::state::{self, Saved};
 use crate::supervise::{self, Conn, Launch, Supervisor};
 use crate::unlock::Unlock;
+use crate::wifi::Keeper;
 use crate::wifi::records::WifiRecords;
 use crate::{Config, registry};
 
@@ -125,6 +126,8 @@ pub(crate) struct Inner {
     pub(crate) apps: Installed,
     /// The alerts found and not yet told, and what was told ([`crate::notify`])
     pub(crate) alerts: Alerts,
+    /// What keeps the phones Wi-Fi control was turned on for within reach ([`crate::wifi::Keeper`])
+    pub(crate) keeper: Keeper,
 }
 
 pub struct Daemon {
@@ -223,6 +226,7 @@ impl Daemon {
                 secrets,
                 apps: Installed::default(),
                 alerts: Alerts::new(Instant::now()),
+                keeper: Keeper::default(),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
@@ -359,14 +363,19 @@ impl Daemon {
             }
         };
         // a network connection no one turned on here drives nothing: not picked, not in a state's reason
-        devices::admit_network(&mut found, &self.wifi.load_all());
+        let records = self.wifi.load_all();
+        devices::admit_network(&mut found, &records);
         let restricted = registry::restricted(&self.cfg);
         let fixed = self.cfg.device.is_some() || g.saved.selected.is_some();
-        let held = g.current.as_ref().map(|c| c.id.clone());
+        // a Wi-Fi phone controlled a moment ago is waited for a while before another device is taken (spec 7)
+        let recent = g.keeper.recent(Instant::now(), self.cfg.wifi_handoff, &records);
+        let held = g.current.as_ref().map(|c| c.id.clone()).or_else(|| recent.clone());
+        let wait_for = recent.filter(|id| found.device(id).is_none());
         let pinned = self.cfg.device.as_deref();
         let reservations = registry::reservations(&self.cfg);
         let reserved = |id: &DeviceId| reservations.as_ref().is_some_and(|s| s.reserved_by(&id.to_string()).is_some());
-        match devices::pick(&found.devices, pinned, g.saved.selected.as_deref(), held.as_ref(), restricted, &reserved) {
+        let selected = g.saved.selected.as_deref();
+        match devices::pick(&found.devices, pinned, selected, held.as_ref(), restricted, &reserved, wait_for.as_ref()) {
             Pick::Device(id) => self.control(g, &found, id, !fixed && !restricted).await,
             Pick::NeedsSelection => {
                 self.let_go(g);
@@ -388,6 +397,32 @@ impl Daemon {
             }
         }
         g.found = found;
+        let mine = self.keeps(g.saved.selected.clone(), restricted, &reserved);
+        self.keep_wifi(g, &records, &mine).await;
+    }
+
+    /// Whose remembered Wi-Fi phones this instance connects again (spec 5): the one it is pinned to and no other;
+    /// else, when another instance neither holds its lease nor has it reserved, the one `selected`, and any other
+    /// when the instance isn't `restricted` (the default instance beside named ones)
+    fn keeps<'a>(
+        &'a self,
+        selected: Option<String>,
+        restricted: bool,
+        reserved: &'a (dyn Fn(&DeviceId) -> bool + Sync),
+    ) -> impl Fn(&DeviceId) -> bool + Sync + 'a {
+        let pinned = self.cfg.device.as_deref().map(|p| DeviceId::parse(p.trim()));
+        let selected = selected.and_then(|s| DeviceId::parse(s.trim()));
+        move |id: &DeviceId| {
+            if let Some(pinned) = &pinned {
+                return pinned.as_ref() == Some(id);
+            }
+            let elsewhere = || {
+                lease::holder(&self.cfg.devices_dir(), id)
+                    .and_then(|h| h.instance_name().map(str::to_owned))
+                    .is_some_and(|n| n != self.cfg.instance_name())
+            };
+            (selected.as_ref() == Some(id) || !restricted) && !reserved(id) && !elsewhere()
+        }
     }
 
     /// Controls `id` (found), its lease taken if this instance doesn't hold it yet. `automatic` (nothing pinned or

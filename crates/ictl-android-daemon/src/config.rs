@@ -9,6 +9,8 @@ use ictl_protocol::{env, instance, maintenance};
 
 /// Upper bound for `OFFLINE_ALERT_MIN` (minutes), as the iOS daemon has it
 const MAX_OFFLINE_ALERT_MIN: u64 = 60 * 24 * 365;
+/// Upper bound for `ICTL_WIFI_HANDOFF_SECS`, as the iOS daemon has it
+const MAX_WIFI_HANDOFF_SECS: u64 = 86_400 * 365;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -40,6 +42,9 @@ pub struct Config {
     pub agent_source: ApkSource,
     /// How long the device may be offline before it is told (`OFFLINE_ALERT_MIN`)
     pub offline_alert: Duration,
+    /// How long the default instance waits for a Wi-Fi phone that went away before it takes another device
+    /// (`ICTL_WIFI_HANDOFF_SECS`, the iOS daemon's variable)
+    pub wifi_handoff: Duration,
     /// Where the alerts go (Telegram, Bark, Slack), read from the same variables as the iOS daemon's
     pub notify: ictl_notify::NotifyConfig,
     /// Where the maintenance lease is taken: `None` for the host's ([`maintenance::shared`]), a directory of its own
@@ -143,6 +148,12 @@ fn offline_alert(minutes: Option<String>) -> Duration {
     Duration::from_secs(minutes.min(MAX_OFFLINE_ALERT_MIN).saturating_mul(60))
 }
 
+/// `ICTL_WIFI_HANDOFF_SECS` as the iOS daemon reads it: 30 s unless a number is set, capped at a year
+fn wifi_handoff(secs: Option<String>) -> Duration {
+    let secs = secs.and_then(|v| v.parse().ok()).unwrap_or(30u64);
+    Duration::from_secs(secs.min(MAX_WIFI_HANDOFF_SECS))
+}
+
 impl Config {
     /// From the environment and the host's instance anchor, like the iOS daemon (`ictl-daemon`'s `Config::from_env`).
     /// The socket is a placeholder: the command line gives the real one. An anchor that can't be read is an error (the
@@ -176,6 +187,7 @@ impl Config {
             agent_apks,
             agent_source,
             offline_alert: offline_alert(env::get(env::OFFLINE_ALERT_MIN)),
+            wifi_handoff: wifi_handoff(env::get(env::WIFI_HANDOFF_SECS)),
             notify: ictl_notify::NotifyConfig::from_env(env::get),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::default(),
@@ -420,6 +432,7 @@ mod tests {
             agent_apks: data_agent_apks(Path::new("/r")),
             agent_source: ApkSource::DataDir,
             offline_alert: Duration::ZERO,
+            wifi_handoff: Duration::ZERO,
             notify: ictl_notify::NotifyConfig::default(),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::new(([127, 0, 0, 1], 9).into()),
@@ -459,6 +472,7 @@ mod tests {
             agent_apks: data_agent_apks(&root),
             agent_source: ApkSource::DataDir,
             offline_alert: Duration::ZERO,
+            wifi_handoff: Duration::ZERO,
             notify: ictl_notify::NotifyConfig::default(),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::new(([127, 0, 0, 1], 9).into()),
@@ -477,5 +491,14 @@ mod tests {
         assert_eq!(offline_alert(Some("x".into())), Duration::from_secs(600));
         assert_eq!(offline_alert(Some("0".into())), Duration::ZERO);
         assert_eq!(offline_alert(Some(u64::MAX.to_string())), Duration::from_secs(MAX_OFFLINE_ALERT_MIN * 60));
+    }
+
+    #[test]
+    fn wifi_handoff_defaults_to_thirty_seconds_as_on_ios() {
+        assert_eq!(wifi_handoff(None), Duration::from_secs(30));
+        assert_eq!(wifi_handoff(Some("x".into())), Duration::from_secs(30));
+        assert_eq!(wifi_handoff(Some("0".into())), Duration::ZERO);
+        assert_eq!(wifi_handoff(Some("5".into())), Duration::from_secs(5));
+        assert_eq!(wifi_handoff(Some(u64::MAX.to_string())), Duration::from_secs(MAX_WIFI_HANDOFF_SECS));
     }
 }

@@ -57,7 +57,12 @@ fn words_name_the_device_and_never_a_serial() {
 
 #[test]
 fn offline_says_which_device_the_agent_uses_now() {
-    let e = Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: Some("ictl-ci".into()) };
+    let e = Event::DeviceOffline {
+        minutes: 10,
+        name: Some("Pixel 8a".into()),
+        now_using: Some("ictl-ci".into()),
+        wifi: false,
+    };
     let (_, body) = e.title_body("x");
     assert!(body.contains("ictl-ci"), "{body}");
     let (title, body) = words(&e, Lang::En);
@@ -70,19 +75,44 @@ fn offline_says_which_device_the_agent_uses_now() {
 
 #[test]
 fn one_minute_offline_is_singular() {
-    let e = Event::DeviceOffline { minutes: 1, name: Some("Pixel".into()), now_using: None };
+    let e = Event::DeviceOffline { minutes: 1, name: Some("Pixel".into()), now_using: None, wifi: false };
     assert_eq!(words(&e, Lang::En).0, "Pixel offline for 1 minute");
     assert_eq!(words(&e, Lang::Zh).0, "Pixel 已离线 1 分钟");
 }
 
 #[test]
+fn offline_wifi_phone_says_to_plug_in_once() {
+    let plug_in = "If the phone restarted or changed networks, its Wi-Fi connection (adb tcpip) is gone: plug it in by USB once and the daemon turns Wi-Fi back on.";
+    let without = "Can't reach this phone: check the USB cable or wireless debugging, and whether it ran out of battery. The daemon waits for it to come back and recovers automatically once it is reconnected.";
+    let gone = |wifi| Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: None, wifi };
+    let (title, body) = words(&gone(true), Lang::En);
+    assert_eq!(title, "Pixel 8a offline for 10 minutes");
+    assert!(body.ends_with(plug_in), "{body}");
+    assert_eq!(body, format!("{without}\n{plug_in}"));
+    assert_eq!(words(&gone(false), Lang::En).1, without, "unchanged without Wi-Fi");
+    let (_, body) = words(&gone(true), Lang::Zh);
+    assert!(body.ends_with("用 USB 接一次，守护进程会重新打开 Wi-Fi。"), "{body}");
+    assert!(!words(&gone(false), Lang::Zh).1.contains("Wi-Fi 连接"));
+    // with another device controlled meanwhile, too
+    let other = Event::DeviceOffline {
+        minutes: 10,
+        name: Some("Pixel 8a".into()),
+        now_using: Some("ictl-ci".into()),
+        wifi: true,
+    };
+    assert!(words(&other, Lang::En).1.ends_with(plug_in));
+    // the sample notify-test sends stays the one without
+    assert!(Event::samples().iter().any(|e| matches!(e, Event::DeviceOffline { wifi: false, .. })));
+}
+
+#[test]
 fn offline_without_another_device_waits_and_with_none_ever_says_so() {
-    let waits = Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: None };
+    let waits = Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: None, wifi: false };
     let (_, body) = words(&waits, Lang::En);
     assert!(body.contains("waits for it to come back"), "{body}");
     let (_, body) = words(&waits, Lang::Zh);
     assert!(body.contains("等它回来"), "{body}");
-    let none = Event::DeviceOffline { minutes: 10, name: None, now_using: None };
+    let none = Event::DeviceOffline { minutes: 10, name: None, now_using: None, wifi: false };
     let (title, body) = words(&none, Lang::En);
     assert_eq!(title, "No Android device for 10 minutes");
     assert!(body.contains("No Android device has been found since the daemon started"), "{body}");

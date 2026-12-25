@@ -46,6 +46,7 @@ pub(crate) fn config(root: &Path) -> Config {
         agent_apks: (root.join("server.apk"), root.join("test.apk")),
         agent_source: crate::config::ApkSource::DataDir,
         offline_alert: Duration::ZERO,
+        wifi_handoff: Duration::ZERO,
         notify: ictl_notify::NotifyConfig::default(),
         maintenance_dir: Some(root.join("maintenance")),
         adb: ictl_android::adb::Adb::new(closed_port()),

@@ -7,7 +7,10 @@
 //! address connected and checked to be this phone, then remembered. Turning it off forgets it first, then closes the
 //! port when the phone can be reached, and never waits for a phone that can't.
 
+mod keeper;
 pub(crate) mod records;
+
+pub(crate) use keeper::Keeper;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,6 +81,8 @@ impl Daemon {
         // held across the whole change: nothing else starts on the phone meanwhile
         let _lease = self.wifi_lease(g, &id, &info, &label).await?;
         let usb = usb_target(g, &id)?;
+        // turned on by hand from here: a re-enable or a connection under way for it goes
+        g.keeper.forget(&id);
         let opened = enable_on(&self.cfg.adb, &usb, &id).await?;
         let addr = opened.address;
         let record = WifiRecord { id: id.to_string(), address: addr.clone(), enabled_at: unix_now() };
@@ -126,6 +131,7 @@ impl Daemon {
         let info = g.found.info(&id);
         let label = device_label(&info);
         let _lease = self.wifi_lease(g, &id, &info, &label).await?;
+        g.keeper.forget(&id);
         let record = self.wifi.get(&id);
         self.wifi.remove(&id).map_err(|e| {
             ictl_l10n::trf!(
@@ -339,36 +345,58 @@ pub(crate) struct Opened {
     pub(crate) fresh: bool,
 }
 
+/// Why [`enable_on`] failed, in words for people
+pub(crate) enum EnableError {
+    /// The phone has no Wi-Fi address: nothing was changed on it
+    NotOnWifi(String),
+    Failed(String),
+}
+
+impl From<EnableError> for String {
+    fn from(e: EnableError) -> Self {
+        match e {
+            EnableError::NotOnWifi(m) | EnableError::Failed(m) => m,
+        }
+    }
+}
+
 /// Turn adb over Wi-Fi on for the phone `id`, reached on the cable at `usb`: its Wi-Fi address read, adbd restarted on
 /// port 5555 unless it listens there already (then waited for on the cable again), the address connected and waited
 /// for, and checked to be this phone (another one there is disconnected). A step after the port was opened here that
 /// fails closes it again ([`close_port`]): never left open without saying so
-pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Result<Opened, String> {
-    let unread = |e: AdbError| ictl_l10n::trf!("经 USB 读手机失败：{e}", "Reading the phone over USB failed: {e}");
+pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Result<Opened, EnableError> {
+    let unread = |e: AdbError| {
+        EnableError::Failed(ictl_l10n::trf!("经 USB 读手机失败：{e}", "Reading the phone over USB failed: {e}"))
+    };
     // `ip` exits non-zero without a wlan0: no address either way
     let out = adb.shell(usb, IP_CMD, ADB_TIMEOUT).await.map_err(unread)?;
     let Some(ip) = parse_ipv4(&out.text()) else {
-        return Err(ictl_l10n::tr!(
-            "手机没连 Wi-Fi（wlan0 上没有地址）：连上 Wi-Fi 后重试",
-            "The phone isn't on Wi-Fi (no address on wlan0): connect it to a Wi-Fi network and try again"
-        )
-        .into());
+        return Err(EnableError::NotOnWifi(
+            ictl_l10n::tr!(
+                "手机没连 Wi-Fi（wlan0 上没有地址）：连上 Wi-Fi 后重试",
+                "The phone isn't on Wi-Fi (no address on wlan0): connect it to a Wi-Fi network and try again"
+            )
+            .into(),
+        ));
     };
     let address = address(ip);
     let port = within(ADB_TIMEOUT, adb.getprop(usb, TCP_PORT_PROP)).await.map_err(unread)?;
     let fresh = port.trim() != WIFI_PORT.to_string();
     if !fresh {
-        return connect_checked(adb, usb, id, &address, false).await.map(|()| Opened { address, fresh });
+        return connect_checked(adb, usb, id, &address, false)
+            .await
+            .map(|()| Opened { address, fresh })
+            .map_err(EnableError::Failed);
     }
     adb.tcpip(usb, WIFI_PORT).await.map_err(|e| {
-        ictl_l10n::trf!(
+        EnableError::Failed(ictl_l10n::trf!(
             "没能让手机在 {WIFI_PORT} 端口上接受 adb：{e}",
             "Couldn't have the phone accept adb on port {WIFI_PORT}: {e}"
-        )
+        ))
     })?;
     match connect_checked(adb, usb, id, &address, true).await {
         Ok(()) => Ok(Opened { address, fresh }),
-        Err(e) => Err(close_port(adb, usb, e).await),
+        Err(e) => Err(EnableError::Failed(close_port(adb, usb, e).await)),
     }
 }
 
