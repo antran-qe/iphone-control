@@ -27,6 +27,9 @@ const BACKOFF: [Duration; 4] =
 const RESTART_WINDOW: Duration = Duration::from_secs(15);
 /// How often a phone found off Wi-Fi is looked at again, while no task is open
 const OFF_WIFI_RETRY: Duration = Duration::from_secs(60);
+/// The longest a background `connect` may take: adb's own runs up to about 10 s and finishes in the server whatever the
+/// client does, so a shorter bound would only call failed what then connects
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// How connecting to a remembered address went
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,8 +38,8 @@ pub(crate) enum ConnectOutcome {
     Ok,
     /// Nothing usable answered
     Failed,
-    /// Another phone answers there (the address was given to it): disconnected, left alone until the phone remembered
-    /// is plugged in
+    /// Another phone answers there (the address was given to it): disconnected, left alone until Wi-Fi is turned back
+    /// on for the phone remembered ([`Watch::stopped_until_reenabled`])
     OtherPhone,
 }
 
@@ -51,8 +54,10 @@ struct Watch {
     tried: Option<Instant>,
     /// Connections that failed in a row
     failures: usize,
-    /// Another phone answered at the address: not connected again until this one is seen on the cable
-    stopped_until_usb: bool,
+    /// Another phone answered at the address: not connected again until Wi-Fi is turned back on for this one (plugged
+    /// in, [`Keeper::reached`]) or by hand (`wifi on`, [`Keeper::forget`]). Being on the cable alone says nothing of
+    /// the address: a phone found off Wi-Fi there, or not the one controlled, isn't connected to it either
+    stopped_until_reenabled: bool,
     /// The last connection didn't reach this phone
     last_connect_failed: bool,
 }
@@ -130,7 +135,7 @@ fn listed(found: &Found, address: &str) -> bool {
 
 impl Keeper {
     /// The addresses to connect at `now`: each record whose phone is this instance's to keep (`mine`), adb doesn't
-    /// list, isn't left alone until it is plugged in, is not being connected or turned back on now (nor about to be:
+    /// list, isn't left alone since another phone answered there, is not being connected or turned back on now (nor about to be:
     /// the phone controlled, just plugged in, [`Self::awaits_reenable`]), and whose wait since the last failure is
     /// over. Each one returned counts as tried at `now`
     pub(crate) fn due(
@@ -150,13 +155,11 @@ impl Keeper {
                 // another address (turned back on elsewhere): what was known of the old one goes
                 *w = Watch::new(&record.address);
             }
-            if w.stopped_until_usb && on_usb(found, &id) {
-                w.stopped_until_usb = false;
-            }
             let busy = held
                 || self.connecting.iter().any(|(a, _)| a == &record.address)
                 || self.reenabling.as_ref().is_some_and(|r| r.id == id);
-            if busy || w.stopped_until_usb || w.next.is_some_and(|at| now < at) || listed(found, &record.address) {
+            if busy || w.stopped_until_reenabled || w.next.is_some_and(|at| now < at) || listed(found, &record.address)
+            {
                 continue;
             }
             if !mine(&id) {
@@ -188,11 +191,11 @@ impl Keeper {
                     tracing::warn!(
                         "{}",
                         ictl_l10n::log_trf!(
-                            "{addr} 上是另一台手机，不是 {id}：已断开，{id} 下次插上 USB 之前不再连这个地址",
-                            "Another phone answers at {addr}, not {id}: disconnected, and not connected again until {id} is plugged in by USB"
+                            "{addr} 上是另一台手机，不是 {id}：已断开，在 {id} 插上 USB 重新打开 Wi-Fi 之前不再连这个地址",
+                            "Another phone answers at {addr}, not {id}: disconnected, and not connected again until {id} is plugged in by USB and Wi-Fi is turned back on for it"
                         )
                     );
-                    w.stopped_until_usb = true;
+                    w.stopped_until_reenabled = true;
                 } else if w.failures == 0 {
                     tracing::info!(
                         "{}",
@@ -207,6 +210,36 @@ impl Keeper {
                 w.last_connect_failed = true;
             }
         }
+    }
+
+    /// Wi-Fi was turned back on for `id`: its address reaches it, connected from here on without waiting
+    fn reached(&mut self, id: &DeviceId) {
+        if let Some(w) = self.watches.get_mut(&id.to_string()) {
+            (w.failures, w.next, w.last_connect_failed, w.stopped_until_reenabled) = (0, None, false, false);
+        }
+    }
+
+    /// adb lists `addr`, remembered for a phone of this instance's (`mine`), as another phone's (adb connects a lost
+    /// address again by itself, to whoever has it now): whether it is to be disconnected now, as [`ConnectOutcome::OtherPhone`].
+    /// Not when the record's phone is already left alone, or a connection or disconnection to `addr` is under way
+    pub(crate) fn taken(&self, addr: &str, records: &[WifiRecord], mine: &dyn Fn(&DeviceId) -> bool) -> bool {
+        let Some(id) = records.iter().find(|r| r.address == addr).and_then(|r| DeviceId::parse(&r.id)) else {
+            return false;
+        };
+        let stopped = self.watches.get(&id.to_string()).is_some_and(|w| w.address == addr && w.stopped_until_reenabled);
+        !stopped && !self.connecting.iter().any(|(a, _)| a == addr) && mine(&id)
+    }
+
+    /// Stops the connections under way to `addr`: Wi-Fi is being turned back on there, and a reconnection waiting for it
+    /// to be listed would disconnect the new link when adbd's restart outlasts its wait
+    fn stop_connecting(&mut self, addr: &str) {
+        self.connecting.retain(|(a, task)| {
+            let gone = a == addr;
+            if gone {
+                task.abort();
+            }
+            !gone
+        });
     }
 
     /// The plug-ins at `now`: each remembered phone `found` on its cable is in the plug-in it was in when it was last
@@ -303,13 +336,7 @@ impl Keeper {
     /// for it is stopped
     pub(crate) fn forget(&mut self, id: &DeviceId) {
         if let Some(w) = self.watches.remove(&id.to_string()) {
-            self.connecting.retain(|(a, task)| {
-                let gone = a == &w.address;
-                if gone {
-                    task.abort();
-                }
-                !gone
-            });
+            self.stop_connecting(&w.address);
         }
         if self.reenabling.as_ref().is_some_and(|r| &r.id == id) {
             let r = self.reenabling.take().expect("a re-enable");
@@ -353,6 +380,12 @@ impl Keeper {
         }
     }
 
+    /// For tests: whether a connection to `addr` is under way
+    #[cfg(test)]
+    pub(crate) fn connecting_to(&self, addr: &str) -> bool {
+        self.connecting.iter().any(|(a, t)| a == addr && !t.is_finished())
+    }
+
     /// For tests: whether nothing is under way
     #[cfg(test)]
     pub(crate) fn idle(&self) -> bool {
@@ -363,12 +396,14 @@ impl Keeper {
 
 impl Daemon {
     /// The round's Wi-Fi upkeep, after the device to control was found: the connections and the re-enable that ended
-    /// are taken, the addresses due are connected in the background, and the device controlled, on its cable, has
-    /// Wi-Fi turned back on when [`Keeper::should_reenable`] says so
+    /// are taken, a remembered address adb lists as another phone's (`taken`, [`crate::devices::admit_network`]) is
+    /// disconnected in the background, the addresses due are connected in the background, and the device controlled,
+    /// on its cable, has Wi-Fi turned back on when [`Keeper::should_reenable`] says so
     pub(crate) async fn keep_wifi(
         &self,
         g: &mut Inner,
         records: &[WifiRecord],
+        taken: &[String],
         mine: &(dyn Fn(&DeviceId) -> bool + Sync),
     ) {
         let now = Instant::now();
@@ -390,6 +425,20 @@ impl Daemon {
             if g.agent.on(&Conn::of(c)) {
                 g.keeper.agent_ran(&c.id);
             }
+        }
+        for addr in taken {
+            if !g.keeper.taken(addr, records, mine) {
+                continue;
+            }
+            let (adb, wake, at) = (self.cfg.adb.clone(), self.wake.clone(), addr.clone());
+            let task = tokio::spawn(async move {
+                if let Err(e) = within(ADB_TIMEOUT, adb.disconnect(&at)).await {
+                    tracing::info!("disconnecting {at} failed: {e}");
+                }
+                wake.notify_one();
+                ConnectOutcome::OtherPhone
+            });
+            g.keeper.connecting.push((addr.clone(), task));
         }
         for addr in g.keeper.due(now, records, &g.found, mine) {
             let Some(id) = records.iter().find(|r| r.address == addr).and_then(|r| DeviceId::parse(&r.id)) else {
@@ -420,6 +469,7 @@ impl Daemon {
         }
         let held_back = g.keeper.awaits_reenable(&c.id, &g.found);
         g.keeper.tried_reenable(&c.id);
+        g.keeper.stop_connecting(&record.address);
         let usb = AdbTarget::new(usb_serial.clone(), *usb_transport);
         let (adb, wake, id) = (self.cfg.adb.clone(), self.wake.clone(), c.id.clone());
         let (records, record) = (WifiRecords::new(self.cfg.wifi_dir()), record.clone());
@@ -440,9 +490,7 @@ impl Daemon {
         let label = ictl_l10n::in_own_lang(|| device_label(&g.found.info(id)));
         let addr = match outcome {
             Ok(addr) => {
-                if let Some(w) = g.keeper.watches.get_mut(&id.to_string()) {
-                    (w.failures, w.next, w.last_connect_failed) = (0, None, false);
-                }
+                g.keeper.reached(id);
                 tracing::info!(
                     "{}",
                     ictl_l10n::log_trf!("已重新打开 {label} 的 Wi-Fi 控制", "Re-enabled Wi-Fi for {label}")
@@ -482,7 +530,7 @@ impl Daemon {
 /// wait `wifi on` has), its `ro.serialno`. Another phone there is disconnected; so is an address that never becomes
 /// usable
 async fn reconnect(adb: &Adb, addr: &str, id: &DeviceId) -> ConnectOutcome {
-    if within(ADB_TIMEOUT, adb.connect(addr)).await.is_err() {
+    if within(RECONNECT_TIMEOUT, adb.connect(addr)).await.is_err() {
         return ConnectOutcome::Failed;
     }
     let usable = wait_listed(adb, |l| {
@@ -591,7 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn other_phone_stops_reconnecting_until_usb() {
+    fn other_phone_stops_reconnecting_until_reenabled() {
         let mut k = Keeper::default();
         let records = [record(PHONE, WIFI)];
         let t0 = Instant::now();
@@ -599,9 +647,62 @@ mod tests {
         k.connected(WIFI, ConnectOutcome::OtherPhone);
         let late = t0 + Duration::from_secs(24 * 3600);
         assert!(k.due(late, &records, &Found::default(), &all).is_empty());
-        // another phone on the cable doesn't count
+        // on a cable, this phone or another, without Wi-Fi turned back on: still left alone
         assert!(k.due(late, &records, &on_cable(OTHER), &all).is_empty());
-        assert_eq!(k.due(late, &records, &on_cable(PHONE), &all), [WIFI]);
+        assert!(k.due(late, &records, &on_cable(PHONE), &all).is_empty());
+        // turned back on (at the same address): connected again when it is missing
+        k.reached(&id(PHONE));
+        assert_eq!(k.due(late, &records, &Found::default(), &all), [WIFI]);
+    }
+
+    /// Another phone took the address; this one is plugged in while controlled, and turning Wi-Fi back on finds it off
+    /// Wi-Fi: the old address isn't connected, round after round, on the cable or off it
+    #[test]
+    fn other_phone_then_plugged_in_off_wifi_never_connects_the_old_address() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let records = [record(PHONE, WIFI)];
+        let phone = id(PHONE);
+        let mut k = Keeper::default();
+        assert_eq!(k.due(t0, &records, &Found::default(), &all), [WIFI]);
+        k.connected(WIFI, ConnectOutcome::OtherPhone);
+        k.plugged(t0 + s(1), &records, &on_cable(PHONE), Some(&phone));
+        assert!(k.due(t0 + s(1), &records, &on_cable(PHONE), &all).is_empty());
+        assert!(k.should_reenable(t0 + s(1), &phone, false, false));
+        k.tried_reenable(&phone);
+        k.found_off_wifi(&phone, t0 + s(2));
+        k.agent_ran(&phone);
+        for n in 1..20 {
+            let at = t0 + s(60 * n);
+            k.plugged(at, &records, &on_cable(PHONE), Some(&phone));
+            assert!(k.due(at, &records, &on_cable(PHONE), &all).is_empty(), "round {n}");
+        }
+        // unplugged, a new plug-in later, not controlled: still not
+        k.plugged(t0 + s(2000), &records, &on_cable(PHONE), None);
+        assert!(k.due(t0 + s(2000), &records, &on_cable(PHONE), &all).is_empty());
+        assert!(k.due(t0 + s(2100), &records, &Found::default(), &all).is_empty());
+    }
+
+    #[tokio::test]
+    async fn taken_and_stop_connecting() {
+        let records = [record(PHONE, WIFI)];
+        let mut k = Keeper::default();
+        assert!(k.taken(WIFI, &records, &all));
+        assert!(!k.taken(WIFI, &records, &|_: &DeviceId| false), "not this instance's");
+        assert!(!k.taken(OTHER_WIFI, &records, &all), "not remembered");
+        // a reconnection under way: not taken meanwhile, and stopped when Wi-Fi is turned back on there
+        let task = tokio::spawn(std::future::pending::<ConnectOutcome>());
+        let stopped = task.abort_handle();
+        k.connecting.push((WIFI.into(), task));
+        assert!(!k.taken(WIFI, &records, &all));
+        k.stop_connecting(WIFI);
+        assert!(k.connecting.is_empty());
+        tokio::task::yield_now().await;
+        assert!(stopped.is_finished(), "aborted");
+        // left alone already: not again
+        k.due(Instant::now(), &records, &Found::default(), &all);
+        k.connected(WIFI, ConnectOutcome::OtherPhone);
+        assert!(!k.taken(WIFI, &records, &all));
     }
 
     /// The keeper with [`PHONE`] controlled and plugged in at `t0`, after a connection to [`WIFI`] failed

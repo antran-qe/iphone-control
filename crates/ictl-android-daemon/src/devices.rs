@@ -89,6 +89,9 @@ pub struct Found {
     /// The network connections `admit_network` dropped, by serial, for `devices` to mention. Never in `warnings`
     /// or a state's reason, so no alert carries an address
     pub ignored_wifi: Vec<String>,
+    /// The network connections whose device couldn't be read, each with its warning: in `warnings` once
+    /// `admit_network` admits it, else dropped with it
+    pub unread_network: Vec<(String, String)>,
 }
 
 impl Found {
@@ -153,9 +156,19 @@ pub(crate) async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Du
     }
     // what is no longer connected is forgotten
     *cache = fresh;
+    // whether a network connection whose device can't be read is warned of is `admit_network`'s to say
+    let (unread, usable): (Vec<_>, Vec<_>) =
+        usable.into_iter().partition(|(e, id)| id.is_err() && is_network_serial(&e.serial));
+    let unread_network = unread
+        .into_iter()
+        .flat_map(|(e, id)| {
+            let serial = e.serial.clone();
+            identity::group(vec![(e, id)]).1.into_iter().map(move |w| (serial.clone(), w))
+        })
+        .collect();
     let (devices, warnings) = identity::group(usable);
     props.retain(|id, _| devices.iter().any(|d| &d.id == id));
-    Ok(Found { devices, props, unusable, warnings, ignored_wifi: Vec::new() })
+    Ok(Found { devices, props, unusable, warnings, ignored_wifi: Vec::new(), unread_network })
 }
 
 fn prop(props: &BTreeMap<String, String>, key: &str) -> String {
@@ -229,19 +242,27 @@ pub fn wire_links(device: &Device) -> Vec<Link> {
 
 /// Keep of what adb lists on the network only what was turned on here: a phone's `ip:port` endpoint counts when a
 /// record names that phone and that address (a phone left in `tcpip` mode, or connected by hand, doesn't). Paired
-/// wireless debugging services (`_adb-tls-`) are the user's own doing and stay. A phone left with no endpoint is
-/// gone; emulators are never touched. What adb lists on the network that can't be used (offline, not authorized)
-/// counts only when a record names its address: a stale connection no one turned on drives no state, reason or
-/// alert. What is dropped is in [`Found::ignored_wifi`]
-pub(crate) fn admit_network(found: &mut Found, records: &[WifiRecord]) {
+/// wireless debugging services (`_adb-tls-`) are the user's own doing and stay, and so does a loopback address
+/// (`127.0.0.0/8`, `[::1]`, `localhost`: WSA, Genymotion, redroid, which no cable can turn on). A phone left with no
+/// endpoint is gone; emulators are never touched. What adb lists on the network that can't be used (offline, not
+/// authorized), or whose device can't be read ([`Found::unread_network`]), counts only when a record names its
+/// address: a stale connection no one turned on drives no state, reason, warning or alert. What is dropped is in
+/// [`Found::ignored_wifi`]. Returns the remembered addresses adb lists as another phone's than the record's (the
+/// address given to another phone): dropped too, for the keeper to disconnect
+pub(crate) fn admit_network(found: &mut Found, records: &[WifiRecord]) -> Vec<String> {
     let mut ignored = Vec::new();
+    let mut taken = Vec::new();
+    let unmanaged = |serial: &str| !is_network_serial(serial) || is_loopback(serial);
     for device in &mut found.devices {
         let DeviceId::Real(_) = device.id else { continue };
         let id = device.id.to_string();
         device.endpoints.retain(|e| {
-            let admitted = !is_network_serial(&e.serial) || records.iter().any(|r| r.id == id && r.address == e.serial);
+            let admitted = unmanaged(&e.serial) || records.iter().any(|r| r.id == id && r.address == e.serial);
             if !admitted {
                 ignored.push(e.serial.clone());
+                if records.iter().any(|r| r.address == e.serial) {
+                    taken.push(e.serial.clone());
+                }
             }
             admitted
         });
@@ -253,13 +274,28 @@ pub(crate) fn admit_network(found: &mut Found, records: &[WifiRecord]) {
     }
     // whose it is can't be read on an endpoint that can't be used: the address alone says it was turned on
     found.unusable.retain(|e| {
-        let admitted = !is_network_serial(&e.serial) || records.iter().any(|r| r.address == e.serial);
+        let admitted = unmanaged(&e.serial) || records.iter().any(|r| r.address == e.serial);
         if !admitted {
             ignored.push(e.serial.clone());
         }
         admitted
     });
+    for (serial, warning) in std::mem::take(&mut found.unread_network) {
+        if unmanaged(&serial) || records.iter().any(|r| r.address == serial) {
+            found.warnings.push(warning);
+        } else if !ignored.contains(&serial) {
+            ignored.push(serial);
+        }
+    }
     found.ignored_wifi.extend(ignored);
+    taken
+}
+
+/// Whether the network serial `serial` (`host:port`) is on this computer: `127.0.0.0/8`, `[::1]` or `localhost`
+fn is_loopback(serial: &str) -> bool {
+    let Some((host, _)) = serial.rsplit_once(':') else { return false };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The endpoint the agent runs on: `keep` (serial and adb's transport id) while that connection is still listed, so
@@ -691,6 +727,70 @@ mod tests {
         assert_eq!(found.warnings.len(), 1);
         assert!(found.warnings[0].contains("emulator-5554"), "{:?}", found.warnings);
         adb.finish().await;
+    }
+
+    /// A network connection whose device can't be read names its address in the warning: kept only when a record
+    /// names that address, else dropped silently as any network connection no one turned on (never in a state's reason)
+    #[tokio::test]
+    async fn an_unreadable_network_endpoint_without_a_record_warns_of_nothing() {
+        let adb = FakeAdb::start(vec![
+            FakeEndpoint::device("192.0.2.11:5555", 1).props_fail(),
+            FakeEndpoint::device("192.0.2.10:5555", 2).props_fail(),
+            FakeEndpoint::device("0B0B0B0B0B0B", 3).on_usb().props_fail(),
+        ])
+        .await;
+        let mut found = discover(&adb.adb(), &mut PropsCache::new()).await.unwrap();
+        assert_eq!(found.warnings.len(), 1, "the cable's alone before admission: {:?}", found.warnings);
+        admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
+        assert!(found.warnings.iter().all(|w| !w.contains("192.0.2.11")), "{:?}", found.warnings);
+        assert!(
+            found.warnings.iter().any(|w| w.contains("192.0.2.10:5555")),
+            "the one turned on: {:?}",
+            found.warnings
+        );
+        assert!(found.warnings.iter().any(|w| w.contains("0B0B0B0B0B0B")), "{:?}", found.warnings);
+        assert_eq!(found.ignored_wifi, ["192.0.2.11:5555"]);
+        assert!(found.unread_network.is_empty());
+        adb.finish().await;
+    }
+
+    /// WSA, Genymotion, redroid: reached at a loopback address no cable can turn on, and used as before
+    #[test]
+    fn loopback_network_endpoints_stay_without_a_record() {
+        let loopbacks = ["127.0.0.1:5555", "127.0.0.2:58526", "[::1]:5555", "localhost:5555", "LOCALHOST:5037"];
+        let devices = loopbacks.iter().map(|&s| real(&format!("{s}-device"), &[(s, false)])).collect();
+        let mut found = found_of(devices);
+        found.unusable = vec![Endpoint {
+            serial: "127.0.0.1:5556".into(),
+            state: EndpointState::Offline,
+            transport_id: Some(9),
+            model: None,
+            usb: false,
+        }];
+        admit_network(&mut found, &[]);
+        assert_eq!(found.devices.len(), loopbacks.len());
+        assert_eq!(found.unusable.len(), 1);
+        assert!(found.ignored_wifi.is_empty(), "{:?}", found.ignored_wifi);
+        // a LAN address next to them is still dropped
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[("127.0.0.1:5555", false), WIFI])]);
+        admit_network(&mut found, &[]);
+        assert_eq!(serials(&found.devices[0]), ["127.0.0.1:5555"]);
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+    }
+
+    /// A remembered address that adb lists as another phone's (the address given to it) is dropped, and said taken
+    #[test]
+    fn a_remembered_address_on_another_phone_is_taken() {
+        let mut found = found_of(vec![real("0B0B0B0B0B0B", &[("0B0B0B0B0B0B", true), WIFI])]);
+        let taken = admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        assert_eq!(taken, ["192.0.2.10:5555"]);
+        assert_eq!(serials(&found.devices[0]), ["0B0B0B0B0B0B"]);
+        // on the phone the record names: admitted, not taken; an address nobody remembers: dropped, not taken
+        let mut found =
+            found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI]), real("0B0B0B0B0B0B", &[("192.0.2.11:5555", false)])]);
+        assert!(admit_network(&mut found, &[record("192.0.2.10:5555")]).is_empty());
+        assert_eq!(found.ignored_wifi, ["192.0.2.11:5555"]);
     }
 
     #[tokio::test]

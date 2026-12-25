@@ -1148,6 +1148,83 @@ async fn plugging_in_after_another_phone_took_the_address_reenables_at_the_new_o
     adb.finish().await;
 }
 
+/// Another phone took the address; the phone is plugged in off Wi-Fi: Wi-Fi isn't turned back on, and the old address
+/// isn't connected again however long it waits
+#[tokio::test]
+async fn plugging_in_off_wifi_after_another_phone_took_the_address_leaves_it_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let (launch, _) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round_settled(&d).await;
+    let dropped = [format!("host:connect:{WIFI}"), format!("host:disconnect:{WIFI}")];
+    assert_eq!(adb.hosts(), dropped);
+    adb.set(vec![plugged_in(1, "")]);
+    for _ in 0..4 {
+        d.inner.lock().await.keeper.hurry();
+        round_settled(&d).await;
+    }
+    assert!(adb.shells().iter().any(|c| c == ictl_android::wifi::IP_CMD), "looked at: {:?}", adb.shells());
+    assert!(adb.services().is_empty(), "{:?}", adb.services());
+    assert_eq!(adb.hosts(), dropped, "the old address left alone");
+    adb.finish().await;
+}
+
+/// adb lists the remembered address as another phone's (it connected a lost address again by itself, and the address
+/// is that phone's now): disconnected in the background and left alone from then on
+#[tokio::test]
+async fn a_remembered_address_adb_lists_as_another_phone_is_disconnected_and_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_wifi("0F0F0F0F0F0F", WIFI, 1)]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
+    round_settled(&d).await;
+    let dropped = [format!("host:disconnect:{WIFI}")];
+    assert_eq!(adb.hosts(), dropped, "not connected first");
+    assert_eq!(d.snapshot().device, None, "the other phone isn't controlled");
+    for _ in 0..3 {
+        d.inner.lock().await.keeper.hurry();
+        round_settled(&d).await;
+    }
+    assert_eq!(adb.hosts(), dropped, "left alone");
+    adb.finish().await;
+}
+
+/// A reconnection to the address waits for it to be usable when the phone is plugged in and Wi-Fi is turned back on:
+/// it is stopped, so its wait running out during adbd's restart doesn't disconnect the new link
+#[tokio::test]
+async fn a_reenable_stops_a_reconnection_to_the_same_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    // connected, never usable: the reconnection waits up to 10 s
+    adb.on_connect(WIFI, Ok(FakeEndpoint::offline(WIFI)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let (launch, _) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round(&d).await;
+    for _ in 0..500 {
+        if !adb.hosts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(d.inner.lock().await.keeper.connecting_to(WIFI), "the reconnection waits");
+    adb.set(vec![plugged_in(1, ON_WIFI), FakeEndpoint::offline(WIFI)]);
+    round(&d).await;
+    let g = d.inner.lock().await;
+    assert!(g.keeper.reenabling_for(&id(PHONE)), "turning Wi-Fi back on");
+    assert!(!g.keeper.connecting_to(WIFI), "the reconnection stopped");
+    drop(g);
+    drop(d);
+    adb.finish().await;
+}
+
 /// An AI task is open and the agent started on the cable in this plug-in, then its start failed: Wi-Fi isn't turned
 /// back on (it would restart the agent mid-task); once no task is open, it is
 #[tokio::test]

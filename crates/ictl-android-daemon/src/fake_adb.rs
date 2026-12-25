@@ -66,6 +66,11 @@ impl FakeEndpoint {
         Self { state: "unauthorized".into(), transport: None, usb: true, ..Self::device(serial, 0) }
     }
 
+    /// A connection adb keeps but can't use now (a network address whose phone doesn't answer)
+    pub(crate) fn offline(serial: &str) -> Self {
+        Self { state: "offline".into(), transport: None, ..Self::device(serial, 0) }
+    }
+
     /// Listed on a cable (`usb:` in the list)
     pub(crate) fn on_usb(mut self) -> Self {
         self.usb = true;

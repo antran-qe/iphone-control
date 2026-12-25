@@ -364,7 +364,7 @@ impl Daemon {
         };
         // a network connection no one turned on here drives nothing: not picked, not in a state's reason
         let records = self.wifi.load_all();
-        devices::admit_network(&mut found, &records);
+        let taken = devices::admit_network(&mut found, &records);
         let restricted = registry::restricted(&self.cfg);
         let fixed = self.cfg.device.is_some() || g.saved.selected.is_some();
         // a Wi-Fi phone controlled a moment ago is waited for a while before another device is taken (spec 7)
@@ -398,7 +398,7 @@ impl Daemon {
         }
         g.found = found;
         let mine = self.keeps(g.saved.selected.clone(), restricted, &reserved);
-        self.keep_wifi(g, &records, &mine).await;
+        self.keep_wifi(g, &records, &taken, &mine).await;
     }
 
     /// Whose remembered Wi-Fi phones this instance connects again (spec 5): the one it is pinned to and no other;
