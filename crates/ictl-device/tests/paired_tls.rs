@@ -41,6 +41,8 @@ fn acceptor(
     presented: CertificateDer<'static>,
     signing_key: &KeyPair,
 ) -> TlsAcceptor {
+    // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml
+    #[allow(deprecated)]
     let provider = Arc::new(ring::default_provider());
     let key =
         provider.key_provider.load_private_key(PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into()).unwrap();
@@ -291,7 +293,9 @@ async fn network_provider_dials_the_listed_address_and_blocks_after_bad_identity
     assert!(failed.identity_failed());
     use tokio::io::AsyncReadExt;
     let eof = tokio::time::timeout(std::time::Duration::from_secs(2), sibling_peer.read(&mut [0])).await.unwrap();
-    assert_eq!(eof.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    // Windows reports the same close as a reset
+    let closed = if cfg!(windows) { std::io::ErrorKind::ConnectionReset } else { std::io::ErrorKind::UnexpectedEof };
+    assert_eq!(eof.unwrap_err().kind(), closed);
     assert!(matches!(provider.connect(port).await, Err(IdeviceError::DeviceIdentityVerification)));
 }
 

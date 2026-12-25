@@ -9,20 +9,24 @@ use tokio::process::Command;
 
 #[tokio::test]
 async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
-    if option_env!("ICTL_UPDATE_PUBLISHER").is_some_and(|s| !s.is_empty()) || unsafe { libc::geteuid() } == 0 {
+    if option_env!("ICTL_UPDATE_PUBLISHER").is_some_and(|s| !s.is_empty()) || ictl_fs::unixfs::geteuid() == 0 {
         return Ok(());
     }
-    let temp = tempfile::tempdir_in("/tmp")?;
+    let temp = tempfile::tempdir_in(ictl_fs::tmp_root())?;
     let dir = temp.path();
     let cli = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_iphone-control"));
         cmd.env_clear()
             .env("HOME", dir)
+            .env("USERPROFILE", dir)
             .env("XDG_RUNTIME_DIR", dir)
             .env("PATH", "/usr/bin:/bin")
             .env("ICTL_SOCKET", dir.join("daemon.sock"))
             .env("USBMUXD_SOCKET_ADDRESS", dir.join("absent-usbmuxd.sock"))
             .kill_on_drop(true);
+        // Windows opens no socket without it
+        #[cfg(windows)]
+        cmd.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         cmd
     };
     let result = cli().args(["update", "check", "--json"]).output().await?;
@@ -45,6 +49,8 @@ async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
     let line = tokio::time::timeout(Duration::from_secs(10), messages.next_line()).await??.context("viewer exited")?;
     let from = line.find("http://127.0.0.1:").context("viewer URL")?;
     let origin = line[from..].split_once("/ ").context("viewer port")?.0;
+    // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let unauthenticated = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?;
     assert_eq!(unauthenticated.get(format!("{origin}/api/updates")).send().await?.status(), 401);
@@ -75,6 +81,7 @@ async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
 
 /// `iphone-control status | head -1`: the reader is gone before the command writes. It ends quietly on SIGPIPE
 /// like other command-line tools instead of panicking (exit 101 and a panic message on stderr)
+#[cfg(unix)]
 #[test]
 fn a_closed_stdout_ends_printing_commands_quietly() -> Result<()> {
     use std::os::unix::process::ExitStatusExt;

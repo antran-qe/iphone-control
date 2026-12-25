@@ -878,7 +878,7 @@ async def main() -> int:
     for n, flag in OPT_IN.items():
         if n in names and not getattr(a, flag[2:]):
             ap.error(f"`{n}` needs {flag}: see --help")
-    cmd = shlex.split(os.environ.get("MCP_CMD", "iphone-control mcp"))
+    cmd = dev.split_command(os.environ.get("MCP_CMD", "iphone-control mcp"))
     params = StdioServerParameters(command=cmd[0], args=cmd[1:], env=dict(os.environ))
     t0 = time.time()
     async with connect(params) as session:

@@ -26,8 +26,66 @@ use crate::{AxError, Result};
 const HOST_API_VERSION: u64 = 7;
 /// The cached-tree client type Xcode uses
 const CLIENT_TYPE: i64 = 2;
-/// One request's answer takes 5–60 ms over USB
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default per-request reply timeout: idle reads take 5–60 ms over USB, while a busy foreground app (such as a
+/// Debug build during cold launch) can stall main-thread AX IPC for 2–4 s. Overridable per session via
+/// [`Session::with_request_timeout`] (`IPHONE_CONTROL_AX_TIMEOUT_MS`).
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// A single keyboard key's labels read by [`Session::keyboard_keys_within`]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyboardKey {
+    pub label: String,
+    pub user_input_labels: Vec<String>,
+}
+
+/// The on-screen keyboard's `space` and return/submit keys, read from the tail of the frontmost app's children
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyboardKeys {
+    pub space: Option<KeyboardKey>,
+    pub submit: Option<KeyboardKey>,
+}
+
+/// How many trailing children of the app (or a keyboard container) [`Session::keyboard_keys_within`] inspects
+const KEYBOARD_TAIL: usize = 16;
+
+fn is_return_key_id(id: &str) -> bool {
+    matches!(
+        id,
+        "Search"
+            | "Return"
+            | "Go"
+            | "Send"
+            | "Done"
+            | "Next"
+            | "Join"
+            | "Route"
+            | "Continue"
+            | "Google"
+            | "Yahoo"
+            | "EmergencyCall"
+    )
+}
+
+fn extract_keyboard_keys(els: &[Element]) -> KeyboardKeys {
+    let Some(space_idx) = els.iter().position(|e| crate::node::kind(e) == "Key" && e.identifier == "space") else {
+        return KeyboardKeys::default();
+    };
+    let space = KeyboardKey {
+        label: els[space_idx].label.clone(),
+        user_input_labels: els[space_idx].user_input_labels.clone(),
+    };
+    let after = &els[space_idx + 1..];
+    let submit_el =
+        after.iter().find(|e| crate::node::kind(e) == "Key" && is_return_key_id(&e.identifier)).or_else(|| {
+            after
+                .iter()
+                .rev()
+                .find(|e| crate::node::kind(e) == "Key" && (!e.identifier.is_empty() || e.label.chars().count() > 1))
+        });
+    let submit =
+        submit_el.map(|e| KeyboardKey { label: e.label.clone(), user_input_labels: e.user_input_labels.clone() });
+    KeyboardKeys { space: Some(space), submit }
+}
 
 /// Request types: the cases of `-[AXPTranslator processTranslatorRequest:]`
 pub mod request {
@@ -235,6 +293,7 @@ pub struct Session<S> {
     /// type abandons it and forces a clean reconnect.
     stale_request_types: Mutex<HashSet<i64>>,
     requests: tokio::sync::Mutex<()>,
+    request_timeout: Duration,
     next_id: AtomicU32,
     reader: tokio::task::JoinHandle<()>,
     #[cfg(test)]
@@ -455,6 +514,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             abandoned: AtomicBool::new(false),
             stale_request_types: Mutex::default(),
             requests: tokio::sync::Mutex::new(()),
+            request_timeout: REQUEST_TIMEOUT,
             next_id: AtomicU32::new(4),
             reader,
             #[cfg(test)]
@@ -599,6 +659,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok((rx, flight))
     }
 
+    /// Sets the per-request reply timeout for this session (defaults to [`REQUEST_TIMEOUT`]).
+    /// A zero duration is ignored so requests always get a non-zero wait.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.request_timeout = timeout;
+        }
+        self
+    }
+
+    /// Configured per-request reply timeout for this session.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow() || self.abandoned.load(Ordering::SeqCst)
     }
@@ -653,15 +727,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         }
     }
 
-    /// One request, answered within `REQUEST_TIMEOUT`. An answer to another request (one that came too late
-    /// for it) is passed over
+    /// One request, answered within this session's [`Self::request_timeout`]. An answer to another request (one that
+    /// came too late for it) is passed over
     pub async fn request(
         &self,
         request_type: i64,
         object: Option<ObjectRef>,
         params: &[(&str, Param)],
     ) -> Result<Response> {
-        self.request_within(request_type, object, params, REQUEST_TIMEOUT).await
+        self.request_within(request_type, object, params, self.request_timeout).await
     }
 
     /// Like [`Self::request`], bounding lock acquisition, socket send, and reply wait to a single `budget`.
@@ -770,20 +844,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         Ok(r)
     }
 
-    /// The frontmost application's element, bounded to `budget.min(REQUEST_TIMEOUT)`.
+    /// The frontmost application's element, bounded to `budget.min(self.request_timeout())`.
     pub async fn frontmost_app_within(&self, budget: Duration) -> Result<ObjectRef> {
-        let r = self.request_within(request::FRONTMOST_APP, None, &[], budget.min(REQUEST_TIMEOUT)).await?;
+        let r = self.request_within(request::FRONTMOST_APP, None, &[], budget.min(self.request_timeout)).await?;
         tree::object_ref(&r.result).ok_or_else(|| AxError::Protocol("no frontmost app".into()))
     }
 
-    /// The application element of process `pid` (in front or not), bounded to `budget.min(REQUEST_TIMEOUT)`.
+    /// The application element of process `pid` (in front or not), bounded to `budget.min(self.request_timeout())`.
     pub async fn app_object_within(&self, pid: i64, budget: Duration) -> Result<ObjectRef> {
         let r = self
             .request_matching_within(
                 request::APP_OBJECT,
                 None,
                 &[("pid", Param::Int(pid))],
-                budget.min(REQUEST_TIMEOUT),
+                budget.min(self.request_timeout),
                 // Sessions with a prior timed-out `APP_OBJECT` are already abandoned by `request_matching_within`, so
                 // an untainted session safely accepts explicit empty/error answers while still skipping stray objects
                 // belonging to another PID.
@@ -823,7 +897,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         if let Some(d) = display {
             params.push(("displayId", Param::Int(d)));
         }
-        match self.request_within(request::HIT_TEST, None, &params, budget.min(REQUEST_TIMEOUT)).await {
+        match self.request_within(request::HIT_TEST, None, &params, budget.min(self.request_timeout)).await {
             Ok(r) => Ok(tree::object_ref(&r.result)),
             Err(AxError::Protocol(why)) => {
                 tracing::debug!("remoteAXService: no element at ({x}, {y}): {why}");
@@ -831,6 +905,178 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// One element's requested attributes in a single round-trip, without walking its children.
+    /// Returns `Ok(None)` when the element is gone or could not be read.
+    pub async fn element_attrs_within(
+        &self,
+        object: ObjectRef,
+        attrs: &[i64],
+        budget: Duration,
+    ) -> Result<Option<Element>> {
+        let (mut elements, _) = self.walk_report_attrs(object, 1, budget, 0, attrs).await?;
+        Ok((!elements.is_empty()).then(|| elements.swap_remove(0)))
+    }
+
+    /// Reads a small batch of elements' `attrs` in one pipelined write/receive cycle, preserving order for those that
+    /// answered without error.
+    async fn fetch_batch_within(
+        &self,
+        objects: &[ObjectRef],
+        attrs: &[i64],
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<(Element, Vec<ObjectRef>)>> {
+        if objects.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        let _one = match tokio::time::timeout_at(deadline, self.requests.lock()).await {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(AxError::Timeout(self.timeout_detail(
+                    TimeoutOp::Attributes,
+                    TimeoutPhase::Lock,
+                    Instant::now(),
+                    Duration::ZERO,
+                    0,
+                )));
+            }
+        };
+        if self.is_closed() {
+            return Err(AxError::Closed);
+        }
+        if self.stale_request_types.lock().unwrap_or_else(|p| p.into_inner()).contains(&request::ATTRIBUTES) {
+            self.abandon();
+            return Err(AxError::Closed);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AxError::Timeout(self.timeout_detail(
+                TimeoutOp::Attributes,
+                TimeoutPhase::Budget,
+                Instant::now(),
+                Duration::ZERO,
+                0,
+            )));
+        }
+        let (mut rx, flight) = self.start()?;
+        let mut closed = self.closed.clone();
+        let params = [("attributes", Param::Ints(attrs.to_vec()))];
+        let mut pending: PendingMap<usize> = PendingMap::new();
+        let mut write_buf = Vec::new();
+        let mut slots: Vec<Option<(Element, Vec<ObjectRef>)>> = vec![None; objects.len()];
+        let mut seen = HashSet::new();
+        for (idx, &o) in objects.iter().enumerate() {
+            if !seen.insert((o.pid, o.id)) {
+                continue;
+            }
+            let req = archive::encode_request(request::ATTRIBUTES, 0, Some(o), &params, CLIENT_TYPE);
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            dtx::push_host_data_invocation(&mut write_buf, id, &archive::encode_data(&req));
+            pending.insert(o, idx);
+        }
+        if pending.is_empty() {
+            flight.done();
+            return Ok(Vec::new());
+        }
+        let write_started = Instant::now();
+        let now = tokio::time::Instant::now();
+        let write_wait = WRITE_TIMEOUT + Duration::from_millis(5) * pending.len() as u32;
+        let write_deadline = (now + write_wait).min(deadline);
+        let write_budget = write_deadline.saturating_duration_since(now);
+        match tokio::time::timeout_at(write_deadline, async { send(&mut *self.writer.lock().await, &write_buf).await })
+            .await
+        {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(write_stalled(self.timeout_detail(
+                    TimeoutOp::Attributes,
+                    TimeoutPhase::Write,
+                    write_started,
+                    write_budget,
+                    0,
+                )));
+            }
+        }
+        let recv_started = Instant::now();
+        let recv_wait = self.request_timeout + Duration::from_millis(20) * pending.len() as u32;
+        let recv_deadline = (tokio::time::Instant::now() + recv_wait).min(deadline);
+        let mut skipped = 0usize;
+        while !pending.is_empty() {
+            let r = tokio::select! {
+                r = tokio::time::timeout_at(recv_deadline, rx.recv()) => match r {
+                    Ok(Some(r)) => r,
+                    Ok(None) => return Err(AxError::Closed),
+                    Err(_) => {
+                        return Err(AxError::Timeout(self.timeout_detail(
+                            TimeoutOp::Attributes,
+                            TimeoutPhase::Reply,
+                            recv_started,
+                            recv_wait,
+                            skipped,
+                        )));
+                    }
+                },
+                _ = closed.wait_for(|c| *c) => return Err(AxError::Closed),
+            };
+            if r.request_type != request::ATTRIBUTES {
+                skipped += 1;
+                continue;
+            }
+            let Some(entry) = pending.take(r.object) else {
+                skipped += 1;
+                continue;
+            };
+            if r.error == 0 {
+                slots[entry.meta] = Some(tree::element(Some(entry.object), &r.result, None, 1));
+            }
+        }
+        flight.done();
+        Ok(slots.into_iter().flatten().collect())
+    }
+
+    /// Reads the on-screen keyboard's `space` and return/submit keys without walking the whole screen (2–3 round
+    /// trips: `app`'s children list, then a pipelined batch on its trailing children, plus one fallback
+    /// container step when the keyboard lives inside a `Keyboard` / `REMOTE_HOST` child).
+    pub async fn keyboard_keys_within(&self, app: ObjectRef, budget: Duration) -> Result<KeyboardKeys> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let root_attrs = [attr::CHILDREN as i64, attr::NAVIGATION_ORDER as i64];
+        let root_batch = self.fetch_batch_within(&[app], &root_attrs, deadline).await?;
+        let Some((_, kids)) = root_batch.into_iter().next() else {
+            return Ok(KeyboardKeys::default());
+        };
+        if kids.is_empty() {
+            return Ok(KeyboardKeys::default());
+        }
+        let start = kids.len().saturating_sub(KEYBOARD_TAIL);
+        let tail = self.fetch_batch_within(&kids[start..], &attr::KEYBOARD_KEY, deadline).await?;
+        let els: Vec<Element> = tail.iter().map(|(e, _)| e.clone()).collect();
+        let found = extract_keyboard_keys(&els);
+        if found.space.is_some() {
+            return Ok(found);
+        }
+        // Keyboard hosted inside a `Keyboard` (`xc_type == 19`) or `REMOTE_HOST` container at the tail of `app`
+        for (e, sub_kids) in tail.into_iter().rev() {
+            if sub_kids.is_empty() {
+                continue;
+            }
+            let maybe_kb = crate::node::kind(&e) == "Keyboard"
+                || e.traits & tree::trait_bit::REMOTE_HOST != 0
+                || sub_kids.len() >= 8;
+            if !maybe_kb {
+                continue;
+            }
+            let sub_start = sub_kids.len().saturating_sub(KEYBOARD_TAIL);
+            let sub = self.fetch_batch_within(&sub_kids[sub_start..], &attr::KEYBOARD_KEY, deadline).await?;
+            let sub_els: Vec<Element> = sub.into_iter().map(|(el, _)| el).collect();
+            let sub_found = extract_keyboard_keys(&sub_els);
+            if sub_found.space.is_some() {
+                return Ok(sub_found);
+            }
+        }
+        Ok(KeyboardKeys::default())
     }
 
     /// `root` and the elements under it, depth first in reading order, each with [`attr::WALK`]: at most `limit` of
@@ -970,7 +1216,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     break;
                 }
                 let recv_started = Instant::now();
-                let recv_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * pending.len() as u32;
+                let recv_wait = self.request_timeout + Duration::from_millis(20) * pending.len() as u32;
                 let per_batch_deadline = now + recv_wait;
                 let recv_deadline = per_batch_deadline.min(deadline);
                 let first = tokio::select! {
@@ -1094,7 +1340,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                     if wrote {
                         let mut fresh = HashMap::new();
                         let recheck_started = Instant::now();
-                        let recheck_wait = REQUEST_TIMEOUT + Duration::from_millis(20) * count;
+                        let recheck_wait = self.request_timeout + Duration::from_millis(20) * count;
                         let per_batch_deadline = tokio::time::Instant::now() + recheck_wait;
                         let recv_deadline = per_batch_deadline.min(deadline);
                         let mut recheck_skipped = 0usize;
@@ -1893,6 +2139,37 @@ mod tests {
             other => panic!("expected AxError::Protocol, got {other:?}"),
         }
         server.abort();
+    }
+
+    #[test]
+    fn extract_keyboard_keys_finds_space_and_submit_across_layouts() {
+        let key = |id: &str, label: &str, uils: &[&str]| Element {
+            xc_type: 20,
+            identifier: id.into(),
+            label: label.into(),
+            user_input_labels: uils.iter().map(|s| (*s).to_owned()).collect(),
+            ..Default::default()
+        };
+        // Safari URL bar has `.` between `space` and `Go`, followed by non-Key buttons
+        let els = vec![
+            key("emoji", "表情符号", &["表情符号"]),
+            key("space", "空格键", &["space"]),
+            key("", ".", &["."]),
+            key("Go", "前往", &["前往"]),
+            Element { xc_type: 9, identifier: "dictation".into(), label: "听写".into(), ..Default::default() },
+        ];
+        let kb = extract_keyboard_keys(&els);
+        assert_eq!(kb.space, Some(KeyboardKey { label: "空格键".into(), user_input_labels: vec!["space".into()] }));
+        assert_eq!(kb.submit, Some(KeyboardKey { label: "前往".into(), user_input_labels: vec!["前往".into()] }));
+
+        // Pinyin marked state: space label switches to 选定, Search switches to 确认
+        let marked = vec![key("space", "选定", &["空格键"]), key("Search", "确认", &["确认"])];
+        let kb = extract_keyboard_keys(&marked);
+        assert_eq!(kb.space.as_ref().map(|k| k.label.as_str()), Some("选定"));
+        assert_eq!(kb.submit.as_ref().map(|k| k.label.as_str()), Some("确认"));
+
+        // No space key
+        assert_eq!(extract_keyboard_keys(&[key("Search", "搜索", &[])]), KeyboardKeys::default());
     }
 
     #[tokio::test]
@@ -2959,5 +3236,48 @@ mod tests {
             assert!(s.is_closed(), "{label}: session must report is_closed() after rejecting malformed frame");
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn with_request_timeout_controls_single_requests_and_walk_batch_reply() {
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(4));
+
+        // 1. Custom timeout governs `frontmost_app_within` even when caller passes a larger budget,
+        //    and `Duration::ZERO` is ignored.
+        let (_keep, rx) = tokio::sync::oneshot::channel();
+        let custom = Duration::from_millis(120);
+        let s = phone(rx).await.with_request_timeout(custom).with_request_timeout(Duration::ZERO);
+        assert_eq!(s.request_timeout(), custom);
+
+        let t0 = Instant::now();
+        let err = s.frontmost_app_within(Duration::from_secs(5)).await.unwrap_err();
+        let elapsed = t0.elapsed();
+        match err {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::FrontmostApp);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert_eq!(d.budget, custom);
+            }
+            other => panic!("expected FrontmostApp reply timeout, got {other:?}"),
+        }
+        assert!(elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(1), "{elapsed:?}");
+
+        // 2. Custom timeout also governs `walk_report` per-batch reply timeout (reporting Attributes Timeout,
+        //    not empty WalkCutoff::Timeout, when walk budget exceeds custom timeout).
+        let obj = ObjectRef { pid: 10, id: 1, is_app: true };
+        let (_keep2, rx2) = tokio::sync::oneshot::channel();
+        let s2 = phone(rx2).await.with_request_timeout(custom);
+        let t1 = Instant::now();
+        let err2 = s2.walk_report(obj, 400, Duration::from_secs(2), 0).await.unwrap_err();
+        let elapsed2 = t1.elapsed();
+        match err2 {
+            AxError::Timeout(d) => {
+                assert_eq!(d.op, TimeoutOp::Attributes);
+                assert_eq!(d.phase, TimeoutPhase::Reply);
+                assert_eq!(d.budget, custom + Duration::from_millis(20));
+            }
+            other => panic!("expected Attributes reply timeout, got {other:?}"),
+        }
+        assert!(elapsed2 >= Duration::from_millis(120) && elapsed2 < Duration::from_secs(1), "{elapsed2:?}");
     }
 }

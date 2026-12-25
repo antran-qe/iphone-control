@@ -24,6 +24,7 @@
 
 mod procs;
 mod scope;
+mod sensitive;
 mod store;
 mod task;
 #[cfg(test)]
@@ -40,6 +41,9 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use ictl_protocol::{Request, Response, TaskEvent, TaskInfo, TouchPhase};
 
 pub use scope::{Check, Target, scope_check};
+pub use sensitive::{
+    SensitiveKind, SensitiveMatch, classify_sensitive_text, is_ignored_element_kind, is_keyboard_or_input_kind,
+};
 use store::{
     HeaderRead, MAX_LOG_BYTES, MAX_LOG_EVENTS, PendingLine, RestoreResult, TaskWriter, first_started,
     quarantine_corrupt, restore,
@@ -655,6 +659,13 @@ impl Tasks {
                 return Err(refuse(ictl_l10n::tr!(
                     "Wi-Fi 授权由用户在主机上管理",
                     "The user manages Wi-Fi access on the host"
+                )));
+            }
+            // a batch with Cmd-H or Return in it could leave the task's apps or confirm something halfway, unchecked
+            if matches!(req, Request::Keys { .. }) {
+                return Err(refuse(ictl_l10n::tr!(
+                    "实时按键只用于用户自己的键盘，任务里请用输入文字的工具",
+                    "Live key presses are for the user's own keyboard; a task types text with the typing tool"
                 )));
             }
             let mut waited = false;

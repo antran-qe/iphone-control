@@ -550,9 +550,9 @@ dependencies = [
 
 [[package]]
 name = "chrono"
-version = "0.4.45"
+version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
  "iana-time-zone",
  "js-sys",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-android"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "base64 0.23.1",
  "ictl-behavior",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-android-daemon"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1661,7 +1661,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-ax"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "ictl-ui",
  "idevice",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-behavior"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "ictl-imaging",
  "ictl-l10n",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-daemon"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-device"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "base64 0.23.1",
  "ictl-ax",
@@ -1745,18 +1745,19 @@ dependencies = [
 
 [[package]]
 name = "ictl-fs"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "libc",
  "tempfile",
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ictl-imaging"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "ictl-l10n",
  "ictl-types",
@@ -1767,14 +1768,14 @@ dependencies = [
 
 [[package]]
 name = "ictl-l10n"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "ictl-mcp"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "futures-core",
@@ -1790,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-notify"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "ictl-fs",
  "ictl-l10n",
@@ -1808,7 +1809,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-protocol"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "ictl-fs",
  "ictl-l10n",
@@ -1816,15 +1817,17 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ictl-sign"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "apple-codesign",
  "chrono",
@@ -1851,8 +1854,9 @@ dependencies = [
 
 [[package]]
 name = "ictl-tasks"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
+ "ictl-fs",
  "ictl-l10n",
  "ictl-protocol",
  "libc",
@@ -1863,11 +1867,12 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ictl-types"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1875,7 +1880,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-ui"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "ictl-l10n",
  "ictl-types",
@@ -1886,7 +1891,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-unlock"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "ictl-fs",
  "ictl-l10n",
@@ -1900,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-update"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1923,11 +1928,12 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ictl-video"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "ictl-fs",
@@ -1944,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-viewer"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1962,6 +1968,7 @@ dependencies = [
  "ictl-protocol",
  "ictl-update",
  "ictl-video",
+ "if-addrs",
  "libc",
  "rcgen",
  "ring",
@@ -1969,16 +1976,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "ictl-wda"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "base64 0.23.1",
  "ictl-device",
@@ -1997,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "ictl-webinspector"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "idevice",
  "plist",
@@ -2214,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "iphone-control"
-version = "0.5.1"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2244,6 +2253,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2478,9 +2488,9 @@ dependencies = [
 
 [[package]]
 name = "mdns-sd"
-version = "0.22.1"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce8fbcff05ecc0559801370d5813fb22a1ea673631c8198b6d9eee45216303d1"
+checksum = "62552fe208f2f580a1912a735a1db6e8ae1b92e1336e66b414985024f9688e66"
 dependencies = [
  "fastrand",
  "flume",
@@ -3571,9 +3581,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.13.0"
+version = "3.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3649431065fbd379791432dfdf5568c27223f07b1ee12f3f911242c8766f2fe7"
+checksum = "1bc956cc52c2f4e749a22e0f8f88749ced0622a9743ea897dedc1ecf182c5036"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3609,9 +3619,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp-macros"
-version = "3.13.0"
+version = "3.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03d22c4a0b99627a9517664b6d23ca9f641cc0c1aa25a3a48d100056592874fb"
+checksum = "2db4246be2b9c4c8bfd529716053cdd6de80d682c3b0a9bd5624d74022d05d7b"
 dependencies = [
  "darling",
  "proc-macro2",
@@ -3680,9 +3690,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.47"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ac0e747c10d93d873fd4c50b26ef47ad92d1bfb48f6922003bb514070f6e88c"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -4285,9 +4295,9 @@ checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
 
 [[package]]
 name = "tar"
-version = "0.4.46"
+version = "0.4.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
 dependencies = [
  "filetime",
  "libc",
@@ -4413,9 +4423,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
@@ -4552,9 +4562,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",
@@ -4563,13 +4573,13 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -4595,9 +4605,9 @@ dependencies = [
 
 [[package]]
 name = "tracing-subscriber"
-version = "0.3.23"
+version = "0.3.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+checksum = "9e98ad6ef3fc67ef03a0d0907ced80cb96de58862a9bcca4cb7b97405178c213"
 dependencies = [
  "matchers",
  "nu-ansi-term",

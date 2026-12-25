@@ -576,14 +576,13 @@ impl Drop for WorkDir {
 }
 
 fn restrict_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    ictl_fs::restrict_dir(dir)
 }
 
 /// 账号目录下的子目录 0700、文件 0600（里面有会话令牌和开发私钥）
 fn restrict_tree(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use ictl_fs::unixfs::PermissionsExt;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let ft = entry.file_type()?;
@@ -650,6 +649,7 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn account_tree_is_locked_down() {
         use std::os::unix::fs::PermissionsExt;
@@ -948,9 +948,15 @@ mod tests {
         let _ = stream.shutdown().await;
     }
 
+    fn install_ring_provider() {
+        // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
     #[tokio::test]
     async fn anisette_v3_transient_client_info_glitch_recovers_via_retry() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
         write_provisioned_anisette_state(&dir);
@@ -998,7 +1004,7 @@ mod tests {
 
     #[tokio::test]
     async fn anisette_v3_get_headers_errors_and_timeouts_return_transient_without_panicking() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         // Scenario A & B: /v3/get_headers returns 503 HTML, then a non--45061 GetHeadersError JSON.
         // Upstream omnisette panicked on both (remote_anisette_v3.rs L266 & L521); verify both become SignError::Transient.
@@ -1088,7 +1094,7 @@ mod tests {
         use std::time::SystemTime;
         use tokio::sync::Mutex;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         // Grab an unused local port and drop the listener so connection attempts fail immediately without internet.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1173,7 +1179,7 @@ mod tests {
         use std::time::SystemTime;
         use tokio::sync::Mutex;
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         let mut bad_headers = HashMap::new();
         bad_headers.insert("X-Bad\r\nHeader".into(), "value".into());
@@ -1228,7 +1234,7 @@ mod tests {
         use std::time::SystemTime;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_ring_provider();
 
         // 1. `parse_response` with a valid plist missing `"Response"` returns `Error::Parse`.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1280,5 +1286,29 @@ mod tests {
         assert_eq!(acct.get_pet(), None);
         assert_eq!(acct.get_name(), ("Ada".into(), String::new()));
         assert!(matches!(acct.get_app_token("com.apple.gs.xcode.auth").await, Err(plume_core::Error::Parse)));
+    }
+
+    // iphone-control #432 / claration/Impactor#305: Apple's SRP endpoint answers 503 when the OS token is spelled
+    // "macOS", and old Mac OS X 10.x identities are refused at the 2FA endpoints. Remote anisette servers still
+    // return those identities, so a refused one is replaced with one consistent current Mac client-info + UA pair.
+    #[test]
+    fn anisette_identity_uses_accepted_mac_os_x_spelling() {
+        let modern_macos = "<Mac15,7> <macOS;27.0;26A5378j> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let (info, ua) = omnisette::adi_proxy::normalize_remote_identity(modern_macos);
+        assert_eq!(info, omnisette::adi_proxy::CURRENT_MAC_CLIENT_INFO);
+        assert_eq!(ua.as_deref(), Some(omnisette::adi_proxy::CURRENT_MAC_USER_AGENT));
+        assert!(info.contains("<Mac OS X;"), "replacement must use the accepted spelling");
+
+        // An old Mac OS X 10.x identity passes SRP but is refused at the 2FA endpoints: swap the whole identity.
+        let legacy = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        let (info, ua) = omnisette::adi_proxy::normalize_remote_identity(legacy);
+        assert_eq!(info, omnisette::adi_proxy::CURRENT_MAC_CLIENT_INFO);
+        assert_eq!(ua.as_deref(), Some(omnisette::adi_proxy::CURRENT_MAC_USER_AGENT));
+
+        // A current "Mac OS X" (major >= 11) identity and malformed strings pass through untouched.
+        let ok = "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        assert_eq!(omnisette::adi_proxy::normalize_remote_identity(ok), (ok.to_owned(), None));
+        assert_eq!(omnisette::adi_proxy::normalize_remote_identity("garbage").0, "garbage");
+        assert!(omnisette::adi_proxy::LOOKUP_CLIENT_INFO.contains("<Mac OS X;"));
     }
 }

@@ -159,6 +159,8 @@ pub(crate) struct PerDevice {
     apps_refresh_cooldown: AppsRefreshCooldown,
     /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
     pub web_pids: PidCache<bool>,
+    /// 原生控制（`IPHONE_CONTROL_TYPE_KEYS`）：本设备按键输入读回不符的累计次数；到 3 次改回全部粘贴，切设备或重连时清零
+    pub key_misses: u32,
 }
 
 impl PerDevice {
@@ -265,7 +267,9 @@ impl AxRestartCooldown {
             None => true,
             Some(t) if now.saturating_duration_since(t) >= cooldown => true,
             Some(_) => match kind {
-                ictl_device::AxStuckKind::Unanswered => self.answered_since_restart,
+                ictl_device::AxStuckKind::Unanswered | ictl_device::AxStuckKind::HandshakeUnanswered => {
+                    self.answered_since_restart
+                }
                 ictl_device::AxStuckKind::EmptyTree => false,
             },
         };
@@ -471,9 +475,13 @@ pub(crate) struct SessionCaches {
     /// outlives the actions that follow: a tap by text whose target is in it, and checks out alone and on top, goes by
     /// it instead of reading the screen (`known_target`). Forgotten when another app is launched or a URL opened
     pub read: Option<LastRead>,
+    /// Native control with `IPHONE_CONTROL_TYPE_KEYS`: the text field the last tap by text was on, or the last
+    /// typing went into, and when. Typing that follows asks that field alone whether it is being edited (waiting for it
+    /// a moment after a tap) instead of reading the screen. Forgotten with any other action
+    pub typing_into: Option<(Instant, ictl_ax::ObjectRef)>,
 }
 
-/// A read of the app in front ([`SessionCaches::read`]): its tree, and its elements with the references to ask them
+/// A read of the app in front ([`SessionCaches::read`], also kept for `IPHONE_CONTROL_TYPE_KEYS`): its tree, and its elements with the references to ask them
 /// again by, from the same read
 pub(crate) struct LastRead {
     pub at: Instant,
@@ -634,10 +642,17 @@ impl Daemon {
         ictl_device::list_endpoints_with(discovery.as_ref()).await
     }
 
+    /// Configured `IPHONE_CONTROL_DISPLAY` selection for tunnels opened by this daemon.
+    pub(crate) fn display_wish(&self) -> ictl_device::display::DisplayWish {
+        ictl_device::display::DisplayWish::parse(self.cfg.display.as_deref())
+    }
+
     /// Creates a [`Device`] handle for `ep`, carrying any cached Wi-Fi pairing record from this daemon's discovery.
     pub(crate) fn device_from_endpoint(&self, ep: &Endpoint) -> Device {
         let discovery = self.discovery();
         Device::from_endpoint_with(ep, discovery.as_ref())
+            .with_display_wish(self.display_wish())
+            .with_ax_request_timeout(self.cfg.ax_request_timeout)
     }
 
     /// Whether an action was done in the last `within`, or one waits for the device lock: slow background requests
@@ -1301,7 +1316,9 @@ impl Daemon {
         }
         if g.session.tunnel.is_none() {
             // boxed: the tunnel's handshake is a large future (about 35 KB), and nearly every tool may open one
-            g.session.tunnel = Some(Box::pin(device.open_tunnel()).await?);
+            let mut t = Box::pin(device.open_tunnel()).await?;
+            t.set_display_wish(self.display_wish());
+            g.session.tunnel = Some(t);
         }
         Ok(g.session.tunnel.as_mut().expect("刚建好"))
     }

@@ -26,7 +26,6 @@ ictl-wda = { workspace = true, optional = true }
 clap = { workspace = true, features = ["string"] }
 clap_complete.workspace = true
 console.workspace = true
-termion.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 rustls.workspace = true
@@ -39,6 +38,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+ictl-fs = { workspace = true, features = ["test-hooks"] }
 ictl-viewer = { workspace = true, features = ["test-hooks"] }
 tempfile.workspace = true
 
@@ -77,3 +77,9 @@ assets = [
   ["../../target/android-agent/uiautomator2-server-test.apk", "usr/share/iphone-control/android-agent/test.apk", "644"],
   ["../../target/android-agent/uiautomator2-server-LICENSE", "usr/share/iphone-control/android-agent/LICENSE", "644"],
 ]
+
+[target.'cfg(unix)'.dependencies]
+termion.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }

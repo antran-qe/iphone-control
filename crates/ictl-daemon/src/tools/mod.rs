@@ -8,7 +8,7 @@ mod native;
 mod observe;
 mod scroll;
 
-pub(crate) use input::{Stroke, TapTarget};
+pub(crate) use input::{Stroke, TapResult, TapTarget};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +30,6 @@ use crate::notify::Event;
 use crate::protocol::{Delivery, FailureStage};
 use crate::protocol::{ElementData, StatusData};
 use crate::protocol::{Response, TouchPhase};
-pub(crate) use native::AX_WAIT;
 use observe::*;
 pub(crate) use observe::{Repeats, Seen};
 
@@ -62,8 +61,81 @@ const HOME_SETTLE: Duration = Duration::from_secs(2);
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
+/// Fingerprint binding a user's one-time confirmation to the exact sensitive action and target resolved before
+/// releasing the device lock (prevents TOCTOU drift between approval and execution).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SensitiveApproval {
+    pub fingerprint: String,
+}
+
+/// A confirmation request produced right before executing a sensitive action inside an AI task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SensitiveAsk {
+    pub action: String,
+    pub detail: String,
+    pub approval: SensitiveApproval,
+}
+
+/// Maximum age for a cached element tree (`g.cache.elements`) to be trusted by the sensitive-action guard.
+/// `g.cache.read` is intentionally NEVER trusted for security gating.
+pub(crate) const SENSITIVE_CACHE_MAX_AGE: Duration = Duration::from_secs(5);
+
+pub(crate) fn classify_ui_element(e: &elements::Element) -> Option<ictl_tasks::SensitiveMatch> {
+    let kind = Some(e.kind.as_str());
+    ictl_tasks::classify_sensitive_text(kind, &e.label)
+        .or_else(|| ictl_tasks::classify_sensitive_text(kind, &e.name))
+        .or_else(|| ictl_tasks::classify_sensitive_text(kind, &e.value))
+}
+
+/// Classifies the interactive element hit at `(x, y)` on `tree`.
+/// If the topmost hit is a keyboard key or editable text input, ONLY that element is classified (so `"Delete"` never
+/// triggers and underlying buttons are not falsely blamed). Otherwise, walks outward through non-occluded enclosing
+/// elements so inner labels like `StaticText "¥99"` still catch an enclosing `Button "极速支付"`.
+pub(crate) fn classify_point_on_tree(tree: &Tree, x: f64, y: f64) -> Option<ictl_tasks::SensitiveMatch> {
+    let hits = elements::elements_at(tree, x, y);
+    let first = *hits.first()?;
+    if ictl_tasks::is_keyboard_or_input_kind(Some(&first.kind)) {
+        return classify_ui_element(first);
+    }
+    hits.into_iter().find_map(classify_ui_element)
+}
+
+pub(crate) fn build_sensitive_ask(
+    matched: &ictl_tasks::SensitiveMatch,
+    gesture_desc: &str,
+    fingerprint: String,
+) -> SensitiveAsk {
+    let (action, detail) = matched.prompt(gesture_desc);
+    SensitiveAsk { action, detail, approval: SensitiveApproval { fingerprint } }
+}
+
+pub(crate) fn unverified_sensitive_ask(gesture_desc: &str, reason: &str) -> SensitiveAsk {
+    let action = ictl_l10n::trf!("无法确认敏感操作：{gesture_desc}", "Cannot verify sensitive target: {gesture_desc}");
+    let detail = ictl_l10n::trf!(
+        "未能读取当前界面以确认是否命中高风险按钮（{reason}）；需要你确认后再执行",
+        "Could not read the current screen to check for high-risk buttons ({reason}); confirm before continuing"
+    );
+    SensitiveAsk { action, detail, approval: SensitiveApproval { fingerprint: format!("unverified:{gesture_desc}") } }
+}
+
+pub(crate) fn tap_element_sensitive_ask(
+    tree: &Tree,
+    e: &elements::Element,
+    x: f64,
+    y: f64,
+    target_desc: &str,
+) -> Option<SensitiveAsk> {
+    let matched = classify_ui_element(e).or_else(|| {
+        if ictl_tasks::is_keyboard_or_input_kind(Some(&e.kind)) { None } else { classify_point_on_tree(tree, x, y) }
+    })?;
+    let gesture = ictl_l10n::trf!("按名称点击「{target_desc}」", "tapping \"{target_desc}\"");
+    let fp =
+        format!("tap_el:{:?}:{}:{}:{}:{},{}", matched.kind, matched.matched, e.kind, e.label, e.center.0, e.center.1);
+    Some(build_sensitive_ask(&matched, &gesture, fp))
+}
+
 /// Converts a protocol [`crate::protocol::ElementSelector`] + `text` into an [`elements::Selector`]
-pub(super) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSelector) -> elements::Selector<'a> {
+pub(crate) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSelector) -> elements::Selector<'a> {
     let mode = match sel.mode {
         crate::protocol::MatchMode::Auto => elements::MatchMode::Auto,
         crate::protocol::MatchMode::Exact => elements::MatchMode::Exact,
@@ -264,13 +336,66 @@ impl Daemon {
         }
     }
 
+    /// Records the size of the display the tunnel uses now (a foldable: the inner or the cover one) as this phone's
+    /// screen size, so screenshots and touches right after a fold or unfold use it before the next element read
+    /// ([`native::display_size_to_record`]). Invalidates any cached display view when the size changes. True if the size changed
+    pub(crate) async fn record_display_size(&self, g: &mut Inner) -> bool {
+        let Some(t) = g.session.tunnel.as_ref() else {
+            return false;
+        };
+        let Some(display) = t.current_display().and_then(|d| d.points) else {
+            return false;
+        };
+        let sizes = t.display_sizes().to_vec();
+        let Some(udid) = g.conn.device().map(|d| d.udid.clone()) else {
+            return false;
+        };
+        let Some(size) = native::display_size_to_record(g.persisted.screen_for(Some(&udid)), display, &sizes) else {
+            return false;
+        };
+        tracing::info!("Screen size of {udid} is now {}x{} (display in use)", size.width, size.height);
+        let changed = g.persisted.record_screen(&udid, size);
+        if changed {
+            g.persisted.save_async(self.cfg.state_file()).await;
+            self.update_display(g, None).await;
+            if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
+                hid.screen = size.portrait();
+            }
+        }
+        changed
+    }
+
+    /// Refreshes which display the open tunnel targets (cached on single-display phones and within `DISPLAY_TTL` on
+    /// foldables), closes an open HID session bound to a different display, and records the new display's size.
+    pub(crate) async fn refresh_active_display(&self, g: &mut Inner) -> bool {
+        let Some(tunnel) = g.session.tunnel.as_mut() else {
+            return false;
+        };
+        let want = tunnel.target_display().await.map_or(ictl_device::display::DEFAULT_HID_DISPLAY, |d| d.id);
+        let stale_hid = match tunnel.open_hid().map(|h| h.display_id()) {
+            Some(open) if open != want => {
+                tracing::info!("The HID session is on display {open}, the phone now uses display {want}: reopening it");
+                true
+            }
+            _ => false,
+        };
+        if stale_hid {
+            crate::core::close_hid(g).await;
+        }
+        let resized = self.record_display_size(g).await;
+        stale_hid || resized
+    }
+
     /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建
     async fn hid_screenshot(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let t = self.ensure_tunnel(g, &device).await?;
         // boxed: the screenshot service's future is large (tens of KB), and every tool that may take one carries it
         match Box::pin(t.screenshot_png()).await {
-            Ok(p) => Ok(p),
+            Ok(p) => {
+                self.record_display_size(g).await;
+                Ok(p)
+            }
             Err(e) => {
                 self.drop_tunnel(g).await;
                 Err(e.into())
@@ -294,15 +419,17 @@ impl Daemon {
         if !self.after_wda(g).has_hid() {
             return Err(wda_down(&g.conn.state, g.conn.info.as_ref()).into());
         }
-        let screen = self.screen(g).await?;
         let device = g.conn.device().cloned().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        // HID 触摸按设备竖放的坐标归一化
-        let screen = screen.portrait();
-        let was_open = self
+        let _ = self
             .ensure_tunnel(g, &device)
             .await
-            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?
-            .hid_open();
+            .map_err(|e| ictl_l10n::trf!("HID 后备路线不可用：{e}", "HID fallback unavailable: {e}"))?;
+        // A foldable folded or unfolded since the last call: refresh which display is in use (even when HID is closed),
+        // close an open session bound to the old display, and record the new display's size before reading `screen`.
+        self.refresh_active_display(g).await;
+        // HID 触摸按设备竖放的坐标归一化
+        let screen = self.screen(g).await?.portrait();
+        let was_open = g.session.tunnel.as_ref().is_some_and(Tunnel::hid_open);
         if !was_open {
             if let Some(left) = crate::core::hid_reopen_in(g.session.hid.closed_at.map(|t| t.elapsed())) {
                 tracing::debug!("waiting {} ms before reopening HID", left.as_millis());
@@ -340,6 +467,12 @@ impl Daemon {
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
         let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
+        self.hid_done(g, r).await
+    }
+
+    /// What follows a command sent on the HID session: a failed one may still have reached the phone, and its tunnel is
+    /// dropped
+    async fn hid_done(&self, g: &mut Inner, r: ictl_device::Result<()>) -> crate::error::Result<()> {
         g.session.hid.used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),
@@ -978,6 +1111,33 @@ mod tests {
         }
     }
 
+    /// Below iOS 27 live keys say what they need, whether WDA is up or not: not that WDA is down
+    #[tokio::test]
+    async fn live_keys_below_ios_27_say_so() {
+        let d = crate::core::tests::test_daemon("keys-no-hid");
+        let mut g = d.inner.lock().await;
+        g.conn.info = Some(ictl_device::DeviceInfo { product_version: "26.7.3".into(), ..Default::default() });
+        for state in [crate::machine::DeviceState::Ready, crate::machine::DeviceState::WdaStarting { last_error: None }]
+        {
+            g.conn.state = state;
+            for (lang, want) in [(ictl_l10n::Lang::En, "need iOS 27"), (ictl_l10n::Lang::Zh, "需要 iOS 27")] {
+                let keys = vec![crate::protocol::KeyChord { key: 0x04, modifiers: vec![] }];
+                let e = ictl_l10n::scope(lang, d.keys(&mut g, keys)).await.unwrap_err();
+                assert!(
+                    matches!(
+                        &e,
+                        Error::Action {
+                            delivery: crate::protocol::Delivery::NotSent,
+                            stage: crate::protocol::FailureStage::Preflight,
+                            message,
+                        } if message.contains(want) && !message.contains("WDA")
+                    ),
+                    "{e:?}"
+                );
+            }
+        }
+    }
+
     /// Without WDA, a device below iOS 27 gets the usual "no HID fallback" for taps, swipes and a finger, at once:
     /// not an orientation error after a screenshot (iPad mini 5, iPadOS 26: "turn it to portrait")
     #[tokio::test]
@@ -1337,6 +1497,7 @@ mod tests {
         assert_eq!(pp_calls.load(Ordering::SeqCst), 0, "trusted unlocked fast path must not query lockdown");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn daemon_wda_lock_wiring_uses_device_passcode_locked_across_status_unlock_and_wait() {
         use std::sync::Mutex;
@@ -1641,5 +1802,97 @@ mod tests {
             let with_hid = wda_status_error_text(&err, true, "Daemon: Ready");
             assert!(with_hid.contains("Allow Paste"), "{with_hid}");
         });
+    }
+
+    /// Folding or unfolding a foldable phone must update the recorded screen size even when HID is closed,
+    /// invalidate any cached display view, and reject a stale viewer touch carrying the previous display's view token.
+    #[tokio::test]
+    async fn foldable_display_change_invalidates_view_and_rejects_stale_touch() {
+        use ictl_device::display::{DeviceDisplay, DisplayWish};
+
+        // Per-daemon display wish (no process-global state).
+        let dir1 = tempfile::tempdir().unwrap();
+        let mut cfg1 = crate::config::Config::for_test(dir1.path());
+        cfg1.display = Some("2".into());
+        let d_override = Daemon::new(cfg1);
+        assert_eq!(d_override.display_wish(), DisplayWish::Id(2));
+
+        let d = crate::core::tests::test_daemon("foldable-display");
+        assert_eq!(d.display_wish(), DisplayWish::Auto);
+        *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(|| Some(Rotation::Portrait)));
+
+        let ep = ictl_device::Endpoint {
+            udid: "TEST-FOLDABLE-UDID".into(),
+            device_id: 11,
+            link: ictl_device::Link::Usb,
+            network_address: None,
+        };
+        let cover_size = ScreenSize { width: 466.0, height: 678.0 };
+        let inner_size = ScreenSize { width: 669.0, height: 951.0 };
+        let duo = |inner_active: bool| {
+            vec![
+                DeviceDisplay {
+                    id: 1,
+                    unique_id: "987-654-321".into(),
+                    active: !inner_active,
+                    primary: true,
+                    name: Some("Cover".into()),
+                    integrated: Some(true),
+                    points: Some(cover_size),
+                },
+                DeviceDisplay {
+                    id: 2,
+                    unique_id: "123-456-789".into(),
+                    active: inner_active,
+                    primary: false,
+                    name: Some("Inner".into()),
+                    integrated: Some(true),
+                    points: Some(inner_size),
+                },
+            ]
+        };
+
+        let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+        let mut g = d.inner.lock().await;
+        g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+        g.conn.info = Some(ictl_device::DeviceInfo {
+            udid: ep.udid.clone(),
+            name: "Foldable".into(),
+            product_type: "iPhone19,4".into(),
+            product_version: "27.3".into(),
+        });
+        g.conn.state = crate::machine::DeviceState::Ready;
+        g.cache.unlocked_at = Some(Instant::now());
+
+        // 1) Even with no persisted screen size yet and HID closed, refresh_active_display records the active display.
+        tunnel.seed_displays_for_test(&duo(false));
+        g.session.tunnel = Some(tunnel);
+        assert!(d.refresh_active_display(&mut g).await);
+        assert_eq!(d.screen(&mut g).await.unwrap(), cover_size);
+
+        // Publish a cover display view token (simulating the viewer watching the cover display).
+        assert!(d.update_display(&mut g, Some((cover_size, Rotation::Portrait))).await);
+        let cover_view_id = g.dev.display.as_ref().unwrap().id.clone();
+
+        // 2) Phone unfolds to inner display while rotation stays Portrait and HID is closed:
+        //    a viewer touch carrying the cover display's view token must be rejected and update geometry + view token.
+        g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(true));
+        let err = d.prepare_coordinates(&mut g, Some(&cover_view_id), true).await.unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(g.persisted.screen_for(Some(&ep.udid)), Some(inner_size));
+        let inner_view = g.dev.display.as_ref().expect("new display view minted");
+        assert_ne!(inner_view.id, cover_view_id);
+        assert_eq!((inner_view.width, inner_view.height), (inner_size.width, inner_size.height));
+
+        // A touch with the new inner view token succeeds.
+        let inner_view_id = inner_view.id.clone();
+        assert_eq!(d.prepare_coordinates(&mut g, Some(&inner_view_id), true).await.unwrap(), Some(Rotation::Portrait));
+
+        // 3) Direct record_display_size after folding back invalidates g.dev.display and updates persisted screen once.
+        g.session.tunnel.as_mut().unwrap().seed_displays_for_test(&duo(false));
+        assert!(d.record_display_size(&mut g).await);
+        assert_eq!(g.persisted.screen_for(Some(&ep.udid)), Some(cover_size));
+        assert!(g.dev.display.is_none(), "record_display_size must invalidate stale DisplayView");
+        assert!(!d.record_display_size(&mut g).await, "unchanged display size is a no-op");
     }
 }

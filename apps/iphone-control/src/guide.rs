@@ -20,6 +20,7 @@ use ictl_l10n::Lang;
 use crate::envfile::{self, EnvFile};
 use crate::{Cli, service};
 
+#[cfg_attr(windows, path = "guide/terminal_win.rs")]
 mod terminal;
 pub(crate) use terminal::ask_yes;
 use terminal::choose;
@@ -351,7 +352,7 @@ async fn configure_optional_wifi(cli: &Cli, udid: &str) -> anyhow::Result<()> {
     }
     if ask_yes(
         ictl_l10n::tr!("拔线后也想通过 Wi-Fi 控制这台设备吗？", "Control this device over Wi-Fi after unplugging it?"),
-        false,
+        true,
     )? {
         crate::client::print_text(
             &cli.socket,

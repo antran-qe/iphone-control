@@ -69,7 +69,14 @@ fn a_stuck_tunnel_is_dropped_not_the_accessibility_daemon() {
         &Err(DeviceError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stream closed"))),
         true
     ));
-    assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::AxUnanswered("request".into())), true));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::AxUnanswered { why: "request".into(), handshake: false }),
+        true
+    ));
+    assert!(!tunnel_needs_rebuild::<()>(
+        &Err(DeviceError::AxUnanswered { why: "handshake".into(), handshake: true }),
+        true
+    ));
     assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::AxEmpty("no screen elements read".into())), true));
     assert!(!tunnel_needs_rebuild::<()>(&Err(DeviceError::InvalidInput("x".into())), true));
     assert!(!tunnel_needs_rebuild(&Ok(()), true));
@@ -459,14 +466,20 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
     struct FakeAxOps<Out> {
         outcomes: VecDeque<std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>,
+        attempts: Vec<bool>,
         drops: usize,
         restarts: Vec<(ictl_device::AxStuckKind, String)>,
         restart_ok: bool,
+        allow_confirm: bool,
         successes: usize,
     }
 
     impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
-        async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+        async fn attempt(
+            &mut self,
+            confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+            self.attempts.push(confirming);
             self.outcomes.pop_front().expect("unexpected extra attempt")
         }
 
@@ -476,6 +489,10 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
         async fn drop_tunnel(&mut self) {
             self.drops += 1;
+        }
+
+        fn may_confirm_unanswered(&self) -> bool {
+            self.allow_confirm
         }
 
         async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
@@ -496,13 +513,16 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(write_dev_err)), Ok(Ok(42u32))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after tunnel rebuild succeeds");
     assert_eq!(out, 42);
+    assert_eq!(ops.attempts, vec![false, false]);
     assert_eq!(ops.drops, 1, "write stall must drop and rebuild the tunnel");
     assert!(ops.restarts.is_empty(), "write stall must never restart axauditd: {:?}", ops.restarts);
     assert_eq!(ops.successes, 1, "successful retry must record exactly one AX success");
@@ -513,9 +533,11 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
             Ok(Err(ictl_device::DeviceError::Timeout("remoteAXService: writing frontmost_app [phase=write]".into()))),
             Ok(Err(ictl_device::DeviceError::Timeout("remoteAXService: writing frontmost_app [phase=write]".into()))),
         ]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
@@ -524,30 +546,36 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
     assert!(ops.restarts.is_empty(), "repeated write stall must never restart axauditd");
     assert_eq!(ops.successes, 0, "failed call must not record AX success");
 
-    // 3. Real unanswered reply from `ictl_ax::Session::connect` -> `DeviceError::AxUnanswered`:
-    //    restarts axauditd once with structured diagnostic reason, never drops the tunnel.
+    // 3. Real unanswered reply from `ictl_ax::Session::connect` -> `DeviceError::AxUnanswered { handshake: true }`:
+    //    restarts axauditd immediately with HandshakeUnanswered and structured diagnostic reason, never drops the tunnel.
     let (ours, _theirs) = tokio::io::duplex(1 << 20);
     let ax_reply_err = match ictl_ax::Session::connect(ours, Duration::from_millis(60)).await {
         Ok(_) => panic!("expected reply timeout"),
         Err(e) => e,
     };
     let reply_dev_err = ictl_device::DeviceError::from(ax_reply_err);
-    assert!(matches!(reply_dev_err, ictl_device::DeviceError::AxUnanswered(_)), "{reply_dev_err:?}");
+    assert!(
+        matches!(reply_dev_err, ictl_device::DeviceError::AxUnanswered { handshake: true, .. }),
+        "{reply_dev_err:?}"
+    );
 
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(reply_dev_err)), Ok(Ok(99u32))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after axauditd restart succeeds");
     assert_eq!(out, 99);
+    assert_eq!(ops.attempts, vec![false, false], "full handshake timeout must not waste another confirm retry");
     assert_eq!(ops.drops, 0, "AxUnanswered must not drop the tunnel");
     assert_eq!(ops.restarts.len(), 1);
     assert_eq!(ops.successes, 1, "successful read after axauditd restart must record AX success");
     let (kind, why) = &ops.restarts[0];
-    assert_eq!(*kind, ictl_device::AxStuckKind::Unanswered);
+    assert_eq!(*kind, ictl_device::AxStuckKind::HandshakeUnanswered);
     assert!(why.contains("remoteAXService: deviceAPIVersion [phase=reply,"), "{why}");
     assert!(why.contains("waited="), "{why}");
     assert!(why.contains("session="), "{why}");
@@ -556,62 +584,81 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
     assert!(log_line.contains(why), "event log must carry structured timeout diagnostic: {log_line}");
     assert!(log_line.contains("axauditd"), "{log_line}");
 
-    // 4. Structured `frontmost_app` timeout with `restart_stuck: false` (paste polling mode) does not auto-restart.
+    // 4. Structured `frontmost_app` timeout with `restart_stuck: false` (paste polling mode) does not auto-restart or confirm.
     let frontmost_detail = ictl_ax::TimeoutDetail {
         op: ictl_ax::TimeoutOp::FrontmostApp,
         phase: ictl_ax::TimeoutPhase::Reply,
-        waited: Duration::from_millis(2000),
-        budget: Duration::from_millis(2000),
+        waited: Duration::from_millis(4000),
+        budget: Duration::from_millis(4000),
         skipped_replies: 2,
         session_age: Duration::from_millis(5000),
-        since_last_frame: Some(Duration::from_millis(2000)),
+        since_last_frame: Some(Duration::from_millis(4000)),
     };
     let frontmost_err = ictl_device::DeviceError::from(ictl_ax::AxError::Timeout(frontmost_detail));
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Ok(Err(frontmost_err))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(false, &mut ops).await.unwrap_err();
     let (kind, why) = err.ax_stuck().expect("must preserve AxUnanswered detail");
     assert_eq!(kind, ictl_device::AxStuckKind::Unanswered);
-    assert!(why.contains("remoteAXService: frontmost_app [phase=reply, waited=2000ms/2000ms, skipped=2,"), "{why}");
+    assert!(why.contains("remoteAXService: frontmost_app [phase=reply, waited=4000ms/4000ms, skipped=2,"), "{why}");
+    assert_eq!(ops.attempts, vec![false]);
     assert_eq!(ops.drops, 0);
     assert!(ops.restarts.is_empty());
     assert_eq!(ops.successes, 0);
 
-    // 5. Repeated AxUnanswered with `restart_ok: true` must restart axauditd at most ONCE and then return the error.
+    // 5. Repeated AxUnanswered with `restart_ok: true` confirms once, restarts axauditd at most ONCE, then returns the error.
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([
-            Ok(Err(ictl_device::DeviceError::AxUnanswered("remoteAXService: frontmost_app [phase=reply]".into()))),
-            Ok(Err(ictl_device::DeviceError::AxUnanswered("remoteAXService: frontmost_app [phase=reply]".into()))),
+            Ok(Err(ictl_device::DeviceError::AxUnanswered {
+                why: "remoteAXService: frontmost_app [phase=reply]".into(),
+                handshake: false,
+            })),
+            Ok(Err(ictl_device::DeviceError::AxUnanswered {
+                why: "remoteAXService: deviceAPIVersion [phase=reply]".into(),
+                handshake: true,
+            })),
+            Ok(Err(ictl_device::DeviceError::AxUnanswered {
+                why: "remoteAXService: frontmost_app [phase=reply]".into(),
+                handshake: false,
+            })),
         ]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
-    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered(_))), "{err:?}");
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered { .. })), "{err:?}");
+    assert_eq!(ops.attempts, vec![false, true, false]);
     assert_eq!(ops.restarts.len(), 1, "consecutive AxUnanswered must restart axauditd only once");
     assert_eq!(ops.drops, 0);
     assert_eq!(ops.successes, 0);
 
-    // 6. Empty-tree error (`DeviceError::AxEmpty`) restarts with typed `AxStuckKind::EmptyTree` (not Unanswered).
+    // 6. Empty-tree error (`DeviceError::AxEmpty`) restarts directly with typed `AxStuckKind::EmptyTree` (not Unanswered).
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([
             Ok(Err(ictl_device::DeviceError::AxEmpty("no screen elements read".into()))),
             Ok(Ok(7u32)),
         ]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let out = run_ax_retry(true, &mut ops).await.expect("retry after empty-tree restart succeeds");
     assert_eq!(out, 7);
+    assert_eq!(ops.attempts, vec![false, false]);
     assert_eq!(ops.restarts, vec![(ictl_device::AxStuckKind::EmptyTree, "no screen elements read".into())]);
     assert_eq!(ops.drops, 0);
     assert_eq!(ops.successes, 1);
@@ -621,9 +668,11 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
         outcomes: VecDeque::from([Ok(Err(ictl_device::DeviceError::from(ictl_ax::AxError::Protocol(
             "no frontmost app".into(),
         ))))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
@@ -634,13 +683,111 @@ async fn with_ax_retry_rebuilds_tunnel_on_write_stall_and_restarts_ax_only_on_st
 
     let mut ops = FakeAxOps {
         outcomes: VecDeque::from([Err(ictl_device::DeviceError::Timeout("open tunnel".into()))]),
+        attempts: Vec::new(),
         drops: 0,
         restarts: Vec::new(),
         restart_ok: true,
+        allow_confirm: true,
         successes: 0,
     };
     let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
     assert!(matches!(err, AxRetryErr::Tunnel(_)), "{err:?}");
+    assert_eq!(ops.successes, 0);
+}
+
+#[tokio::test]
+async fn with_ax_retry_confirms_request_timeout_before_restarting_axauditd() {
+    use std::collections::VecDeque;
+
+    struct FakeAxOps<Out> {
+        outcomes: VecDeque<std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>,
+        attempts: Vec<bool>,
+        restarts: Vec<(ictl_device::AxStuckKind, String)>,
+        allow_confirm: bool,
+        restart_ok: bool,
+        successes: usize,
+    }
+
+    impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
+        async fn attempt(
+            &mut self,
+            confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+            self.attempts.push(confirming);
+            self.outcomes.pop_front().expect("unexpected extra attempt")
+        }
+
+        fn record_ax_success(&mut self) {
+            self.successes += 1;
+        }
+
+        async fn drop_tunnel(&mut self) {}
+
+        fn may_confirm_unanswered(&self) -> bool {
+            self.allow_confirm
+        }
+
+        async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
+            self.restarts.push((kind, why.to_owned()));
+            self.restart_ok
+        }
+    }
+
+    let req_timeout = || ictl_device::DeviceError::AxUnanswered {
+        why: "remoteAXService: frontmost_app [phase=reply, waited=4001ms/4000ms]".into(),
+        handshake: false,
+    };
+    let hs_timeout = || ictl_device::DeviceError::AxUnanswered {
+        why: "remoteAXService: deviceAPIVersion [phase=reply, waited=4001ms/4000ms]".into(),
+        handshake: true,
+    };
+
+    // 1. Busy app stalls past one request timeout, then answers on the fresh-session confirm retry:
+    //    must recover with ZERO axauditd restarts (#416).
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Ok(Err(req_timeout())), Ok(Ok(123u32))]),
+        attempts: Vec::new(),
+        restarts: Vec::new(),
+        allow_confirm: true,
+        restart_ok: true,
+        successes: 0,
+    };
+    let out = run_ax_retry(true, &mut ops).await.expect("confirm retry recovers busy app");
+    assert_eq!(out, 123);
+    assert_eq!(ops.attempts, vec![false, true]);
+    assert!(ops.restarts.is_empty(), "busy app recovered on confirm retry must never kill axauditd");
+    assert_eq!(ops.successes, 1);
+
+    // 2. Truly deadlocked axauditd on a warm session: request timeout -> confirm retry hits handshake timeout ->
+    //    restarts axauditd once -> normal retry succeeds.
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Ok(Err(req_timeout())), Ok(Err(hs_timeout())), Ok(Ok(456u32))]),
+        attempts: Vec::new(),
+        restarts: Vec::new(),
+        allow_confirm: true,
+        restart_ok: true,
+        successes: 0,
+    };
+    let out = run_ax_retry(true, &mut ops).await.expect("deadlocked axauditd recovers after confirm + restart");
+    assert_eq!(out, 456);
+    assert_eq!(ops.attempts, vec![false, true, false]);
+    assert_eq!(ops.restarts.len(), 1);
+    assert_eq!(ops.restarts[0].0, ictl_device::AxStuckKind::HandshakeUnanswered);
+    assert_eq!(ops.successes, 1);
+
+    // 3. Background poll (`may_confirm_unanswered == false`) skips confirm retry and does not restart axauditd.
+    let mut ops = FakeAxOps {
+        outcomes: VecDeque::from([Ok(Err(req_timeout()))]),
+        attempts: Vec::new(),
+        restarts: Vec::new(),
+        allow_confirm: false,
+        restart_ok: false,
+        successes: 0,
+    };
+    let err = run_ax_retry::<u32, _>(true, &mut ops).await.unwrap_err();
+    assert!(matches!(err, AxRetryErr::Op(ictl_device::DeviceError::AxUnanswered { handshake: false, .. })));
+    assert_eq!(ops.attempts, vec![false]);
+    assert_eq!(ops.restarts.len(), 1, "delegates to restart_stuck_ax which returns false in background");
     assert_eq!(ops.successes, 0);
 }
 
@@ -651,15 +798,18 @@ fn paste_frontmost_retry_filter_and_ax_retry_err_classify_correctly() {
     // 1. AxUnanswered and AxEmpty preserve typed AxStuckKind and diagnostic `why`.
     let reason =
         "remoteAXService: frontmost_app [phase=reply, waited=1000ms/1000ms, session=4000ms, last_frame=1000ms]";
-    let ax_err = AxRetryErr::Op(DeviceError::AxUnanswered(reason.into()));
+    let ax_err = AxRetryErr::Op(DeviceError::AxUnanswered { why: reason.into(), handshake: false });
     assert_eq!(ax_err.ax_stuck(), Some((AxStuckKind::Unanswered, reason.into())));
     assert!(ax_err.into_read_error().to_string().contains(reason));
 
     let empty_err = AxRetryErr::Op(DeviceError::AxEmpty("no screen elements read".into()));
     assert_eq!(empty_err.ax_stuck(), Some((AxStuckKind::EmptyTree, "no screen elements read".into())));
 
-    let from_front = frontmost_retry_to_paste_err(AxRetryErr::Op(DeviceError::AxUnanswered(reason.into())))
-        .expect("AxUnanswered must surface to paste loop");
+    let from_front = frontmost_retry_to_paste_err(AxRetryErr::Op(DeviceError::AxUnanswered {
+        why: reason.into(),
+        handshake: false,
+    }))
+    .expect("AxUnanswered must surface to paste loop");
     assert_eq!(from_front.ax_stuck(), Some((AxStuckKind::Unanswered, reason.into())));
     assert!(from_front.into_read_error().to_string().contains(reason));
 
@@ -709,9 +859,10 @@ fn ax_restart_cooldown_allows_re_restart_after_unanswered_and_success() {
     assert!(cd.try_restart(AxStuckKind::Unanswered, t0, AX_RESTART_EVERY));
     // An intervening AX read succeeded -> axauditd recovered, so a fresh unanswered timeout within 60 s may restart.
     cd.record_success();
-    assert!(cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
+    assert!(cd.try_restart(AxStuckKind::HandshakeUnanswered, t0 + Duration::from_secs(10), AX_RESTART_EVERY));
     // The second restart atomically cleared `answered_since_restart` until another read succeeds.
     assert!(!cd.try_restart(AxStuckKind::Unanswered, t0 + Duration::from_secs(15), AX_RESTART_EVERY));
+    assert!(!cd.try_restart(AxStuckKind::HandshakeUnanswered, t0 + Duration::from_secs(16), AX_RESTART_EVERY));
 }
 
 #[test]
@@ -1682,7 +1833,10 @@ async fn run_ax_retry_rebuilds_tunnel_once_on_tunnel_closed_and_ignores_single_s
     }
 
     impl<Out> AxRetryOps<Out> for &mut FakeAxOps<Out> {
-        async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
+        async fn attempt(
+            &mut self,
+            _confirming: bool,
+        ) -> std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError> {
             self.outcomes.pop_front().expect("unexpected extra attempt")
         }
 
@@ -2014,4 +2168,689 @@ async fn resolve_bundle_for_exe_matches_hidden_pduiapp_and_throttles_unlisted_co
         .is_err()
     );
     assert_eq!(cold_fetches, 2, "cold cache fetch must not immediately clear and re-fetch in the same call");
+}
+
+/// A field for [`take_back`]: what it reads after each Backspace (the last one stays), and for how many reads after
+/// a Backspace it still reads as before
+struct FakeField {
+    shown: Vec<Option<&'static str>>,
+    lag: usize,
+    backspaces: usize,
+    reads_since: usize,
+}
+
+impl FakeField {
+    fn new(shown: &[Option<&'static str>], lag: usize) -> Self {
+        Self { shown: shown.to_vec(), lag, backspaces: 0, reads_since: 0 }
+    }
+}
+
+impl TakeBackOps for FakeField {
+    async fn field_text(&mut self) -> Option<String> {
+        let at = if self.backspaces > 0 && self.reads_since < self.lag { self.backspaces - 1 } else { self.backspaces };
+        self.reads_since += 1;
+        let i = at.min(self.shown.len() - 1);
+        self.shown[i].map(str::to_owned)
+    }
+
+    async fn backspace(&mut self) -> crate::error::Result<()> {
+        self.backspaces += 1;
+        self.reads_since = 0;
+        Ok(())
+    }
+
+    async fn sleep(&mut self, _: Duration) {}
+}
+
+/// Keys that didn't read back as typed are taken back one Backspace at a time, following the field, never into what
+/// it held before: a field slow to show a Backspace gets no second one meanwhile, an input method that composes
+/// (marked letters with spaces, or several keys committed as fewer characters) is followed, and anything that doesn't
+/// start with the old text, can't be read or doesn't show a Backspace stops it
+#[tokio::test]
+async fn typed_keys_are_taken_back_without_touching_the_old_text() {
+    let run = |shown: &[Option<&'static str>], lag: usize, old: &'static str, keys: usize| {
+        let mut f = FakeField::new(shown, lag);
+        async move {
+            let restored = take_back(old, keys, &mut f).await;
+            (restored, f.backspaces)
+        }
+    };
+    let plain = [Some("abxyz"), Some("abxy"), Some("abx"), Some("ab")];
+    assert_eq!(run(&plain, 0, "ab", 3).await, (true, 3));
+    // the field shows each Backspace two reads late: still exactly three
+    assert_eq!(run(&plain, 2, "ab", 3).await, (true, 3));
+    // pinyin, marked: «w i f i» after the old text, one letter (and its space) a Backspace
+    let marked = [Some("abw i f i"), Some("abw i f"), Some("abw i"), Some("abw"), Some("ab")];
+    assert_eq!(run(&marked, 0, "ab", 4).await, (true, 4));
+    // seven keys committed as two characters: two Backspaces
+    assert_eq!(run(&[Some("a你好"), Some("a你"), Some("a")], 0, "a", 7).await, (true, 2));
+    // auto-correction changed the old text: nothing is deleted
+    assert_eq!(run(&[Some("the cat")], 0, "teh", 4).await, (false, 0));
+    // the field can't be read: nothing is deleted
+    assert_eq!(run(&[None], 0, "ab", 3).await, (false, 0));
+    // a Backspace that doesn't show: no second one
+    assert_eq!(run(&[Some("abc")], 0, "a", 3).await, (false, 1));
+    // never more Backspaces than keys sent
+    assert_eq!(run(&[Some("xyz"), Some("xy"), Some("x"), Some("")], 0, "", 2).await, (false, 2));
+    // a Backspace that took more than the typed text: stops there, the next would go into the old text
+    assert_eq!(run(&[Some("abc"), Some("a")], 0, "ab", 3).await, (false, 1));
+    // nothing arrived: nothing to take back
+    assert_eq!(run(&[Some("ab")], 0, "ab", 3).await, (true, 0));
+}
+
+fn kb_keys(space_label: &str, space_uils: &[&str], submit_label: Option<&str>) -> ictl_ax::KeyboardKeys {
+    ictl_ax::KeyboardKeys {
+        space: Some(ictl_ax::KeyboardKey {
+            label: space_label.into(),
+            user_input_labels: space_uils.iter().map(|s| (*s).to_owned()).collect(),
+        }),
+        submit: submit_label.map(|l| ictl_ax::KeyboardKey { label: l.into(), user_input_labels: Vec::new() }),
+    }
+}
+
+#[test]
+fn composing_keyboard_and_marked_text_are_detected() {
+    // English (US) on a Chinese-locale phone: UI label is Chinese, userInputLabels is English
+    let en_on_zh = kb_keys("空格键", &["space"], Some("search"));
+    assert_eq!(keyboard_composes(&en_on_zh), None);
+    assert!(!keyboard_has_marked_text(&en_on_zh, Some(&en_on_zh)));
+
+    // German keyboard: Latin userInputLabels allowed
+    let de = kb_keys("Leerzeichen", &["Leerzeichen"], Some("Suchen"));
+    assert_eq!(keyboard_composes(&de), None);
+    assert!(!keyboard_has_marked_text(&de, Some(&de)));
+
+    // Simplified Pinyin, Traditional Chinese, Japanese, Korean: caught before sending any keys
+    for (label, uil) in [
+        ("空格键", "空格键"),
+        ("空白鍵", "空白鍵"),
+        ("空白", "空白"),
+        ("スペース", "スペース"),
+        ("스페이스", "스페이스"),
+    ] {
+        let kb = kb_keys(label, &[uil], Some("搜索"));
+        assert!(keyboard_composes(&kb).is_some(), "expected composing for {uil:?}");
+    }
+
+    // Committed digits under Pinyin shift spacebar from 空格键 -> 空格, which is NOT marked text
+    let py_empty = kb_keys("空格键", &["空格键"], Some("搜索"));
+    let py_digits = kb_keys("空格", &["空格键"], Some("搜索"));
+    assert!(!keyboard_has_marked_text(&py_digits, Some(&py_empty)));
+
+    // Marked pinyin text switches spacebar to 选定 and Search to 确认
+    let py_marked = kb_keys("选定", &["空格键"], Some("确认"));
+    assert!(keyboard_composes(&py_marked).is_some());
+    assert!(keyboard_has_marked_text(&py_marked, Some(&py_empty)));
+    assert!(keyboard_has_marked_text(&py_marked, None));
+
+    // English UI with marked composition
+    let en_marked = kb_keys("next candidate", &["space"], Some("confirm"));
+    assert!(keyboard_has_marked_text(&en_marked, Some(&en_on_zh)));
+
+    // Unseen locale fallback: spacebar label switches away from spacebar word
+    let unseen_marked = kb_keys("kandidat", &["space"], Some("return"));
+    assert!(keyboard_has_marked_text(&unseen_marked, Some(&kb_keys("space", &["space"], Some("return")))));
+}
+
+struct FakeVerify {
+    states: Vec<Option<FieldState>>,
+    after_bs: Vec<Option<FieldState>>,
+    kb: ictl_ax::KeyboardKeys,
+    polls: usize,
+    backspaces: usize,
+    now: Instant,
+}
+
+impl FakeVerify {
+    fn new(states: Vec<Option<FieldState>>, after_bs: Vec<Option<FieldState>>, kb: ictl_ax::KeyboardKeys) -> Self {
+        Self { states, after_bs, kb, polls: 0, backspaces: 0, now: Instant::now() }
+    }
+}
+
+impl TakeBackOps for FakeVerify {
+    async fn field_text(&mut self) -> Option<String> {
+        KeyVerifyOps::field_state(self).await.map(|s| s.text)
+    }
+
+    async fn backspace(&mut self) -> crate::error::Result<()> {
+        self.backspaces += 1;
+        Ok(())
+    }
+
+    async fn sleep(&mut self, d: Duration) {
+        self.now += d;
+    }
+}
+
+impl KeyVerifyOps for FakeVerify {
+    async fn field_state(&mut self) -> Option<FieldState> {
+        if self.backspaces > 0 {
+            let idx = (self.backspaces - 1).min(self.after_bs.len().saturating_sub(1));
+            return self.after_bs.get(idx).cloned().flatten();
+        }
+        let idx = self.polls.min(self.states.len().saturating_sub(1));
+        self.polls += 1;
+        self.states.get(idx).cloned().flatten()
+    }
+
+    async fn keyboard_keys(&mut self) -> ictl_ax::KeyboardKeys {
+        self.kb.clone()
+    }
+
+    fn now(&self) -> Instant {
+        self.now
+    }
+}
+
+/// Regression for #398 review: when Simplified Pinyin reads back `"wifi"` without spaces while the letters are still
+/// underlined marked text (spacebar `"选定"` / Search `"确认"`), read-back must NOT accept it as typed; it takes the
+/// keys back and falls back to paste (and `verify_replaced_keys` rejects it too).
+#[tokio::test]
+async fn marked_text_matching_typed_letters_is_rejected_and_taken_back() {
+    let fs = |t: &str, sel: Option<(usize, usize)>| Some(FieldState { text: t.into(), selected_range: sel });
+    let empty = FieldState { text: String::new(), selected_range: Some((0, 0)) };
+    let kb_before = kb_keys("空格键", &["space"], Some("搜索"));
+    let kb_marked = kb_keys("选定", &["空格键"], Some("确认"));
+
+    let mut ops = FakeVerify::new(
+        vec![fs("wifi", Some((4, 0)))],
+        vec![fs("wif", None), fs("wi", None), fs("w", None), fs("", Some((0, 0)))],
+        kb_marked.clone(),
+    );
+    let outcome = verify_typed_keys(&empty, "wifi", 4, &kb_before, &mut ops).await;
+    assert_eq!(outcome, KeyVerifyOutcome::FallbackPaste);
+    assert_eq!(ops.backspaces, 4);
+
+    // Replace path also rejects marked text that happens to read back identically
+    let mut rops = FakeVerify::new(vec![fs("abc", Some((3, 0)))], vec![], kb_marked);
+    assert!(!verify_replaced_keys("abc", &kb_before, &mut rops).await);
+
+    // Committed text on English US keyboard passes immediately with zero backspaces
+    let kb_en = kb_keys("空格键", &["space"], Some("search"));
+    let mut ok_ops = FakeVerify::new(vec![fs("wifi", Some((4, 0)))], vec![], kb_en.clone());
+    assert_eq!(verify_typed_keys(&empty, "wifi", 4, &kb_en, &mut ok_ops).await, KeyVerifyOutcome::Verified);
+    assert_eq!(ok_ops.backspaces, 0);
+}
+
+#[tokio::test]
+async fn typing_over_selected_text_verifies_the_replacement() {
+    let fs = |t: &str, sel: Option<(usize, usize)>| FieldState { text: t.into(), selected_range: sel };
+    let kb_en = kb_keys("空格键", &["space"], Some("search"));
+
+    // Spotlight keeping "hello" selected, typing "wifi" -> field reads "wifi"
+    let before_hello = fs("hello", Some((0, 5)));
+    assert_eq!(expected_for_selection(&before_hello, "wifi").as_deref(), Some("wifi"));
+    assert!(keys_match(&before_hello, &fs("wifi", Some((4, 0))), "wifi"));
+
+    // Spotlight keeping "wifi" selected, typing "wifi" again -> waits until selection collapses from (0,4) to (4,0)
+    let before_wifi = fs("wifi", Some((0, 4)));
+    assert!(!keys_match(&before_wifi, &fs("wifi", Some((0, 4))), "wifi"));
+    assert!(keys_match(&before_wifi, &fs("wifi", Some((4, 0))), "wifi"));
+    let mut same_ops =
+        FakeVerify::new(vec![Some(fs("wifi", Some((0, 4)))), Some(fs("wifi", Some((4, 0))))], vec![], kb_en.clone());
+    assert_eq!(verify_typed_keys(&before_wifi, "wifi", 4, &kb_en, &mut same_ops).await, KeyVerifyOutcome::Verified);
+
+    // UTF-16 surrogate pair before selection: "😀hello" -> "😀" is 2 UTF-16 code units, "hello" is (2, 5)
+    let before_emoji = fs("😀hello", Some((2, 5)));
+    assert_eq!(expected_for_selection(&before_emoji, "wifi").as_deref(), Some("😀wifi"));
+
+    // Selection overwritten by wrong keys -> Unrestored without blind Backspaces
+    let mut wrong_ops = FakeVerify::new(vec![Some(fs("w i f i", Some((7, 0))))], vec![], kb_en.clone());
+    assert_eq!(verify_typed_keys(&before_hello, "wifi", 4, &kb_en, &mut wrong_ops).await, KeyVerifyOutcome::Unrestored);
+    assert_eq!(wrong_ops.backspaces, 0);
+
+    // Selection untouched (no keys landed) -> safe FallbackPaste
+    let mut untouched_ops = FakeVerify::new(vec![Some(before_hello.clone())], vec![], kb_en.clone());
+    assert_eq!(
+        verify_typed_keys(&before_hello, "wifi", 4, &kb_en, &mut untouched_ops).await,
+        KeyVerifyOutcome::FallbackPaste
+    );
+    assert_eq!(untouched_ops.backspaces, 0);
+}
+
+#[tokio::test]
+async fn key_misses_are_per_device_and_errors_after_keys_sent_never_claim_not_sent() {
+    let d1 = crate::core::tests::test_daemon("key-misses-a");
+    let d2 = crate::core::tests::test_daemon("key-misses-b");
+    {
+        let mut g1 = d1.inner.lock().await;
+        for _ in 0..KEY_MISSES_MAX {
+            record_key_miss(&mut g1);
+        }
+        assert_eq!(g1.dev.key_misses, KEY_MISSES_MAX);
+    }
+    {
+        let g2 = d2.inner.lock().await;
+        assert_eq!(g2.dev.key_misses, 0, "misses on one device must not affect another");
+    }
+
+    let upgraded = error_after_keys_sent(Error::preflight("ax snapshot failed"));
+    match upgraded {
+        Error::Action { delivery, .. } => assert_eq!(delivery, Delivery::Sent),
+        other => panic!("expected Action error, got {other:?}"),
+    }
+    let unknown = error_after_keys_sent(Error::action(Delivery::Unknown, FailureStage::Send, "hid dropped"));
+    match unknown {
+        Error::Action { delivery, .. } => assert_eq!(delivery, Delivery::Unknown),
+        other => panic!("expected Action error, got {other:?}"),
+    }
+}
+
+/// The passcode keypad on a foldable iPhone's lock screen (iPhone19,4 inner display, 669x951 points upright, iOS
+/// 27.2.1), as the accessibility service gives it: SpringBoard's elements in the panel's portrait points, the
+/// application element in screen points. `keys` are the centres of 0..9; held sideways on 2026-12-14 the daemon
+/// logged [`SIDEWAYS_KEYS`]
+fn iphone_keypad(screen: ScreenSize, keys: [(f64, f64); 10]) -> elements::Source {
+    let spring = |label: String, xc_type: i64, frame: (f64, f64, f64, f64)| ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id: 1, is_app: false }),
+        parent: Some(0),
+        depth: 1,
+        label,
+        frame: Some(frame),
+        xc_type,
+        is_element: true,
+        enabled: true,
+        visible: true,
+        ..Default::default()
+    };
+    let app = ictl_ax::Element {
+        object: Some(ictl_ax::ObjectRef { pid: 36, id: 0, is_app: true }),
+        frame: Some((0.0, 0.0, screen.width, screen.height)),
+        xc_type: 2,
+        is_element: true,
+        visible: true,
+        ..Default::default()
+    };
+    let mut els = vec![app];
+    // Key (xc_type 20), 80 points square round its centre
+    els.extend(keys.iter().enumerate().map(|(d, c)| spring(d.to_string(), 20, (c.0 - 40.0, c.1 - 40.0, 80.0, 80.0))));
+    ictl_ax::node::to_node(&els, &[], screen.width, screen.height, &std::collections::HashSet::new(), true)
+}
+
+/// Key centres 0..9 of the sideways foldable's lock screen keypad, as the daemon logged them (panel portrait points)
+const SIDEWAYS_KEYS: [(f64, f64); 10] = [
+    (526.0, 476.0),
+    (238.0, 578.0),
+    (238.0, 476.0),
+    (238.0, 374.0),
+    (334.0, 578.0),
+    (334.0, 476.0),
+    (334.0, 374.0),
+    (430.0, 578.0),
+    (430.0, 476.0),
+    (430.0, 374.0),
+];
+const FOLDABLE_PANEL: ScreenSize = ScreenSize { width: 669.0, height: 951.0 };
+
+/// Held sideways either way, the lock screen keypad is turned to the screen and is a phone keypad there, and every
+/// key's tap goes back to the key that has its digit: the place the phone gave for it. Top edge to the right is the
+/// read the daemon logged ([`SIDEWAYS_KEYS`])
+#[test]
+fn a_sideways_iphone_lock_screen_keypad_is_turned_to_the_screen() {
+    // the keypad as the screen shows it, held sideways (951x669)
+    let on_screen: [(i64, i64); 10] = [
+        (475, 526),
+        (373, 238),
+        (475, 238),
+        (577, 238),
+        (373, 334),
+        (475, 334),
+        (577, 334),
+        (373, 430),
+        (475, 430),
+        (577, 430),
+    ];
+    for rot in [Rotation::TopToRight, Rotation::TopToLeft] {
+        let panel: [(f64, f64); 10] =
+            std::array::from_fn(|d| rot.to_portrait((on_screen[d].0 as f64, on_screen[d].1 as f64), FOLDABLE_PANEL));
+        if rot == Rotation::TopToRight {
+            assert_eq!(panel, SIDEWAYS_KEYS, "the logged read is this keypad with the top edge to the right");
+        }
+        for size in [FOLDABLE_PANEL, rot.orient(FOLDABLE_PANEL)] {
+            let mut src = iphone_keypad(size, panel);
+            let screen = lock_screen_on_screen(&mut src, size, rot, false, true);
+            assert_eq!((screen.width, screen.height), (951.0, 669.0), "{rot:?}: the app element's size either way");
+            let pad = elements::keypad(&Tree::of(&src, screen).elements).expect("a phone keypad on the screen");
+            assert_eq!(pad, on_screen, "{rot:?}");
+            for (d, at) in pad.iter().enumerate() {
+                let back = rot.to_portrait((at.0 as f64, at.1 as f64), FOLDABLE_PANEL);
+                let want = panel[d];
+                assert!((back.0 - want.0).abs() <= 1.0 && (back.1 - want.1).abs() <= 1.0, "{rot:?} {d}: {back:?}");
+            }
+        }
+    }
+}
+
+/// Turned the wrong way, or not turned, the same keypad is no phone keypad: no key is pressed
+#[test]
+fn a_sideways_keypad_turned_wrongly_is_refused() {
+    let screen = Rotation::TopToRight.orient(FOLDABLE_PANEL);
+    for rot in [Rotation::TopToLeft, Rotation::UpsideDown] {
+        let mut src = iphone_keypad(screen, SIDEWAYS_KEYS);
+        let s = lock_screen_on_screen(&mut src, screen, rot, false, true);
+        assert!(elements::keypad(&Tree::of(&src, s).elements).is_none(), "{rot:?}");
+    }
+    let src = iphone_keypad(screen, SIDEWAYS_KEYS);
+    assert!(elements::keypad(&Tree::of(&src, screen).elements).is_none(), "unturned");
+}
+
+/// A keypad in no known layout (here 0 before 1 2 3, where no key is on a phone keypad) is refused turned or not
+#[test]
+fn an_unknown_keypad_layout_is_refused() {
+    let mut keys = SIDEWAYS_KEYS;
+    keys[0] = (142.0, 476.0);
+    let mut src = iphone_keypad(FOLDABLE_PANEL, keys);
+    let s = lock_screen_on_screen(&mut src, FOLDABLE_PANEL, Rotation::TopToRight, false, true);
+    assert!(elements::keypad(&Tree::of(&src, s).elements).is_none());
+}
+
+/// Upright, on an iPad (turned in `ax_render` already), or with an app in front (screen points), the read is left
+/// as it is
+#[test]
+fn only_an_iphone_springboard_turned_sideways_is_turned_here() {
+    let upright: [(f64, f64); 10] = std::array::from_fn(|d| {
+        // inside 669 points both ways, so no key is off either screen
+        if d == 0 {
+            (334.0, 556.0)
+        } else {
+            (((d - 1) % 3) as f64 * 96.0 + 238.0, ((d - 1) / 3) as f64 * 102.0 + 250.0)
+        }
+    });
+    let cases = [
+        (FOLDABLE_PANEL, Rotation::Portrait, false, true),
+        (Rotation::TopToRight.orient(FOLDABLE_PANEL), Rotation::TopToRight, true, true),
+        (Rotation::TopToRight.orient(FOLDABLE_PANEL), Rotation::TopToRight, false, false),
+    ];
+    for (size, rot, ipad, springboard) in cases {
+        let mut src = iphone_keypad(size, upright);
+        let s = lock_screen_on_screen(&mut src, size, rot, ipad, springboard);
+        assert_eq!((s.width, s.height), (size.width, size.height));
+        let pad = elements::keypad(&Tree::of(&src, s).elements).expect("left as a phone keypad");
+        assert_eq!(pad[0], (334, 556), "{rot:?} ipad {ipad} springboard {springboard}");
+    }
+}
+
+/// A tap goes by the rotation the keypad was read in; once the screen has turned (or can't be read) none goes out
+#[test]
+fn a_tap_goes_by_the_rotation_the_keypad_was_read_in() {
+    use Rotation::*;
+    let pinned = |r| {
+        let mut p = RotationPin::default();
+        p.keys_read(r);
+        p
+    };
+    assert_eq!(pinned(Some(TopToRight)).for_tap(Some(TopToRight)), Ok(Some(TopToRight)));
+    assert_eq!(pinned(Some(Portrait)).for_tap(Some(Portrait)), Ok(Some(Portrait)));
+    assert!(pinned(Some(TopToRight)).for_tap(Some(Portrait)).is_err());
+    assert!(pinned(Some(Portrait)).for_tap(Some(TopToLeft)).is_err());
+    assert!(pinned(Some(TopToRight)).for_tap(None).is_err());
+    // unturned read (rotation unreadable at read time): only Portrait matches the unturned coordinates; non-Portrait
+    // or still-unreadable rotation is refused so portrait points are never transformed as landscape
+    assert_eq!(pinned(None).for_tap(Some(Portrait)), Ok(Some(Portrait)));
+    assert!(pinned(None).for_tap(Some(TopToLeft)).is_err());
+    assert!(pinned(None).for_tap(Some(TopToRight)).is_err());
+    assert!(pinned(None).for_tap(Some(UpsideDown)).is_err());
+    assert!(pinned(None).for_tap(None).is_err());
+    // no keypad read yet (Unset): passes through whatever rotation is measured
+    assert_eq!(RotationPin::default().for_tap(Some(TopToLeft)), Ok(Some(TopToLeft)));
+    assert_eq!(RotationPin::default().for_tap(None), Ok(None));
+}
+
+/// Unlocking: keypad read sideways, digit 1 tapped, phone turned upright, the field read (in portrait), digit 2: the
+/// pin still says sideways, so digit 2's sideways point isn't sent as a portrait one (it could hit another key)
+#[test]
+fn a_turn_between_two_digits_stops_the_next_tap() {
+    let mut pin = RotationPin::default();
+    pin.keys_read(Some(Rotation::TopToRight));
+    assert!(pin.for_tap(Some(Rotation::TopToRight)).is_ok(), "digit 1");
+    // the passcode field read between the digits doesn't pin (NativeScreen::passcode_field uses read_turned, which
+    // has no access to the pin; only read_keys sets it)
+    assert!(pin.for_tap(Some(Rotation::Portrait)).is_err(), "digit 2 after the turn");
+    // turned back as it was read: the keys are where the read had them again
+    assert_eq!(pin.for_tap(Some(Rotation::TopToRight)), Ok(Some(Rotation::TopToRight)));
+}
+
+/// A foldable unfolded with SpringBoard in front (Home Screen, a system prompt): SpringBoard's application element
+/// kept the cover display's frame, 466x678, while the inner display (669x951) was lit, so the read's screen and the
+/// size touches were mapped with were the cover's and taps missed (iPhone19,4, iOS 27.3, #392). A frame that is
+/// another display's size is replaced, by the display in use turned like the frame; a frame of another shape (a
+/// floating window) gives no size; a frame of the display's shape is kept
+#[test]
+fn a_foldable_read_takes_the_size_of_the_display_in_use() {
+    let size = |w, h| ScreenSize { width: w, height: h };
+    let (cover, inner) = (size(466.0, 678.0), size(669.0, 951.0));
+    let both = [cover, inner];
+    let unfolded = |root| read_screen_size(Some(root), Some(inner), &both);
+    assert_eq!(unfolded(cover), Some(inner), "SpringBoard with the cover's frame");
+    assert_eq!(unfolded(size(678.0, 466.0)), Some(size(951.0, 669.0)), "turned");
+    assert_eq!(unfolded(inner), Some(inner), "an app in front");
+    assert_eq!(unfolded(size(951.0, 669.0)), Some(size(951.0, 669.0)));
+    // a frame of the display's shape that is no display's size (a zoomed display) is kept
+    assert_eq!(unfolded(size(600.0, 853.0)), Some(size(600.0, 853.0)));
+    assert_eq!(unfolded(size(853.0, 600.0)), Some(size(853.0, 600.0)), "zoomed, turned");
+    // a window of another shape is no screen: the caller keeps the size recorded before. Spotlight ("Siri AI")
+    // floats at 550.67x351.67 over the inner display held sideways, its keyboard's keys below y = 352
+    assert_eq!(unfolded(size(550.666_666_666_666_6, 351.666_666_666_666_7)), None, "Spotlight's window");
+    assert_eq!(unfolded(size(600.0, 900.0)), None, "a window not filling the screen");
+    // just inside and just outside the shape margin (2%) of the inner display's 951/669
+    assert_eq!(unfolded(size(669.0, 951.0 * 1.019)), Some(size(669.0, 951.0 * 1.019)));
+    assert_eq!(unfolded(size(669.0, 951.0 * 1.021)), None);
+    // folded, a floating window over the cover display
+    assert_eq!(read_screen_size(Some(size(551.0, 352.0)), Some(cover), &both), None, "folded, floating");
+    // folded: the inner frame left by an app would be replaced by the cover's
+    assert_eq!(read_screen_size(Some(inner), Some(cover), &both), Some(cover));
+    // one display (no display chosen, no sizes): the frame, as before
+    assert_eq!(read_screen_size(Some(size(430.0, 932.0)), None, &[]), Some(size(430.0, 932.0)));
+    assert_eq!(read_screen_size(Some(size(932.0, 430.0)), None, &[]), Some(size(932.0, 430.0)));
+    // no usable frame: the caller falls back to the size recorded for the phone
+    assert_eq!(read_screen_size(None, Some(inner), &both), None);
+    assert_eq!(read_screen_size(Some(size(0.0, 0.0)), Some(inner), &both), None);
+}
+
+/// After a fold or unfold the display in use is recorded at once, so the first screenshot and touch use its size; a
+/// recorded size that is no display's (a frame the read kept) is left alone, or the two would overwrite each other
+#[test]
+fn a_fold_records_the_new_display_size_once() {
+    let size = |w, h| ScreenSize { width: w, height: h };
+    let (cover, inner) = (size(466.0, 678.0), size(669.0, 951.0));
+    let both = [cover, inner];
+    assert_eq!(display_size_to_record(Some(cover), inner, &both), Some(inner), "unfolded");
+    assert_eq!(display_size_to_record(Some(size(951.0, 669.0)), cover, &both), Some(cover), "folded, recorded turned");
+    assert_eq!(display_size_to_record(Some(inner), inner, &both), None, "already recorded");
+    assert_eq!(display_size_to_record(None, inner, &both), Some(inner), "nothing recorded yet");
+    assert_eq!(display_size_to_record(Some(size(600.0, 900.0)), inner, &both), None, "a size the read kept");
+}
+
+/// On a foldable's inner display (the largest of several displays), SpringBoard gives its elements in the panel's
+/// upright points, as an iPad does: `ax_render` turns them there too, reads SpringBoard's rotation from the phone
+/// while SpringBoard or a floating window is in front, and turns the screen size with them. Measured on iPhone19,4,
+/// iOS 27.3, unfolded: the home screen's Phone icon at (284,48) in the panel's points lands at (903,284) held top to
+/// the right and (221,884) held upside down
+#[test]
+fn a_foldable_inner_display_turns_springboard_like_an_ipad() {
+    let size = |w, h| ScreenSize { width: w, height: h };
+    let (cover, inner) = (size(466.0, 678.0), size(669.0, 951.0));
+    let both = [cover, inner];
+    assert!(turns_like_an_ipad(Some(inner), &both), "unfolded");
+    assert!(!turns_like_an_ipad(Some(cover), &both), "folded: the cover gives screen points");
+    assert!(!turns_like_an_ipad(Some(inner), &[inner]), "one display");
+    assert!(!turns_like_an_ipad(None, &both), "no display known");
+
+    // which reads turn SpringBoard, and how they find its rotation
+    assert!(turns_springboard(false, true, true, false), "inner display, home screen");
+    assert!(turns_springboard(false, true, false, true), "inner display, SpringBoard over an app");
+    assert!(!turns_springboard(false, true, false, false), "inner display, an app alone: screen points");
+    assert!(!turns_springboard(false, false, true, true), "cover display or one display");
+    assert!(turns_springboard(true, false, true, false), "iPad as before");
+    assert_eq!(rotation_check(true, true, Some(false)), None, "inner home screen: read from the phone");
+    assert_eq!(rotation_check(true, false, None), None, "inner floating window with overlay: read from the phone");
+    assert_eq!(rotation_check(true, false, Some(true)), Some(Some(true)), "over a full-screen app: its frame confirms");
+    assert_eq!(rotation_check(false, true, Some(true)), Some(Some(true)), "iPad as before");
+
+    // the read's size is the inner display upright (the cover's frame replaced): turned with SpringBoard
+    assert_eq!(springboard_screen(inner, Some(Rotation::TopToRight), true), size(951.0, 669.0));
+    assert_eq!(springboard_screen(inner, Some(Rotation::UpsideDown), true), inner);
+    assert_eq!(springboard_screen(inner, None, true), inner, "rotation not known");
+    let ipad = size(1133.0, 744.0);
+    assert_eq!(springboard_screen(ipad, Some(Rotation::TopToRight), false), ipad, "an iPad's frame is turned already");
+
+    let centre = |r: ictl_ui::Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let phone = |x, y| ictl_ui::Rect { x, y, w: 64.0, h: 64.0 };
+    let landscape = springboard_screen(inner, Some(Rotation::TopToRight), true);
+    assert_eq!(centre(Rotation::TopToRight.screen_rect(phone(252.0, 16.0), landscape)), (903.0, 284.0));
+    let upside_down = springboard_screen(inner, Some(Rotation::UpsideDown), true);
+    assert_eq!(centre(Rotation::UpsideDown.screen_rect(phone(416.0, 35.0), upside_down)), (221.0, 884.0));
+}
+
+/// Regression for #405 review items:
+/// 1) A landscape-shaped floating window (Spotlight "Siri AI", 551x352) over a portrait foldable inner display with a
+///    SpringBoard overlay ("Allow Paste") must NOT confirm a stale landscape `last_rotation`; `ax_render` filters the
+///    floating frame first, reads live `Portrait` rotation, keeps portrait screen size 669x951, and leaves the portrait
+///    overlay unrotated.
+/// 2) Unlock (`SpringBoardRotation::Measured`) on the inner display makes zero duplicate `native_rotation` calls inside
+///    `ax_render_with_rotation`, turns SpringBoard once, and `turned_in_render == true` skips a second turn.
+#[tokio::test]
+async fn foldable_inner_floating_window_with_overlay_reads_live_rotation_and_skips_double_turn_on_unlock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = crate::core::tests::test_daemon("foldable-inner-render");
+    let rotation_calls = Arc::new(AtomicUsize::new(0));
+    let live_rot = Arc::new(std::sync::Mutex::new(Some(Rotation::Portrait)));
+    {
+        let calls = rotation_calls.clone();
+        let rot = live_rot.clone();
+        *d.test_interface_rotation.lock().unwrap() = Some(Arc::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            *rot.lock().unwrap()
+        }));
+    }
+
+    let ep = ictl_device::Endpoint {
+        udid: "TEST-FOLDABLE-INNER".into(),
+        device_id: 12,
+        link: ictl_device::Link::Usb,
+        network_address: None,
+    };
+    let cover_size = ScreenSize { width: 466.0, height: 678.0 };
+    let inner_size = ScreenSize { width: 669.0, height: 951.0 };
+    let displays = [
+        ictl_device::display::DeviceDisplay {
+            id: 1,
+            unique_id: "987-654-321".into(),
+            active: false,
+            primary: true,
+            name: Some("Cover".into()),
+            integrated: Some(true),
+            points: Some(cover_size),
+        },
+        ictl_device::display::DeviceDisplay {
+            id: 2,
+            unique_id: "123-456-789".into(),
+            active: true,
+            primary: false,
+            name: Some("Inner".into()),
+            integrated: Some(true),
+            points: Some(inner_size),
+        },
+    ];
+
+    let (mut tunnel, _peer) = ictl_device::Tunnel::for_test_duplex();
+    tunnel.seed_displays_for_test(&displays);
+
+    let mut g = d.inner.lock().await;
+    g.conn.set_device_for_test(Some(ictl_device::Device::from_endpoint(&ep)));
+    g.conn.info = Some(ictl_device::DeviceInfo {
+        udid: ep.udid.clone(),
+        name: "Foldable".into(),
+        product_type: "iPhone19,4".into(),
+        product_version: "27.3".into(),
+    });
+    g.conn.state = crate::machine::DeviceState::Ready;
+    g.persisted.record_screen(&ep.udid, inner_size);
+    g.session.tunnel = Some(tunnel);
+
+    // 1) Stale landscape rotation (< 1 s ago) while inner display is now Portrait with a landscape-shaped floating
+    //    window (551x352) and an "Allow Paste" SpringBoard overlay: must read live Portrait and NOT rotate the overlay.
+    d.observe_rotation(&mut g, Rotation::TopToRight, crate::core::RotationSource::SpringBoard).await;
+    let floating = ictl_device::ax::AxScreen {
+        app: vec![ictl_ax::Element {
+            xc_type: 2,
+            frame: Some((0.0, 0.0, 551.0, 352.0)),
+            visible: true,
+            enabled: true,
+            ..Default::default()
+        }],
+        app_complete: true,
+        app_cutoff: None,
+        overlays: vec![ictl_ax::Element {
+            xc_type: 9,
+            label: "Allow Paste".into(),
+            frame: Some((200.0, 400.0, 120.0, 44.0)),
+            visible: true,
+            enabled: true,
+            ..Default::default()
+        }],
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 500,
+        springboard_front: false,
+        at: Instant::now(),
+    };
+    let (src, size, _) = d.ax_render(&mut g, &floating).await.unwrap();
+    assert_eq!(rotation_calls.load(Ordering::SeqCst), 1, "floating window must trigger live rotation check");
+    assert_eq!(size, inner_size, "portrait inner display size restored from live Portrait rotation");
+    let allow = src.nodes().find(|n| n.label == "Allow Paste").expect("overlay present");
+    assert_eq!(
+        (allow.frame.x, allow.frame.y, allow.frame.w, allow.frame.h),
+        (200.0, 400.0, 120.0, 44.0),
+        "portrait overlay must not be rotated as landscape"
+    );
+
+    // 2) Unlock path passes SpringBoardRotation::Measured(Some(TopToRight)): zero duplicate rotation calls in
+    //    ax_render_with_rotation, SpringBoard element is turned once to (903, 284), and turned_in_render skips a 2nd turn.
+    let home = ictl_device::ax::AxScreen {
+        app: vec![
+            ictl_ax::Element {
+                xc_type: 2,
+                frame: Some((0.0, 0.0, cover_size.width, cover_size.height)),
+                visible: true,
+                enabled: true,
+                ..Default::default()
+            },
+            ictl_ax::Element {
+                parent: Some(0),
+                depth: 1,
+                xc_type: 44,
+                label: "Phone".into(),
+                frame: Some((252.0, 16.0, 64.0, 64.0)),
+                visible: true,
+                enabled: true,
+                ..Default::default()
+            },
+        ],
+        app_complete: true,
+        app_cutoff: None,
+        overlays: Vec::new(),
+        overlays_complete: true,
+        overlays_cutoff: None,
+        app_pid: 100,
+        springboard_front: true,
+        at: Instant::now(),
+    };
+    let (mut src, size, _) = d
+        .ax_render_with_rotation(&mut g, &home, SpringBoardRotation::Measured(Some(Rotation::TopToRight)))
+        .await
+        .unwrap();
+    assert_eq!(rotation_calls.load(Ordering::SeqCst), 1, "Measured rotation must not query lockdown again");
+    assert_eq!(size, ScreenSize { width: 951.0, height: 669.0 });
+    let turned_in_render = g
+        .session
+        .tunnel
+        .as_ref()
+        .is_some_and(|t| turns_like_an_ipad(t.current_display().and_then(|d| d.points), t.display_sizes()));
+    assert!(turned_in_render);
+    let final_size = lock_screen_on_screen(&mut src, size, Rotation::TopToRight, turned_in_render, true);
+    assert_eq!(final_size, ScreenSize { width: 951.0, height: 669.0 });
+    let phone = src.nodes().find(|n| n.label == "Phone").expect("Phone icon present");
+    assert_eq!((phone.frame.x + phone.frame.w / 2.0, phone.frame.y + phone.frame.h / 2.0), (903.0, 284.0));
 }

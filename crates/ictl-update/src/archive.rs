@@ -1,10 +1,11 @@
 //! The release metadata and signature are deliberately separate: verify the exact response bytes
 //! with an embedded key before parsing any download instructions. The same signed manifest covers the managed
 //! archive (`iphone-control-vX.Y.Z-<target>.tar.gz`) and, on Linux, the Debian package
-//! (`iphone-control_X.Y.Z_<arch>.deb`), each in its own `<asset>.manifest.json` beside it.
+//! (`iphone-control_X.Y.Z_<arch>.deb`), each with its own manifest beside it
+//! ([`manifest_name`]).
+use ictl_fs::unixfs::PermissionsExt;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -107,7 +108,29 @@ pub(super) fn keys() -> anyhow::Result<&'static str> {
         .context(ictl_l10n::tr!("这个版本没有内置更新用的公钥", "this build has no update trust key"))
 }
 
-/// Downloads `<asset>.manifest.json` and its signature from release `version` of `publisher` and checks both
+/// What `packaging/release.py` calls an asset's manifest: an archive's is named without `.tar.gz`, a .deb's with `.deb`
+pub(super) fn manifest_name(asset: &str) -> String {
+    format!("{}.manifest.json", asset.strip_suffix(".tar.gz").unwrap_or(asset))
+}
+
+async fn signed_manifest_from(
+    client: &Client,
+    base: &str,
+    keys: &str,
+    publisher: &str,
+    target: &str,
+    version: &str,
+    asset: &str,
+) -> anyhow::Result<Manifest> {
+    let url = format!("{base}/{}", manifest_name(asset));
+    let mut raw = Vec::new();
+    let mut sig = Vec::new();
+    download(client, &url, MAX_MANIFEST, &mut raw).await?;
+    download(client, &format!("{url}.sig"), 64, &mut sig).await?;
+    verify(&raw, &sig, keys, publisher, target, version, asset)
+}
+
+/// Downloads the manifest of `asset` and its signature from release `version` of `publisher` and checks both
 /// against the trusted keys and this exact asset
 pub(super) async fn signed_manifest(
     client: &Client,
@@ -116,12 +139,8 @@ pub(super) async fn signed_manifest(
     version: &str,
     asset: &str,
 ) -> anyhow::Result<Manifest> {
-    let url = format!("https://github.com/{publisher}/releases/download/v{version}/{asset}.manifest.json");
-    let mut raw = Vec::new();
-    let mut sig = Vec::new();
-    download(client, &url, MAX_MANIFEST, &mut raw).await?;
-    download(client, &format!("{url}.sig"), 64, &mut sig).await?;
-    verify(&raw, &sig, keys()?, publisher, target, version, asset)
+    let base = format!("https://github.com/{publisher}/releases/download/v{version}");
+    signed_manifest_from(client, &base, keys()?, publisher, target, version, asset).await
 }
 
 /// The tar archive's name for a release and target
@@ -178,7 +197,7 @@ fn extract(archive: &Path, root: &str, candidate: &Path) -> anyhow::Result<()> {
             "{}",
             ictl_l10n::tr!("发布包里有不该有的路径或链接", "unexpected path or link in release archive")
         );
-        if name.file_name().is_some_and(|n| n == "iphone-control") {
+        if name.file_name().is_some_and(|n| n == crate::PROGRAM) {
             ensure!(
                 !found && (1..=MAX_EXPANDED).contains(&item.size()) && item.header().mode()? & 0o111 != 0,
                 "{}",
@@ -212,7 +231,7 @@ fn unpack(m: &Manifest, stage: &Path) -> anyhow::Result<PathBuf> {
         "{}",
         ictl_l10n::tr!("发布包的摘要或大小对不上", "release archive digest or size mismatch")
     );
-    let candidate = stage.join("candidate");
+    let candidate = stage.join(if cfg!(windows) { "candidate.exe" } else { "candidate" });
     extract(&archive, m.asset.trim_end_matches(".tar.gz"), &candidate)?;
     Ok(candidate)
 }
@@ -238,7 +257,9 @@ pub(super) async fn stage(
 
 pub(super) async fn preflight(candidate: &Path, version: &str) -> anyhow::Result<()> {
     // "text file busy" (ETXTBSY): another thread forked while the candidate was still open for writing, and the
-    // child's copy of that descriptor lives until it execs. It is gone in a moment, so try again
+    // child's copy of that descriptor lives until it execs. It is gone in a moment, so try again. On Windows
+    // ERROR_SHARING_VIOLATION: a virus scanner is still looking at the new file
+    const BUSY: i32 = if cfg!(windows) { 32 } else { libc::ETXTBSY };
     let mut busy = 0;
     let out = loop {
         let mut cmd = tokio::process::Command::new(candidate);
@@ -247,7 +268,7 @@ pub(super) async fn preflight(candidate: &Path, version: &str) -> anyhow::Result
             .await
             .context(ictl_l10n::tr!("新版本程序运行 --version 超时", "candidate --version timed out"))?
         {
-            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && busy < 20 => {
+            Err(e) if e.raw_os_error() == Some(BUSY) && busy < 20 => {
                 busy += 1;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -293,6 +314,7 @@ mod tests {
         k.public_key().as_ref().iter().map(|v| format!("{v:02x}")).collect()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_candidate_runs_once_it_is_no_longer_open_for_writing() {
         // the race behind "text file busy": the candidate is still open for writing somewhere when it is run
@@ -309,6 +331,7 @@ mod tests {
         released.await.unwrap();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn verifies_publisher_signed_bytes_before_staging_an_executable() {
         let root = tempfile::tempdir().unwrap();
@@ -435,5 +458,108 @@ mod tests {
         for asset in [archive_asset("0.2.3", "linux-x86_64"), "iphone-control_0.2.3_arm64.deb".into()] {
             assert!(verify(&bytes, sig.as_ref(), &trusted, "example/update", "linux-x86_64", "0.2.3", &asset).is_err());
         }
+    }
+
+    /// `signed_manifest` downloads `<base>.manifest.json{,.sig}` for tar archives (without `.tar.gz`) and
+    /// `<deb>.manifest.json{,.sig}` for Debian packages (keeping `.deb`)
+    #[tokio::test]
+    async fn signed_manifest_requests_published_name_for_archives_and_debs() {
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let key = key();
+        let trusted = hex(&key);
+
+        let sign_doc = |target: &str, asset: &str| {
+            let doc = json!({
+                "schema": 1,
+                "publisher": "example/update",
+                "target": target,
+                "version": "0.5.4",
+                "asset": asset,
+                "sha256": "ab".repeat(32),
+                "size": 4096,
+                "unattended": false
+            });
+            let raw = serde_json::to_vec(&doc).unwrap();
+            let sig = key.sign(&raw).as_ref().to_vec();
+            (raw, sig)
+        };
+
+        let archive = archive_asset("0.5.4", "linux-x86_64");
+        let deb = "iphone-control_0.5.4_amd64.deb";
+        let (archive_raw, archive_sig) = sign_doc("linux-x86_64", &archive);
+        let (deb_raw, deb_sig) = sign_doc("linux-x86_64", deb);
+
+        let files: HashMap<String, Vec<u8>> = HashMap::from([
+            ("/iphone-control-v0.5.4-linux-x86_64.manifest.json".into(), archive_raw),
+            ("/iphone-control-v0.5.4-linux-x86_64.manifest.json.sig".into(), archive_sig),
+            ("/iphone-control_0.5.4_amd64.deb.manifest.json".into(), deb_raw),
+            ("/iphone-control_0.5.4_amd64.deb.manifest.json.sig".into(), deb_sig),
+        ]);
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let first_line = std::str::from_utf8(&req).unwrap().lines().next().unwrap();
+                let path = first_line.split_whitespace().nth(1).unwrap().to_owned();
+                let resp = match files.get(&path) {
+                    Some(body) => {
+                        let mut head =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+                                .into_bytes();
+                        head.extend_from_slice(body);
+                        head
+                    }
+                    None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                };
+                paths.push(path);
+                socket.write_all(&resp).await.unwrap();
+            }
+            paths
+        });
+
+        let got_archive =
+            signed_manifest_from(&http, &base, &trusted, "example/update", "linux-x86_64", "0.5.4", &archive)
+                .await
+                .unwrap();
+        assert_eq!(got_archive.asset, archive);
+
+        let got_deb =
+            signed_manifest_from(&http, &base, &trusted, "example/update", "linux-x86_64", "0.5.4", deb).await.unwrap();
+        assert_eq!(got_deb.asset, deb);
+
+        let paths = server.await.unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                "/iphone-control-v0.5.4-linux-x86_64.manifest.json",
+                "/iphone-control-v0.5.4-linux-x86_64.manifest.json.sig",
+                "/iphone-control_0.5.4_amd64.deb.manifest.json",
+                "/iphone-control_0.5.4_amd64.deb.manifest.json.sig",
+            ]
+        );
+
+        for target in ["linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64"] {
+            assert_eq!(
+                manifest_name(&archive_asset("0.5.4", target)),
+                format!("iphone-control-v0.5.4-{target}.manifest.json")
+            );
+        }
+        assert_eq!(manifest_name("iphone-control_0.5.4_arm64.deb"), "iphone-control_0.5.4_arm64.deb.manifest.json");
     }
 }

@@ -11,10 +11,10 @@
   </p>
 
   <p>
-    <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat" alt="Release"></a>
-    <img src="https://img.shields.io/badge/iOS-27%2B%20recommended%20%C2%B7%2017%2B%20supported-black?style=flat&logo=apple" alt="iOS: 27+ recommended, 17+ supported">
-    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS-blue?style=flat" alt="Platform: Linux and macOS">
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat" alt="License"></a>
+    <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat&labelColor=17150F&color=F04A1E" alt="Release"></a>
+    <img src="https://img.shields.io/badge/iOS-27%2B%20recommended%20%C2%B7%2017%2B%20supported-2A251B?style=flat&labelColor=17150F&logo=apple&logoColor=FCF7EC" alt="iOS: 27+ recommended, 17+ supported">
+    <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS-5C564A?style=flat&labelColor=17150F" alt="Platform: Linux and macOS">
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat&labelColor=17150F&color=F6C445" alt="License"></a>
     <br>
     <a href="https://glama.ai/mcp/servers/Derrors/iphone-control"><img src="https://glama.ai/mcp/servers/Derrors/iphone-control/badges/score.svg" alt="Derrors/iphone-control MCP server"></a>
     <a href="https://mcpservers.org/servers/derrors/iphone-control"><img src="https://mcpservers.org/badge.svg" alt="Listed on mcpservers.org"></a>
@@ -80,13 +80,16 @@ A background daemon owns the phone. AI clients on the same machine connect over 
 
 ## Quick Start
 
-You need an iPhone or iPad on iOS 17 or later and a cable that carries **data**. You also need a Mac (macOS 11+) or a Linux machine (x86_64 or arm64). On iOS 26 and earlier you also need a free Apple ID; use one made just for this.
+You need an iPhone or iPad on iOS 17 or later and a cable that carries **data**. You also need a Mac (macOS 11+), a Linux machine (x86_64 or arm64) or, experimentally, Windows 11 (x86_64). On iOS 26 and earlier you also need a free Apple ID; use one made just for this.
 
 **1. Install**
 
 ```bash
 # macOS or Linux: signed installer (verifies the Ed25519 manifest and SHA-256)
 curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+
+# Windows 11, experimental (PowerShell, not as administrator)
+irm https://github.com/Derrors/iphone-control/releases/latest/download/install.ps1 | iex
 
 # Homebrew
 brew install derrors/tap/iphone-control && brew services start iphone-control
@@ -98,9 +101,10 @@ sudo apt install ./iphone-control_<version>_amd64.deb && systemctl --user enable
 <details>
 <summary>Installer details</summary>
 
-- The installer downloads the build for your machine and verifies it, which needs Python 3 and OpenSSL 3. It installs to `~/.local/bin` and registers a per-user service (launchd on macOS, systemd on Linux). Run it as your regular user.
+- On macOS and Linux, the installer downloads the build for your machine and verifies it, which needs Python 3 and OpenSSL 3. It installs to `~/.local/bin` and registers a per-user service (launchd on macOS, systemd on Linux). Run it as your regular user.
 - Upgrade with `iphone-control update`. Uninstall with `sh iphone-control-install.sh --uninstall`; your data is kept.
 - Linux needs the system `usbmuxd` (`sudo apt install usbmuxd`).
+- Windows 11 is experimental and needs Apple's Apple Devices app, see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
 - Intel Mac builds are cross-compiled and have been tested under Rosetta only.
 - Coming from upstream v0.2.0? See the [legacy instructions](https://derrors.github.io/iphone-control/en/guide/getting-started#legacy-script).
 

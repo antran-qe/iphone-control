@@ -40,7 +40,7 @@ iphone-control 让 AI agent（例如 Claude、Codex）通过 USB 或 Wi-Fi 操�
 
 | | |
 |---|---|
-| 主机 | Linux，x86_64 或 arm64：一行命令安装、Homebrew 或 deb 包（Debian 12+、Ubuntu 22.04+），要系统的 usbmuxd；也可以用 Rust 1.89+ 从源码编译<br>macOS 11 及以上，Apple Silicon 或 Intel（Intel 的包从 0.2.14 起提供）：一行命令安装或 Homebrew，也可以从源码编译，见 [macOS](../deploy/macos)<br>不支持 Windows |
+| 主机 | Linux，x86_64 或 arm64：一行命令安装、Homebrew 或 deb 包（Debian 12+、Ubuntu 22.04+），要系统的 usbmuxd；也可以用 Rust 1.89+ 从源码编译<br>macOS 11 及以上，Apple Silicon 或 Intel（Intel 的包从 0.2.14 起提供）：一行命令安装或 Homebrew，也可以从源码编译，见 [macOS](../deploy/macos)<br>Windows 11，x86_64：实验性支持，一行命令安装，也可以从源码编译，见 [Windows](../deploy/windows) |
 | 手机 | iPhone 或 iPad，iOS 17 及以上。**推荐 iOS 27 及以上**（原生控制）；iOS 17–26 经 WebDriverAgent |
 | 已在真机验证 | iPhone 18 Pro Max，iOS 27.2.1，原生控制 / WDA / Wi-Fi（macOS Darwin 27.2.0 / Apple Silicon，2026-12）<br>iPhone 15 Pro Max，iOS 27.2.1，原生控制（Linux）<br>iPhone 15 Pro Max，iOS 27.0.1，WDA（Linux、macOS）<br>iPhone 12 mini，iOS 26.4.1（Linux）<br>iPad mini 5，iOS 26.6.1 / 26.7.3（Linux） |
 | 账号 | iOS 27 及以上（原生控制）不需要；iOS 26 及以下要一个免费 Apple ID，建议专门注册一个 |
@@ -62,7 +62,7 @@ iphone-control 让 AI agent（例如 Claude、Codex）通过 USB 或 Wi-Fi 操�
 
 - 一个守护进程同一时间只控制一台 iPhone/iPad（见[多台设备](./multi-device)）；需要同时控制多台时，用[命名实例](./instances)为每台设备各自建一个实例。不要让两份 iphone-control 或其他基于 usbmuxd 的工具连同一台。
 - 游戏、地图、视频这类界面没有元素树，agent 只能看截图按坐标操作。
-- 原生控制（iOS 27 及以上）：屏幕外的列表行读不到，要先滑到才找得到；输入文字一律经剪贴板粘贴，守护进程会自动点「允许粘贴」，输完还原剪贴板。
+- 原生控制（iOS 27 及以上）：屏幕外的列表行读不到，要先滑到才找得到；输入文字经剪贴板粘贴（设了 `IPHONE_CONTROL_TYPE_KEYS` 时按键输入），守护进程会自动点「允许粘贴」，输完还原剪贴板。
 - iOS 26 及以下全部经 WebDriverAgent 操作，没有 HID 后备，WDA 重启期间操作会失败。
 - 用 WDA 时：免费 Apple ID 的描述文件 7 天有效。重签是自动的，但 Apple ID 会话失效后要运行 `login` 重新登录。
 - 用 WDA 时，登录 Apple ID 默认用公共的第三方 anisette 服务，可以设 `ICTL_ANISETTE_URL` 换成自建服务，见[配置](./configuration)。

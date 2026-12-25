@@ -24,10 +24,70 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Android alerts, over Telegram, Bark or Slack, naming the phone by its model (an emulator by its AVD name) and never its serial: the device under test offline for `OFFLINE_ALERT_MIN` minutes (even if the daemon controls another device meanwhile, and the alert says which one) and back again; no Android device since the daemon started; auto-unlock turned off (unlock by hand, check the PIN with `passcode set`, then `unlock-reset`); adb waiting to be trusted (tap Allow, and turn on "Disable adb authorization timeout"); the UiAutomator2 agent not getting ready after 3 starts in a row, and back again; the daemon restarted after an unclean exit (at most one alert per 30 minutes); and an AI task waiting for your confirmation (title and action only). Without a channel they are only logged. `setup` has the Notify step on Android again. The home directory in an alert is shown as `~`, so a path in an error never carries your user name.
 - `iphone-control notify-test [event]` on an Android instance sends the Android alerts (`offline`, `online`, `unlock`, `trust`, `agent`, `agent-back`, `daemon`, `task-waiting`), each titled `[test]`, and `iphone-control status` shows whether notifications are configured there too.
 - Android over Wi-Fi: `iphone-control wifi on` (with the cable in) turns on `adb tcpip` on a real phone, connects to it and remembers the address, then you can unplug and the AI task or session carries on; `wifi off` closes port 5555 again and `wifi list` shows each phone. Each phone can have an instance of its own without a USB port each. After unplugging, actions are never sent twice and a read cut by the unplug is tried once more; a phone that rebooted or changed network is turned back on by itself when you plug it in once, and the offline alert says to do that. `adb tcpip` opens port 5555 on the LAN unencrypted, and `wifi on` says so; see [Android over Wi-Fi](docs/android-wifi.md).
+- Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).
 
 ### Upgrade notes
 
 - Android: the daemon now ignores a network connection that `iphone-control wifi on` didn't make, such as one from a manual `adb connect <ip>:5555`, until you run `iphone-control wifi on` once with the cable in; `iphone-control devices` says which address it ignored. Connections paired with Wireless debugging, and connections to this computer itself (`127.0.0.1`, `[::1]`, `localhost`: Windows Subsystem for Android, Genymotion, redroid), are used as before.
+
+## [0.5.5] - 2026-12-24
+
+### New
+
+- Windows 11, still experimental: a one-command install, the background service, named instances and `iphone-control update` now work as on the other systems; see [Windows](https://derrors.github.io/iphone-control/en/deploy/windows).
+- In AI tasks, tapping, long-pressing, tapping a sequence, or starting a swipe/drag on high-risk payment, deletion, reset/erase, or send/publish buttons now pauses for explicit confirmation against the live screen; enabled by default and controlled by `IPHONE_CONTROL_GUARD_SENSITIVE` (#430).
+
+### Improvements
+
+- The setup guide now suggests Yes when it asks whether to control the phone over Wi-Fi after unplugging it.
+- `iphone-control doctor` now redacts UDIDs, non-loopback IP addresses, URL credentials/queries/fragments, email addresses, and home directories (including Windows user folders) by default; pass `--raw` for unredacted output (#430).
+- `iphone_launch_app` and `iphone_terminate_app` now resolve common English, Simplified Chinese, and Traditional Chinese aliases for installed Apple system apps (such as `Photos`/`相册` and `Settings`/`设置`) (#430).
+- `iphone_launch_app` now skips relaunching when the target app is already in the foreground with no blocking alert (#430).
+
+### Fixes
+
+- `iphone-control login` no longer fails with HTTP 503 (or SRP `-29004`/403 environment errors) from `gsa.apple.com` when the anisette identity uses the rejected `macOS` spelling or an outdated Mac OS X release; refused identities are replaced with one consistent current Mac client-info/User-Agent pair (#432).
+
+## [0.5.4] - 2026-12-23
+
+Experimental Windows 11 support from source, `install.sh` updater 404 fix, iOS 27+ busy-app tolerance, and safer viewer task controls.
+
+### New
+
+- Experimental Windows 11 support when built from source (MSYS2 UCRT64): the daemon, CLI, MCP server (stdio and HTTP), control page and AI tasks run over USB through Apple's device service (Apple Devices app or iTunes). Prebuilt Windows packages, installers, background services, self-update (`update` is `check`-only) and named instances are not included yet; Wi-Fi, iPad, and iOS 26 or earlier (WDA and signing) are untested on Windows (#428).
+
+### Fixes
+
+- `iphone-control update` works again for installations made with `install.sh`: 0.2.3 to 0.5.3 asked for the signed manifest under a name no release has, and stopped with a 404. Releases now carry it under that name too, so those versions can update (#424).
+- iOS 27+: when the foreground app stalls its main thread for a few seconds (for example during a heavy cold launch), native screen reads no longer time out at 2 s and kill `axauditd` on the phone right away. The default per-request accessibility timeout is now 4 s (configurable via `IPHONE_CONTROL_AX_TIMEOUT_MS`, 1000–60000 ms, scaling walk and handshake budgets automatically), and a timed-out request retries once on a fresh session before restarting `axauditd` while still recovering promptly from genuine `axauditd` deadlocks (#416).
+- The control page keeps tracking an AI task when a control request fails and waits for the task's status before showing it as paused, taken over or stopped. You can also stop a task while it starts (#414).
+
+## [0.5.3] - 2026-12-20
+
+Fresh Mechanical Crab branding.
+
+### Changed
+
+- The browser console and its login page now use the Mechanical Crab mark, including the tab favicon (#410).
+
+## [0.5.2] - 2026-12-19
+
+Foldable iPhone support, sideways iPhone auto-unlock, opt-in faster taps and key typing on iOS 27+, AI task confirmation notifications and secret typing, plus iOS 26 classic DDI fallback.
+
+### New
+
+- When an AI task waits for your confirmation and nobody answers for a while, a Bark / Telegram notification tells you which task is waiting and what it wants to do, without the details; nothing is sent while you have paused or taken over the task (#400).
+- `iphone_type_text` takes `secret: true` for passwords and verification codes: the phone gets the real text, while the task's log and the control page, view-only tokens included, show only `••••••` (#400).
+- iOS 27+: `IPHONE_CONTROL_TAP_KNOWN=1` (off by default) lets `iphone_tap_element` tap a target the last screen read had without reading the screen again, once the target asked alone and the element on top at the tap point check out: about 0.1 s a tap instead of 0.35 s. The result says when a tap went this way (#397).
+- iOS 27+: with `IPHONE_CONTROL_TAP_KNOWN=1`, taps on UIKit's own list rows and buttons (Settings rows, back buttons) also skip the screen read. The phone answers with an element the read doesn't list there; it is asked alone and counts when it is a plain piece of the target (#402).
+- iOS 27+: `IPHONE_CONTROL_TYPE_KEYS=us` or `de` (unset by default: all text is pasted) types text as keys in the active keyboard's hardware layout when every character has a key there (straight quotes excluded so Smart Punctuation can't rewrite them), and reads the field back: about 0.2 to 0.5 s instead of 3 to 5 s for a paste. Composing keyboards (such as Pinyin) fall back to pasting automatically; keys that don't read back as committed text are taken back, never deleting text that was there before, and the text is pasted (#395).
+
+### Fixes
+
+- On a foldable iPhone used unfolded, screenshots show the inner display instead of a black picture, and taps land on it; folding or unfolding while connected switches over by itself (#392).
+- On a foldable iPhone's inner display held sideways or upside down, iOS 27 native control reads the home screen in screen coordinates, as on an iPad: `iphone_tap_element` hits home-screen icons and the screen size turns with it (#405).
+- Automatic unlocking works on an iPhone held sideways at the lock screen; before, it typed nothing and the phone stayed locked (#393).
+- iOS 26: WDA never started on phones that refuse the cryptex developer disk image (iPhone 13, iOS 26.2: `HTTP/2 connection closed by peer`). iOS 26 now mounts the classic personalized image, as iOS 17–18 do, and installs the cryptex image only when that fails; an image already mounted, of either kind, is kept (#406).
 
 ## [0.5.1] - 2026-12-12
 
@@ -704,7 +764,11 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
+[0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1

@@ -10,7 +10,7 @@ description: "iphone-control 环境变量与 ~/.config/iphone-control/env 配置
 
 设置写在 `~/.config/iphone-control/env`，一行一个 `KEY=value`，权限 0600（里面有通知密钥，不要提交、不要分享）。首次运行 `iphone-control` 的引导和 `iphone-control setup --reconfigure` 会替你写好；也可以照模板手改。模板是仓库的 `packaging/env.example`，安装时也放了一份：
 
-- 一行命令安装：`~/.config/iphone-control/env.example`
+- 一行命令安装：`~/.config/iphone-control/env.example`（Windows 上是 `%USERPROFILE%\.config\iphone-control\env.example`）
 - Homebrew：`$(brew --prefix)/opt/iphone-control/share/iphone-control/env.example`
 - deb 包：`/usr/share/doc/iphone-control/env.example`
 
@@ -63,7 +63,10 @@ iphone-control service restart
 | `ICTL_WIFI_DISCOVERY` | `auto` | 谁来发现经 Wi-Fi 的手机。`self`：守护进程自己在局域网里找（Bonjour）并保活，不需要 usbmuxd 支持网络设备；`usbmuxd`：用 usbmuxd 列出的网络设备。`auto` 在 Linux 上是 `self`，在 macOS 上是 `usbmuxd` |
 | `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒。Android 上算的是被测设备，即使守护进程这期间改去控制另一台（见[通知](./notifications#android)） |
 | `IPHONE_CONTROL_HID_IDLE_SECS` | `120` | 原生控制或 HID 后备路线在最后一次触摸后，空闲几秒关闭 HID 会话（停止屏幕媒体流、恢复手机自动锁屏）；范围 `10`～`3600`。调小可让手机更快锁屏，调大可减少 AI 思考间隙反复重建媒体流；原生控制下无障碍会话的空闲关闭时间（默认 180 秒）也会至少保持同样长 |
+| `IPHONE_CONTROL_AX_TIMEOUT_MS` | `4000` | 原生控制（iOS 27 及以上）单次无障碍请求等待应答的时限（毫秒），范围 `1000`～`60000`。前台 App 主线程短暂卡顿（例如 Debug 版冷启动）会阻塞手机端 `axauditd` 应答；请求首次超时后会先重连试一次，确认仍无应答才重启 `axauditd`。调大此项可进一步放宽等待，整树遍历预算与握手等待也会按此值同步放大 |
+| `IPHONE_CONTROL_GUARD_SENSITIVE` | 开启 | AI 任务中在执行点击、长按、连点或滑动/拖拽起点前，实时核对实际命中的支付、删除、还原/抹掉、发送等高危按钮（如「极速支付」「免密支付」「Agree and pay」「永久删除」「抹掉所有内容和设置」「还原所有设置」「Delete Photo」「Send (2)」），挂起等待人工确认；设 `0`、`false` 或 `off` 可关闭（键盘编辑键、输入框文本、否定/设置导航/说明文字与「发送验证码」不会误拦；通用「确认」「确定」「OK」「Confirm」按钮仅在其父容器带风险关键词时才会触发；不含 `TypeText`/`ReplaceText` 的 `submit: true`） |
 | `IPHONE_CONTROL_TAP_KNOWN` | 关闭 | `1`：原生控制下按名字点击，目标在上次读到的界面里时，先单独问它（种类、文字、位置没变），再问手机点击处最上层是哪个元素（是它或它里面的文字；UIKit 自带的列表行和按钮会答一个读取里没有的元素，单独问它，须是目标的一部分），都对得上就不再重读屏幕直接点（约 0.1 秒，原来约 0.35 秒），结果里会注明；对不上（变了、挪了、被键盘或弹窗盖住、上次读取超过 2 分钟）照旧读屏幕。点的是上次读到的那个：之后才出现的同名元素不在考虑之内 |
+| `IPHONE_CONTROL_TYPE_KEYS` | 空 | 原生控制下按键输入：填手机硬件键盘的布局，`us` 或 `de`。每个字符在这个布局里都有按键的文字（不含直引号 `'`、`"`，避免被 iOS 智能标点改成弯引号）改走按键输入，单独读回输入框核对（约 0.2～0.5 秒，粘贴约 3～5 秒）。iOS 上硬件按键跟随手机当前启用的屏幕键盘：检测到拼音、日文、韩文等组字输入法时直接改走粘贴；若按键发出后读回对不上或仍停在未提交的组字态，会逐个撤回已到达的字符（只删本次输入的，原有文字不动）再粘贴。同一台设备累计 3 次对不上后该设备改回全部粘贴，直到重连、切换设备或重启守护进程。读不了的输入框（密码）和其他文字照旧粘贴；按回车只在读回核对无误之后。布局须与当前启用的非组字键盘一致，并在手机上关掉自动更正。不填：全部粘贴 |
 
 MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设置文件。引导和 `iphone-control mcp-config` 会把当时的 `IPHONE_CONTROL_LANG`（`zh` 或 `en`）以及开启时的 `IPHONE_CONTROL_DEV_TOOLS=1` 写进注册命令，所以改了这两项以后要重新注册：运行 `iphone-control setup --reconfigure` 选「注册 MCP」，再开一个新的会话。
 
@@ -76,10 +79,11 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 | 变量 | 含义 |
 |---|---|
 | `ICTL_ANISETTE_URL` | 自建 anisette 服务地址（默认用公共的第三方服务，见[安全与隐私](./security)） |
-| `ICTL_DDI_URL` | 开发者镜像的下载地址，默认社区维护的镜像仓库。iOS 17–18 的经典个性化镜像从同级的 `Xcode_iOS_DDI_Personalized` 下载 |
-| `ICTL_DDI_DIR` | 自己从 Xcode 提取的开发者镜像目录。设了就不下载，也不会删里面的文件；缺文件时报错说明缺哪个。iOS 17–18 要经典个性化镜像（`BuildManifest.plist`、`Image.dmg`、`Image.dmg.trustcache`）。不设时用数据目录下的 `ddi/` 缓存（iOS 17–18 是 `ddi/personalized/`），连续 3 次挂载失败后清掉重新下载 |
+| `ICTL_DDI_URL` | 开发者镜像的下载地址，默认社区维护的镜像仓库。iOS 17–26 的经典个性化镜像从同级的 `Xcode_iOS_DDI_Personalized` 下载 |
+| `ICTL_DDI_DIR` | 自己从 Xcode 提取的开发者镜像目录。设了就不下载，也不会删里面的文件；缺文件时报错说明缺哪个。iOS 17–26 要经典个性化镜像（`BuildManifest.plist`、`Image.dmg`、`Image.dmg.trustcache`），iOS 26 挂不上时再用 cryptex 镜像的五个文件。不设时用数据目录下的 `ddi/` 缓存（经典镜像在 `ddi/personalized/`），连续 3 次挂载失败后清掉重新下载 |
 | `ICTL_IOS_BACKEND` | iOS 27 及以上的手机怎么控制。`auto`（默认）和 `native`：原生，不用 WDA，经 HID 点按、无障碍服务读界面、剪贴板输入；`wda`：仍用 WDA。iOS 26 及以下总是用 WDA |
 | `ICTL_U2_SERVER_APK`、`ICTL_U2_TEST_APK` | 安卓守护进程装到设备上的 agent（appium-uiautomator2-server）的两个 APK：服务端和运行它的测试包。默认是数据根下的 `android-agent/v10.6.6/server.apk` 和 `test.apk` |
+| `IPHONE_CONTROL_DISPLAY` | 原生控制（iOS 27 及以上）截图和触摸用哪块屏。`auto`（默认）：正在用的那块，折叠屏 iPhone 折叠、展开时自动跟着切换；只有一块屏的手机不受影响。填 `displayId`（如 `2`）或唯一 ID（`xcrun devicectl device info displays` 列出的）可手动指定；对不上任何屏时记一条警告并用主屏 |
 | `ICTL_WDA_UNSIGNED` | 未签名 WDA 的路径。默认是数据目录的 `wda/WDA-unsigned.ipa`，第一次签名前下载。自己指定的路径不会下载 |
 | `SCREEN_W` / `SCREEN_H` | HID 后备路线换算坐标用的屏幕尺寸（点）：WDA 不可用、又没有这台设备的尺寸记录时才用，比如 WDA 从没连上过，或切到记录里没有尺寸的设备。不分设备，接多台时要小心 |
 | `ICTL_LOG` | 日志级别，例如 `info,ictl_wda::http=debug` 记录每个 WDA 请求的耗时 |

@@ -7,7 +7,7 @@ use ictl_protocol::{MAX_SCROLL_ROWS, MAX_SEARCH_SCROLLS, MAX_SEQUENCE_POINTS, MA
 use crate::core::{MAX_GESTURE_SECONDS, MAX_WAIT_MS};
 
 /// The operation's name (`op`) when Android has no counterpart for `req`: re-signing and setting up WDA, Web
-/// Inspector, the device's own screen stream and live touch (the control page's picture is the agent's MJPEG, served
+/// Inspector, the device's own screen stream, live touch and live keys (the control page's picture is the agent's MJPEG, served
 /// by the connection before this: [`crate::mjpeg`], spec 5.13)
 pub(super) fn not_on_android(req: &Request) -> Option<String> {
     let ios_only = matches!(
@@ -20,6 +20,7 @@ pub(super) fn not_on_android(req: &Request) -> Option<String> {
             | Request::WebTargets
             | Request::WebEval { .. }
             | Request::Touch { .. }
+            | Request::Keys { .. }
     );
     ios_only.then(|| {
         serde_json::to_value(req).ok().and_then(|v| v.get("op")?.as_str().map(str::to_owned)).unwrap_or_default()
@@ -46,6 +47,7 @@ pub(crate) fn checks_endpoint(req: &Request) -> bool {
             | Request::ReplaceText { .. }
             | Request::PressButton { .. }
             | Request::Touch { .. }
+            | Request::Keys { .. }
             | Request::ListApps { .. }
             | Request::LaunchApp { .. }
             | Request::TerminateApp { .. }

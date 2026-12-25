@@ -11,9 +11,9 @@ const appVersion = (() => {
   try {
     const toml = readFileSync(resolve(__dirname, '../../Cargo.toml'), 'utf-8')
     const match = toml.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/)
-    return match?.[1] ?? '0.5.1'
+    return match?.[1] ?? '0.5.5'
   } catch {
-    return '0.5.1'
+    return '0.5.5'
   }
 })()
 
@@ -24,8 +24,9 @@ export default defineConfig({
   title: 'iphone-control',
   description: zhDescription,
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }],
-    ['meta', { name: 'theme-color', content: '#0e7490' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg?v=crab1' }],
+    ['link', { rel: 'alternate icon', type: 'image/png', href: '/iphone-control/iphone-control.png?v=crab1' }],
+    ['meta', { name: 'theme-color', content: '#F04A1E' }],
     ['meta', { name: 'google-site-verification', content: 'osmFcLITb1PweI3KahdAMaFgUk7PKR2EXa55JZtN9Co' }],
   ],
   lastUpdated: true,
@@ -150,6 +151,7 @@ export default defineConfig({
             items: [
               { text: '从源码编译', link: '/deploy/source' },
               { text: 'macOS', link: '/deploy/macos' },
+              { text: 'Windows（实验性）', link: '/deploy/windows' },
               { text: '数据与备份', link: '/deploy/backup' },
             ],
           },
@@ -226,6 +228,7 @@ export default defineConfig({
             items: [
               { text: 'Build from Source', link: '/en/deploy/source' },
               { text: 'macOS', link: '/en/deploy/macos' },
+              { text: 'Windows (experimental)', link: '/en/deploy/windows' },
               { text: 'Data and Backups', link: '/en/deploy/backup' },
             ],
           },

@@ -9,7 +9,8 @@ use std::time::Duration;
 use idevice::{
     ReadWrite, RsdService,
     core_device::hid::{
-        ButtonState, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT, TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient,
+        ButtonState, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, HidSurface, IndigoHidClient, TOUCHSCREEN_STATE_CONTACT,
+        TOUCHSCREEN_STATE_RELEASE, UniversalHidServiceClient, build_touchscreen_report,
     },
     rsd::RsdHandshake,
     tcp::handle::AdapterHandle,
@@ -137,7 +138,79 @@ pub fn ascii_to_usage(c: char) -> Option<(u64, bool)> {
     })
 }
 
+/// A character → (usage, modifier) on a German keyboard (QWERTZ, Apple's), for a phone whose hardware keyboard
+/// language is German: keys arrive as a hardware keyboard's and are read by that layout. What one key gives alone,
+/// under Shift or under Option. Not the dead keys (`^`, `´`, `~`), nor what takes two modifiers (the backslash), nor
+/// quotes, which the phone turns into typographic ones
+pub fn german_to_usage(c: char) -> Option<(u64, Option<u64>)> {
+    const SHIFT: Option<u64> = Some(KEY_LEFT_SHIFT);
+    const OPTION: Option<u64> = Some(KEY_LEFT_ALT);
+    Some(match c {
+        'y' => (0x1D, None),
+        'Y' => (0x1D, SHIFT),
+        'z' => (0x1C, None),
+        'Z' => (0x1C, SHIFT),
+        'a'..='z' | 'A'..='Z' | '0'..='9' | ' ' => return us_to_usage(c),
+        '!' => (0x1E, SHIFT),
+        '§' => (0x20, SHIFT),
+        '$' => (0x21, SHIFT),
+        '%' => (0x22, SHIFT),
+        '&' => (0x23, SHIFT),
+        '/' => (0x24, SHIFT),
+        '(' => (0x25, SHIFT),
+        ')' => (0x26, SHIFT),
+        '=' => (0x27, SHIFT),
+        'ß' => (0x2D, None),
+        '?' => (0x2D, SHIFT),
+        'ü' => (0x2F, None),
+        'Ü' => (0x2F, SHIFT),
+        '+' => (0x30, None),
+        '*' => (0x30, SHIFT),
+        '#' => (0x31, None),
+        'ö' => (0x33, None),
+        'Ö' => (0x33, SHIFT),
+        'ä' => (0x34, None),
+        'Ä' => (0x34, SHIFT),
+        ',' => (0x36, None),
+        ';' => (0x36, SHIFT),
+        '.' => (0x37, None),
+        ':' => (0x37, SHIFT),
+        '-' => (0x38, None),
+        '_' => (0x38, SHIFT),
+        // as iOS reads them: `<` is on the key left of 1, `^` on the one beside the left Shift
+        '<' => (0x35, None),
+        '>' => (0x35, SHIFT),
+        '°' => (0x64, SHIFT),
+        '@' => (0x0F, OPTION),
+        '€' => (0x08, OPTION),
+        '[' => (0x22, OPTION),
+        ']' => (0x23, OPTION),
+        '|' => (0x24, OPTION),
+        '{' => (0x25, OPTION),
+        '}' => (0x26, OPTION),
+        _ => return None,
+    })
+}
+
+/// [`ascii_to_usage`] as (usage, modifier), without control characters or straight quotes: control characters in a
+/// text are text rather than keys to act on, and iOS's Smart Punctuation (on by default) turns `'` and `"` into
+/// typographic quotes, which would fail read-back
+pub fn us_to_usage(c: char) -> Option<(u64, Option<u64>)> {
+    if c.is_control() || matches!(c, '\'' | '"') {
+        return None;
+    }
+    let (usage, shift) = ascii_to_usage(c)?;
+    Some((usage, shift.then_some(KEY_LEFT_SHIFT)))
+}
+
+/// A keyboard layout: the key a character is on (usage) and the modifier it needs there, if any
+pub type Layout = fn(char) -> Option<(u64, Option<u64>)>;
+
+/// Backspace: deletes the character before the cursor
+pub const KEY_BACKSPACE: u64 = 0x2A;
+
 const KEY_LEFT_SHIFT: u64 = 0xE1;
+const KEY_LEFT_ALT: u64 = 0xE2;
 /// 左 Command（HID usage Left GUI）
 const KEY_LEFT_GUI: u64 = 0xE3;
 const KEY_V: u64 = 0x19;
@@ -192,6 +265,82 @@ async fn keys_ready_at<R: ReadWrite>(touch: &mut UniversalHidServiceClient<R>) -
     (tokio::time::Instant::now() + INDIGO_SETTLE, answered)
 }
 
+/// The touchscreen surface touches go to and [`keys_ready_at`], on a new touch client.
+///
+/// Each display has its own touchscreen surface, `CoreDevice touchscreen(<unique ID>)` (a foldable: 257 for the cover,
+/// 258 for the inner display); the fixed 257 reaches the primary display only. The surfaces are listed only when a
+/// display was chosen (`display`): a phone with one display keeps 257 and asks nothing new beyond [`keys_ready_at`].
+/// Because the surface listing runs on the same ordered tunnel stream after the Indigo client's handshake, a successful
+/// reply also proves the phone has received both handshakes, avoiding a second round trip. For a non-primary display
+/// (`!primary && id != DEFAULT_HID_DISPLAY`), a failed, timed-out, or missing surface listing returns an error rather
+/// than silently sending touches to the primary touchscreen (257). For the primary display, when the listing isn't
+/// answered in [`REACH_WAIT`], its answer may still be on its way: the reach check would take it for its own and every
+/// later `wait_arrived` would return one answer early, so the phone is then treated as one that doesn't answer
+async fn surface_and_keys_ready<R: ReadWrite>(
+    client: &mut UniversalHidServiceClient<R>,
+    display: Option<&crate::display::DeviceDisplay>,
+) -> Result<(u64, (tokio::time::Instant, bool))> {
+    let Some(target) = display else {
+        return Ok((DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, keys_ready_at(client).await));
+    };
+    let secondary = !target.primary && target.id != crate::display::DEFAULT_HID_DISPLAY;
+    let listed = match tokio::time::timeout(REACH_WAIT, client.list_connected_services()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            if secondary {
+                return Err(DeviceError::Idevice(format!(
+                    "HID surfaces for display {} ({}) not listed: {e}",
+                    target.id, target.unique_id
+                )));
+            }
+            tracing::warn!("HID surfaces not listed, touching the main touchscreen: {e}");
+            return Ok((DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, (tokio::time::Instant::now() + INDIGO_SETTLE, false)));
+        }
+        Err(_) => {
+            if secondary {
+                return Err(DeviceError::Idevice(format!(
+                    "HID surfaces for display {} ({}) not listed within {REACH_WAIT:?}",
+                    target.id, target.unique_id
+                )));
+            }
+            tracing::warn!("HID surfaces not listed within {REACH_WAIT:?}, touching the main touchscreen");
+            return Ok((DIGITIZER_SURFACE_MAIN_TOUCHSCREEN, (tokio::time::Instant::now() + INDIGO_SETTLE, false)));
+        }
+    };
+    let ready = (tokio::time::Instant::now() + INDIGO_SETTLE, true);
+    let avail = listed
+        .iter()
+        .map(|x| format!("{} {}", x.service_id, x.product.as_deref().unwrap_or("?")))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let surface = match find_touch_surface(&listed, &target.unique_id) {
+        Some(surface) => {
+            tracing::info!("HID session for display {}: touchscreen surface {surface} (of {avail})", target.id);
+            surface
+        }
+        None if secondary => {
+            tracing::warn!(
+                "HID touchscreen surface for display {} ({}) not found (available: {avail})",
+                target.id,
+                target.unique_id
+            );
+            return Err(DeviceError::Idevice(format!(
+                "HID touchscreen surface for display {} ({}) not found",
+                target.id, target.unique_id
+            )));
+        }
+        None => {
+            tracing::warn!(
+                "HID touchscreen surface for primary display {} ({}) not found (of {avail}), touching the main touchscreen",
+                target.id,
+                target.unique_id
+            );
+            DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        }
+    };
+    Ok((surface, ready))
+}
+
 /// Tracks confirmed vs. tentative finger contact and any held modifier key on an active [`HidSession`].
 ///
 /// - `contact`: last coordinate whose `CONTACT` packet definitely completed (used BOTH for `close()`'s RELEASE and
@@ -200,13 +349,13 @@ async fn keys_ready_at<R: ReadWrite>(touch: &mut UniversalHidServiceClient<R>) -
 ///   yet; ONLY used by `close()` to send a harmless RELEASE if sample 0 was cancelled mid-write, and NEVER exposed via
 ///   [`HidSession::contact`] so a stalled/timed-out tunnel cannot trigger a phantom tap (`finish_at`) at the drag
 ///   start on the next session.
-/// - `held_modifier`: `KEY_LEFT_SHIFT` or `KEY_LEFT_GUI` currently held down or potentially left down by a cancelled
-///   or failed keyboard call; released before the next keyboard call and on [`HidSession::close`].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// - `held_modifier`: modifiers (in the order they were pressed) currently held down or potentially left down by a
+///   cancelled or failed keyboard call; released in reverse before the next keyboard call and on [`HidSession::close`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct InputRecovery {
     contact: Option<(u16, u16)>,
     tentative_contact: Option<(u16, u16)>,
-    held_modifier: Option<u64>,
+    held_modifier: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,10 +374,7 @@ impl InputRecovery {
     /// Consumes tracked recovery state into the ordered compensating events [`HidSession::close`] sends before stopping
     /// the media stream: modifier Up first, then a harmless finger RELEASE for either a confirmed or tentative contact.
     fn take_close_actions(&mut self) -> Vec<CloseAction> {
-        let mut actions = Vec::new();
-        if let Some(usage) = self.held_modifier.take() {
-            actions.push(CloseAction::ReleaseModifier(usage));
-        }
+        let mut actions: Vec<_> = self.held_modifier.drain(..).rev().map(CloseAction::ReleaseModifier).collect();
         let lift = self.contact.take().or(self.tentative_contact.take());
         self.tentative_contact = None;
         if let Some((x, y)) = lift {
@@ -239,6 +385,8 @@ impl InputRecovery {
 }
 
 pub struct HidSession {
+    /// The display the gate's screen stream is for ([`crate::display`])
+    display_id: i64,
     /// 设备竖放时的尺寸：HID 触摸坐标按竖放归一化
     pub screen: ScreenSize,
     /// 界面现在转了多少；点击、拖动的坐标是界面上的，发出去前按它换算回竖放（调用方每次操作前设）
@@ -247,7 +395,7 @@ pub struct HidSession {
     stream: Option<ScreenMediaStream>,
     /// The screen video's bitrate cap, set when it started ([`crate::media::FULL_BITRATE`])
     max_bitrate: u32,
-    touch: UniversalHidServiceClient<Box<dyn ReadWrite>>,
+    touch: Touch,
     indigo: IndigoHidClient<Box<dyn ReadWrite>>,
     /// Deadline before the first Indigo event on this session (`None` once waited or elapsed).
     indigo_ready_at: Option<tokio::time::Instant>,
@@ -262,21 +410,26 @@ impl HidSession {
         handshake: &mut RsdHandshake,
         screen: ScreenSize,
         max_bitrate: u32,
+        display: Option<crate::display::DeviceDisplay>,
     ) -> Result<Self> {
-        let stream = crate::media::start(adapter, handshake, 1, max_bitrate).await?;
+        let display_id = display.as_ref().map_or(crate::display::DEFAULT_HID_DISPLAY, |d| d.id);
+        // The HID gate: touches reach only the display this stream is for (a foldable's inner one is display 2)
+        let stream = crate::media::start(adapter, handshake, display_id, max_bitrate).await?;
         // 时限加在这里而不是外层：外层取消会直接丢掉媒体流，走不到下面的 stop
         let clients =
             limit(ictl_l10n::text!("连接 HID 服务", "connect to the HID service"), Duration::from_secs(20), async {
                 // backboardd 要一点时间把 HID 设备和刚授权的媒体流对上
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let mut touch = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
+                let mut client = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
                 let indigo = IndigoHidClient::connect_rsd(adapter, handshake).await?;
-                let ready = keys_ready_at(&mut touch).await;
+                let (surface, ready) = surface_and_keys_ready(&mut client, display.as_ref()).await?;
+                let touch = Touch { client, surface };
                 Ok::<_, DeviceError>((touch, indigo, ready))
             })
             .await;
         match clients {
             Ok((touch, indigo, (indigo_ready_at, answers))) => Ok(Self {
+                display_id,
                 screen: screen.portrait(),
                 rotation: Rotation::Portrait,
                 recovery: InputRecovery::default(),
@@ -302,12 +455,17 @@ impl HidSession {
         }
     }
 
+    /// The display this session's touches go to
+    pub fn display_id(&self) -> i64 {
+        self.display_id
+    }
+
     /// Waits until the phone has received the events sent so far, for a limited time
     pub async fn wait_arrived(&mut self) {
         if self.answers {
             // cancelled halfway, the answer is still to come: not asked again either
             self.answers = false;
-            self.answers = reached_phone(&mut self.touch).await;
+            self.answers = reached_phone(&mut self.touch.client).await;
         }
     }
 
@@ -481,8 +639,25 @@ impl HidSession {
         .await
     }
 
+    /// Keys by usage, each with the modifiers it is pressed under (at most one from a [`Layout`], any number from the
+    /// user's own keyboard), `gap` between them: for a layout other than the US one of [`Self::type_ascii`]
+    pub async fn type_usages<M>(&mut self, keys: Vec<(u64, M)>, gap: Duration) -> Result<()>
+    where
+        M: IntoIterator<Item = u64> + Send,
+    {
+        let d = Duration::from_secs(10) + Duration::from_millis(50 * keys.len() as u64);
+        limit(ictl_l10n::text!("HID 输入", "HID typing"), d, async {
+            if keys.is_empty() && self.recovery.held_modifier.is_empty() {
+                return Ok(());
+            }
+            self.wait_indigo_ready().await;
+            send_chords_with(&mut self.recovery.held_modifier, keys, gap, &mut self.indigo).await
+        })
+        .await
+    }
+
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
-        if keys.is_empty() && self.recovery.held_modifier.is_none() {
+        if keys.is_empty() && self.recovery.held_modifier.is_empty() {
             return Ok(());
         }
         self.wait_indigo_ready().await;
@@ -501,14 +676,18 @@ impl HidSession {
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
     pub async fn close(mut self) -> bool {
+        let mut indigo_dead = false;
         for action in self.recovery.take_close_actions() {
             match action {
+                // one wait for a dead stream, not one per modifier: the caller holds the device lock
+                CloseAction::ReleaseModifier(_) if indigo_dead => {}
                 CloseAction::ReleaseModifier(usage) => {
-                    let _ = tokio::time::timeout(
+                    let up = tokio::time::timeout(
                         Duration::from_millis(500),
                         self.indigo.send_keyboard(usage, ButtonState::Up),
                     )
                     .await;
+                    indigo_dead = !matches!(up, Ok(Ok(())));
                 }
                 CloseAction::LiftFinger(x, y) => {
                     let _ = tokio::time::timeout(
@@ -524,6 +703,53 @@ impl HidSession {
         }
         false
     }
+}
+
+/// The touch client and the touchscreen surface its reports go to ([`find_touch_surface`])
+struct Touch {
+    client: UniversalHidServiceClient<Box<dyn ReadWrite>>,
+    surface: u64,
+}
+
+impl Touch {
+    async fn send_touchscreen(
+        &mut self,
+        state: u8,
+        x: u16,
+        y: u16,
+        timestamp: Option<u64>,
+    ) -> std::result::Result<(), idevice::IdeviceError> {
+        self.client.send_report(self.surface, build_touchscreen_report(state, x, y, timestamp)).await
+    }
+
+    /// As `UniversalHidServiceClient::tap`: a contact, a 50 ms hold, a release
+    async fn tap(&mut self, x: u16, y: u16) -> std::result::Result<(), idevice::IdeviceError> {
+        self.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x, y, None).await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None).await
+    }
+}
+
+impl TouchSender for Touch {
+    async fn send_touch(&mut self, state: u8, x: u16, y: u16) -> Result<()> {
+        Ok(self.send_touchscreen(state, x, y, None).await?)
+    }
+}
+
+/// The touchscreen surface of the display with `unique_id`: the one whose product is
+/// `CoreDevice touchscreen(<unique_id>)`, if listed among the device's HID surfaces
+fn find_touch_surface(surfaces: &[HidSurface], unique_id: &str) -> Option<u64> {
+    let want = format!("touchscreen({unique_id})");
+    surfaces
+        .iter()
+        .find(|s| s.product.as_deref().is_some_and(|p| p.to_ascii_lowercase().ends_with(&want.to_ascii_lowercase())))
+        .map(|s| s.service_id)
+}
+
+/// `CoreDevice touchscreen(<unique_id>)`; the main touchscreen (257) when there is no display or no such surface
+#[cfg(test)]
+fn touch_surface(surfaces: &[HidSurface], unique_id: Option<&str>) -> u64 {
+    unique_id.and_then(|u| find_touch_surface(surfaces, u)).unwrap_or(DIGITIZER_SURFACE_MAIN_TOUCHSCREEN)
 }
 
 trait TouchSender: Send {
@@ -590,71 +816,75 @@ async fn send_drag_samples<S: TouchSender>(
     Ok(())
 }
 
-/// Releases any modifier key (`KEY_LEFT_SHIFT` or `KEY_LEFT_GUI`) left recorded in `held_modifier` after an earlier
-/// cancelled or failed keyboard call on the same HID session.
-async fn release_held_modifier<S: KeySender>(held_modifier: &mut Option<u64>, sender: &mut S) -> Result<()> {
-    if let Some(usage) = *held_modifier {
-        sender.send_key(usage, ButtonState::Up).await?;
-        *held_modifier = None;
+/// Releases the modifiers recorded in `held_modifier`, last pressed first. Each one is tried even if another fails;
+/// those that failed stay recorded for the next keyboard call or [`HidSession::close`].
+async fn release_held_modifier<S: KeySender>(held_modifier: &mut Vec<u64>, sender: &mut S) -> Result<()> {
+    let mut result = Ok(());
+    for i in (0..held_modifier.len()).rev() {
+        match sender.send_key(held_modifier[i], ButtonState::Up).await {
+            Ok(()) => {
+                held_modifier.remove(i);
+            }
+            Err(e) => result = result.and(Err(e)),
+        }
     }
-    Ok(())
+    result
 }
 
-/// Sends a Command (`KEY_LEFT_GUI`) shortcut, releasing any previously held modifier first and recording
-/// `KEY_LEFT_GUI` in `held_modifier` across the Down..Up span so both mid-sequence errors and future cancellation
-/// are compensated on the next keyboard call or [`HidSession::close`].
+/// Sends a Command (`KEY_LEFT_GUI`) shortcut as one chord ([`send_chords_with`]).
 async fn send_command_shortcut_with<S: KeySender>(
-    held_modifier: &mut Option<u64>,
+    held_modifier: &mut Vec<u64>,
     key: u64,
     sender: &mut S,
 ) -> Result<()> {
-    release_held_modifier(held_modifier, sender).await?;
-    *held_modifier = Some(KEY_LEFT_GUI);
-    sender.send_key(KEY_LEFT_GUI, ButtonState::Down).await?;
-    let r = async {
-        sender.send_key(key, ButtonState::Down).await?;
-        sender.send_key(key, ButtonState::Up).await
-    }
-    .await;
-    let up = sender.send_key(KEY_LEFT_GUI, ButtonState::Up).await;
-    if up.is_ok() {
-        *held_modifier = None;
-    }
-    r?;
-    up
+    send_chords_with(held_modifier, vec![(key, [KEY_LEFT_GUI])], Duration::ZERO, sender).await
 }
 
-/// Sends keyboard keystrokes, releasing any previously held modifier first and tracking `KEY_LEFT_SHIFT` in
-/// `held_modifier` so both mid-sequence errors and future cancellation never leave Shift stuck down on the device.
+/// [`send_chords_with`] for keys that are pressed alone or under Shift.
 async fn send_keys_with<S: KeySender>(
-    held_modifier: &mut Option<u64>,
+    held_modifier: &mut Vec<u64>,
     keys: Vec<(u64, bool)>,
     delay: Duration,
     sender: &mut S,
 ) -> Result<()> {
+    let keys = keys.into_iter().map(|(usage, shift)| (usage, shift.then_some(KEY_LEFT_SHIFT))).collect();
+    send_chords_with(held_modifier, keys, delay, sender).await
+}
+
+/// Sends each key as an atomic chord: its modifiers down in order, the key down and up, the modifiers up in reverse;
+/// `delay` between chords. Modifiers left over from an earlier call are released first, and those of the current chord
+/// are in `held_modifier` from before their Down until their Up, so neither an error nor a cancellation leaves one
+/// stuck down on the device.
+async fn send_chords_with<S: KeySender, M: IntoIterator<Item = u64>>(
+    held_modifier: &mut Vec<u64>,
+    keys: Vec<(u64, M)>,
+    delay: Duration,
+    sender: &mut S,
+) -> Result<()> {
     release_held_modifier(held_modifier, sender).await?;
-    for (usage, shift) in keys {
-        if shift {
-            *held_modifier = Some(KEY_LEFT_SHIFT);
-            sender.send_key(KEY_LEFT_SHIFT, ButtonState::Down).await?;
-            let r = async {
-                sender.send_key(usage, ButtonState::Down).await?;
-                sender.send_key(usage, ButtonState::Up).await
-            }
-            .await;
-            let up = sender.send_key(KEY_LEFT_SHIFT, ButtonState::Up).await;
-            if up.is_ok() {
-                *held_modifier = None;
-            }
-            r?;
-            up?;
-        } else {
-            sender.send_key(usage, ButtonState::Down).await?;
-            sender.send_key(usage, ButtonState::Up).await?;
-        }
-        if !delay.is_zero() {
+    // collected first: the caller's iterators needn't live across an await
+    let keys: Vec<(u64, Vec<u64>)> = keys.into_iter().map(|(usage, m)| (usage, m.into_iter().collect())).collect();
+    for (i, (usage, modifiers)) in keys.into_iter().enumerate() {
+        if i > 0 && !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+        let sent = async {
+            for modifier in modifiers {
+                held_modifier.push(modifier);
+                sender.send_key(modifier, ButtonState::Down).await?;
+            }
+            // a modifier pressed as the key itself: let go of below with the others, so it can't stay down either
+            if (0xE0..=0xE7).contains(&usage) {
+                held_modifier.push(usage);
+                return sender.send_key(usage, ButtonState::Down).await;
+            }
+            sender.send_key(usage, ButtonState::Down).await?;
+            sender.send_key(usage, ButtonState::Up).await
+        }
+        .await;
+        let released = release_held_modifier(held_modifier, sender).await;
+        sent?;
+        released?;
     }
     Ok(())
 }
@@ -676,6 +906,30 @@ impl Drop for HidSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn surface(id: u64, product: &str) -> HidSurface {
+        HidSurface {
+            service_id: id,
+            product: Some(product.into()),
+            primary_usage: Some(4),
+            primary_usage_page: Some(13),
+        }
+    }
+
+    #[test]
+    fn touches_go_to_the_surface_of_the_chosen_display() {
+        // as the iPhone Duo (iPhone19,4, iOS 27.2.1) lists them, unfolded
+        let list = [
+            surface(257, "CoreDevice touchscreen(987-654-321)"),
+            surface(258, "CoreDevice touchscreen(123-456-789)"),
+            surface(512, "CoreDevice keyboard"),
+        ];
+        assert_eq!(touch_surface(&list, Some("123-456-789")), 258);
+        assert_eq!(touch_surface(&list, Some("987-654-321")), 257);
+        assert_eq!(touch_surface(&list, None), DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert_eq!(touch_surface(&list, Some("unknown")), DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert_eq!(touch_surface(&[], Some("123-456-789")), DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+    }
 
     const SCREEN: ScreenSize = ScreenSize { width: 430.0, height: 932.0 };
 
@@ -723,8 +977,11 @@ mod tests {
         assert_eq!(Button::parse("foo"), None);
     }
 
-    /// A touch client and a phone that answers its request for the HID services `after` it arrived, or never
-    async fn touch_client(after: Option<Duration>) -> UniversalHidServiceClient<Box<dyn ReadWrite>> {
+    /// A touch client and a phone that answers its request for the HID services `after` it arrived (with `surfaces`), or never
+    async fn touch_client_with(
+        after: Option<Duration>,
+        surfaces: Vec<(u64, &'static str)>,
+    ) -> UniversalHidServiceClient<Box<dyn ReadWrite>> {
         use idevice::xpc::{Dictionary, XPCMessage, XPCObject};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (ours, mut theirs) = tokio::io::duplex(1 << 20);
@@ -741,8 +998,17 @@ mod tests {
                 {
                     got.clear();
                     tokio::time::sleep(after).await;
+                    let entries = surfaces
+                        .iter()
+                        .map(|&(id, product)| {
+                            let mut s = Dictionary::new();
+                            s.insert("_ServiceID".into(), XPCObject::UInt64(id));
+                            s.insert("Product".into(), XPCObject::String(product.into()));
+                            XPCObject::Dictionary(s)
+                        })
+                        .collect();
                     let mut d = Dictionary::new();
-                    d.insert("connectedServices".into(), XPCObject::Array(Vec::new()));
+                    d.insert("connectedServices".into(), XPCObject::Array(entries));
                     let body = XPCMessage::new(None, Some(XPCObject::Dictionary(d)), None).encode(1).unwrap();
                     // an HTTP/2 DATA frame on the reply channel (stream 3)
                     let mut frame = (body.len() as u32).to_be_bytes()[1..].to_vec();
@@ -753,6 +1019,22 @@ mod tests {
             }
         });
         UniversalHidServiceClient::from_stream(Box::new(ours)).await.unwrap()
+    }
+
+    async fn touch_client(after: Option<Duration>) -> UniversalHidServiceClient<Box<dyn ReadWrite>> {
+        touch_client_with(after, Vec::new()).await
+    }
+
+    fn test_display(id: i64, unique: &str, primary: bool) -> crate::display::DeviceDisplay {
+        crate::display::DeviceDisplay {
+            id,
+            unique_id: unique.into(),
+            active: true,
+            primary,
+            name: None,
+            integrated: Some(true),
+            points: None,
+        }
     }
 
     /// #335: the wait before the first key was counted from when the handshake was sent. A link that held it back for
@@ -767,6 +1049,65 @@ mod tests {
             assert!(ready - sent >= stall + INDIGO_SETTLE, "{stall:?}: {:?}", ready - sent);
             assert!(reached_phone(&mut touch).await, "asked again on the same connection");
         }
+    }
+
+    /// A phone with one display (no display chosen) lists no surfaces: one request, the reach check's, and 257
+    #[tokio::test(start_paused = true)]
+    async fn one_display_lists_no_touch_surfaces() {
+        let mut touch = touch_client(Some(Duration::from_millis(100))).await;
+        let sent = tokio::time::Instant::now();
+        let (surface, (_, answered)) = surface_and_keys_ready(&mut touch, None).await.unwrap();
+        assert_eq!(surface, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert!(answered);
+        // one request answered (100 ms), not a listing and then the reach check (200 ms)
+        assert!(sent.elapsed() < Duration::from_millis(200), "{:?}", sent.elapsed());
+        // nothing left unread: the next request gets its own answer at once (after the fake's 100 ms)
+        let t = tokio::time::Instant::now();
+        assert!(reached_phone(&mut touch).await);
+        assert!(t.elapsed() < Duration::from_millis(200));
+    }
+
+    /// A surface listing answered too late on the primary display must not be taken for the reach check's answer:
+    /// the session doesn't count on answers then, and the main touchscreen is used
+    #[tokio::test(start_paused = true)]
+    async fn a_late_surface_listing_is_not_taken_for_the_reach_answer() {
+        let mut touch = touch_client(Some(REACH_WAIT + Duration::from_millis(500))).await;
+        let sent = tokio::time::Instant::now();
+        let cover = test_display(1, "987-654-321", true);
+        let (surface, (ready, answered)) = surface_and_keys_ready(&mut touch, Some(&cover)).await.unwrap();
+        assert_eq!(surface, DIGITIZER_SURFACE_MAIN_TOUCHSCREEN);
+        assert!(!answered, "the late listing's answer is still on its way");
+        let waited = ready - sent;
+        assert!(waited >= REACH_WAIT + INDIGO_SETTLE && waited < REACH_WAIT * 2, "one REACH_WAIT, not two: {waited:?}");
+    }
+
+    /// A foldable's secondary display resolves its surface in a single round trip (no duplicate reach check) and
+    /// refuses to fall back to the main touchscreen when the surface is missing or listing times out
+    #[tokio::test(start_paused = true)]
+    async fn secondary_display_uses_one_round_trip_and_refuses_missing_surface() {
+        let inner = test_display(2, "123-456-789", false);
+        let both = vec![(257, "CoreDevice touchscreen(987-654-321)"), (258, "CoreDevice touchscreen(123-456-789)")];
+        let mut touch = touch_client_with(Some(Duration::from_millis(100)), both).await;
+        let sent = tokio::time::Instant::now();
+        let (surface, (ready, answered)) = surface_and_keys_ready(&mut touch, Some(&inner)).await.unwrap();
+        assert_eq!(surface, 258);
+        assert!(answered);
+        assert!(sent.elapsed() < Duration::from_millis(200), "single RTT, not two: {:?}", sent.elapsed());
+        assert!(ready - sent >= Duration::from_millis(100) + INDIGO_SETTLE);
+        let t = tokio::time::Instant::now();
+        assert!(reached_phone(&mut touch).await);
+        assert!(t.elapsed() < Duration::from_millis(200));
+
+        // Secondary display missing from listed surfaces: error instead of silently tapping surface 257.
+        let cover_only = vec![(257, "CoreDevice touchscreen(987-654-321)")];
+        let mut touch = touch_client_with(Some(Duration::from_millis(50)), cover_only).await;
+        assert!(surface_and_keys_ready(&mut touch, Some(&inner)).await.is_err());
+
+        // Listing timeout on secondary display: error instead of silently tapping surface 257.
+        let mut touch = touch_client(Some(REACH_WAIT + Duration::from_millis(500))).await;
+        let sent = tokio::time::Instant::now();
+        assert!(surface_and_keys_ready(&mut touch, Some(&inner)).await.is_err());
+        assert!(sent.elapsed() >= REACH_WAIT && sent.elapsed() < REACH_WAIT * 2);
     }
 
     /// A phone that doesn't answer costs [`REACH_WAIT`], not the session
@@ -934,7 +1275,7 @@ mod tests {
     #[test]
     fn close_cleanup_releases_held_modifier_and_distinguishes_confirmed_vs_tentative_contact() {
         let mut tentative_only =
-            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: Some(KEY_LEFT_SHIFT) };
+            InputRecovery { contact: None, tentative_contact: Some((120, 340)), held_modifier: vec![KEY_LEFT_SHIFT] };
         assert_eq!(tentative_only.confirmed_contact(), None, "lost_contact must ignore tentative_contact");
         assert_eq!(
             tentative_only.take_close_actions(),
@@ -945,14 +1286,85 @@ mod tests {
         let mut both = InputRecovery {
             contact: Some((500, 600)),
             tentative_contact: Some((120, 340)),
-            held_modifier: Some(KEY_LEFT_GUI),
+            held_modifier: vec![KEY_LEFT_SHIFT, KEY_LEFT_GUI],
         };
         assert_eq!(both.confirmed_contact(), Some((500, 600)));
         assert_eq!(
             both.take_close_actions(),
-            vec![CloseAction::ReleaseModifier(KEY_LEFT_GUI), CloseAction::LiftFinger(500, 600)]
+            vec![
+                CloseAction::ReleaseModifier(KEY_LEFT_GUI),
+                CloseAction::ReleaseModifier(KEY_LEFT_SHIFT),
+                CloseAction::LiftFinger(500, 600)
+            ]
         );
         assert_eq!(both, InputRecovery::default());
+    }
+
+    #[test]
+    fn a_german_keyboard_has_its_own_keys() {
+        // y and z swap places, umlauts and ß have keys of their own, @ and € are under Option
+        assert_eq!(german_to_usage('z'), Some((0x1C, None)));
+        assert_eq!(german_to_usage('Y'), Some((0x1D, Some(KEY_LEFT_SHIFT))));
+        assert_eq!(german_to_usage('ä'), Some((0x34, None)));
+        assert_eq!(german_to_usage('ß'), Some((0x2D, None)));
+        assert_eq!(german_to_usage('?'), Some((0x2D, Some(KEY_LEFT_SHIFT))));
+        assert_eq!(german_to_usage('@'), Some((0x0F, Some(KEY_LEFT_ALT))));
+        assert_eq!(german_to_usage('-'), Some((0x38, None)));
+        // the rest of the letters, the digits and the space are where the US keyboard has them
+        assert_eq!(german_to_usage('a'), us_to_usage('a'));
+        assert_eq!(german_to_usage('7'), us_to_usage('7'));
+        // quotes (made typographic), dead keys and what isn't on the keyboard: not typed as keys
+        for c in ['"', '\'', '^', '~', '\\', '😀', '中', '\n'] {
+            assert_eq!(german_to_usage(c), None, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_us_layout_types_no_control_characters() {
+        assert_eq!(us_to_usage('A'), Some((0x04, Some(KEY_LEFT_SHIFT))));
+        assert_eq!(us_to_usage('@'), Some((0x1F, Some(KEY_LEFT_SHIFT))));
+        for c in ['\n', '\t', '\'', '"', 'ä'] {
+            assert_eq!(us_to_usage(c), None, "{c:?}");
+        }
+    }
+
+    /// A key under Option goes like one under Shift: the modifier down, the key, the modifier up, tracked in
+    /// `held_modifier` meanwhile and let go after a failure
+    #[tokio::test]
+    async fn a_key_under_option_holds_option_only_around_it() {
+        const KEY_Q: u64 = 0x14;
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            Ok(())
+        });
+        send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT)), (KEY_Q, None)], Duration::ZERO, &mut sender)
+            .await
+            .unwrap();
+        assert!(held.is_empty());
+        let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
+            events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
+        };
+        assert_eq!(
+            down(&events),
+            [(KEY_LEFT_ALT, true), (KEY_Q, true), (KEY_Q, false), (KEY_LEFT_ALT, false), (KEY_Q, true), (KEY_Q, false)]
+        );
+
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            if usage == KEY_Q && matches!(state, ButtonState::Down) {
+                return Err(DeviceError::Idevice("key down failed".into()));
+            }
+            Ok(())
+        });
+        assert!(
+            send_chords_with(&mut held, vec![(KEY_Q, Some(KEY_LEFT_ALT))], Duration::ZERO, &mut sender).await.is_err()
+        );
+        assert!(held.is_empty(), "Option was let go after the failed key");
+        assert_eq!(down(&events).last(), Some(&(KEY_LEFT_ALT, false)));
     }
 
     /// B1-18: `send_keys_with` and `send_command_shortcut_with` send a compensating modifier Up whenever a shifted or
@@ -964,7 +1376,7 @@ mod tests {
         const KEY_B: u64 = 0x05;
 
         // Case 1: failure on shifted key Down -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
-        let mut held = None;
+        let mut held = Vec::new();
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -975,7 +1387,7 @@ mod tests {
         });
         let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key down failed"));
-        assert_eq!(held, None, "successful compensating Shift Up clears held_modifier");
+        assert!(held.is_empty(), "successful compensating Shift Up clears held_modifier");
         assert!(
             matches!(
                 events.as_slice(),
@@ -985,7 +1397,7 @@ mod tests {
         );
 
         // Case 2: failure on shifted key Up -> must still send KEY_LEFT_SHIFT Up and clear held_modifier.
-        let mut held = None;
+        let mut held = Vec::new();
         let mut events = Vec::new();
         let mut sender = FnKey(|usage, state| {
             events.push((usage, state));
@@ -996,7 +1408,7 @@ mod tests {
         });
         let err = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut sender).await.unwrap_err();
         assert!(err.to_string().contains("key up failed"));
-        assert_eq!(held, None);
+        assert!(held.is_empty());
         assert!(
             matches!(
                 events.as_slice(),
@@ -1025,13 +1437,13 @@ mod tests {
                 Ok(())
             }
         }
-        let mut held = None;
+        let mut held = Vec::new();
         let mut pend = PendOn { target_usage: KEY_A, events: Vec::new() };
         {
             let fut = send_keys_with(&mut held, vec![(KEY_A, true)], Duration::ZERO, &mut pend);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
-        assert_eq!(held, Some(KEY_LEFT_SHIFT), "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
+        assert_eq!(held, [KEY_LEFT_SHIFT], "cancelled shifted key must leave KEY_LEFT_SHIFT in held_modifier");
         assert!(matches!(pend.events.as_slice(), [(KEY_LEFT_SHIFT, ButtonState::Down), (KEY_A, ButtonState::Down)]));
 
         let mut follow = Vec::new();
@@ -1040,7 +1452,7 @@ mod tests {
             Ok(())
         });
         send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
-        assert_eq!(held, None);
+        assert!(held.is_empty());
         assert!(
             matches!(
                 follow.as_slice(),
@@ -1050,13 +1462,13 @@ mod tests {
         );
 
         // Case 4: future cancelled during `command_shortcut` after `KEY_LEFT_GUI Down` -> next call releases Cmd first.
-        let mut held = None;
+        let mut held = Vec::new();
         let mut pend_cmd = PendOn { target_usage: KEY_V, events: Vec::new() };
         {
             let fut = send_command_shortcut_with(&mut held, KEY_V, &mut pend_cmd);
             assert!(tokio::time::timeout(Duration::from_millis(20), fut).await.is_err());
         }
-        assert_eq!(held, Some(KEY_LEFT_GUI), "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
+        assert_eq!(held, [KEY_LEFT_GUI], "cancelled command shortcut must leave KEY_LEFT_GUI in held_modifier");
 
         let mut follow_cmd = Vec::new();
         let mut next_sender = FnKey(|usage, state| {
@@ -1064,7 +1476,7 @@ mod tests {
             Ok(())
         });
         send_keys_with(&mut held, vec![(KEY_B, false)], Duration::ZERO, &mut next_sender).await.unwrap();
-        assert_eq!(held, None);
+        assert!(held.is_empty());
         assert!(
             matches!(
                 follow_cmd.as_slice(),
@@ -1072,5 +1484,133 @@ mod tests {
             ),
             "next send_keys must release leftover Cmd first: {follow_cmd:?}"
         );
+    }
+
+    /// Cmd+Shift+Z and the like: modifiers down in order and up in reverse, `delay` only between chords. An error lets
+    /// go of all of them at once; what couldn't be let go, or was cancelled, goes up with the next call or the close
+    #[tokio::test(start_paused = true)]
+    async fn a_chord_holds_all_its_modifiers_and_lets_go_of_them() {
+        const KEY_Z: u64 = 0x1D;
+        const GAP: Duration = Duration::from_millis(4);
+        let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
+            events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
+        };
+        let chord = || (KEY_Z, vec![KEY_LEFT_GUI, KEY_LEFT_SHIFT]);
+
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            Ok(())
+        });
+        let started = tokio::time::Instant::now();
+        send_chords_with(&mut held, vec![chord()], GAP, &mut sender).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO, "no wait after the last chord");
+        send_chords_with(&mut held, vec![(KEY_Z, vec![]); 3], GAP, &mut sender).await.unwrap();
+        assert_eq!(started.elapsed(), 2 * GAP);
+        assert!(held.is_empty());
+        assert_eq!(
+            down(&events)[..6],
+            [
+                (KEY_LEFT_GUI, true),
+                (KEY_LEFT_SHIFT, true),
+                (KEY_Z, true),
+                (KEY_Z, false),
+                (KEY_LEFT_SHIFT, false),
+                (KEY_LEFT_GUI, false)
+            ]
+        );
+
+        // the key fails, and so does letting go of Shift: Command is let go all the same, Shift stays recorded
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            match (usage, state) {
+                (KEY_Z, ButtonState::Down) => Err(DeviceError::Idevice("key down failed".into())),
+                (KEY_LEFT_SHIFT, ButtonState::Up) => Err(DeviceError::Idevice("shift up failed".into())),
+                _ => Ok(()),
+            }
+        });
+        let err = send_chords_with(&mut held, vec![chord()], GAP, &mut sender).await.unwrap_err();
+        assert!(err.to_string().contains("key down failed"), "{err}");
+        assert_eq!(down(&events)[3..], [(KEY_LEFT_SHIFT, false), (KEY_LEFT_GUI, false)]);
+        assert_eq!(held, [KEY_LEFT_SHIFT]);
+
+        // cancelled with both down: the close lets go of them in reverse
+        struct Stuck;
+        impl KeySender for Stuck {
+            async fn send_key(&mut self, usage: u64, _state: ButtonState) -> Result<()> {
+                if usage == KEY_Z {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let mut rec = InputRecovery::default();
+        let mut stuck = Stuck;
+        let sending = send_chords_with(&mut rec.held_modifier, vec![chord()], GAP, &mut stuck);
+        assert!(tokio::time::timeout(Duration::from_millis(20), sending).await.is_err());
+        assert_eq!(
+            rec.take_close_actions(),
+            [CloseAction::ReleaseModifier(KEY_LEFT_SHIFT), CloseAction::ReleaseModifier(KEY_LEFT_GUI)]
+        );
+        assert_eq!(rec, InputRecovery::default());
+    }
+
+    /// A modifier as the key itself (alone, or under another one) goes down and up once like any key, and is let go of
+    /// later if its Up failed or was cancelled
+    #[tokio::test]
+    async fn a_modifier_pressed_as_the_key_does_not_stay_down() {
+        const KEY_RIGHT_GUI: u64 = 0xE7;
+        let down = |events: &[(u64, ButtonState)]| -> Vec<(u64, bool)> {
+            events.iter().map(|(u, s)| (*u, matches!(s, ButtonState::Down))).collect()
+        };
+
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut sender = FnKey(|usage, state| {
+            events.push((usage, state));
+            Ok(())
+        });
+        let keys = vec![(KEY_RIGHT_GUI, vec![]), (KEY_LEFT_SHIFT, vec![KEY_LEFT_GUI])];
+        send_chords_with(&mut held, keys, Duration::ZERO, &mut sender).await.unwrap();
+        assert!(held.is_empty());
+        assert_eq!(
+            down(&events),
+            [
+                (KEY_RIGHT_GUI, true),
+                (KEY_RIGHT_GUI, false),
+                (KEY_LEFT_GUI, true),
+                (KEY_LEFT_SHIFT, true),
+                (KEY_LEFT_SHIFT, false),
+                (KEY_LEFT_GUI, false)
+            ]
+        );
+
+        // its Up fails: it stays recorded, the modifier it was under is let go of
+        let mut sender = FnKey(|usage, state| match (usage, state) {
+            (KEY_LEFT_SHIFT, ButtonState::Up) => Err(DeviceError::Idevice("shift up failed".into())),
+            _ => Ok(()),
+        });
+        let keys = vec![(KEY_LEFT_SHIFT, vec![KEY_LEFT_GUI])];
+        assert!(send_chords_with(&mut held, keys, Duration::ZERO, &mut sender).await.is_err());
+        assert_eq!(held, [KEY_LEFT_SHIFT]);
+
+        // cancelled between its Down and its Up: the close lets go of it
+        struct StuckUp;
+        impl KeySender for StuckUp {
+            async fn send_key(&mut self, _usage: u64, state: ButtonState) -> Result<()> {
+                if matches!(state, ButtonState::Up) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        }
+        let mut rec = InputRecovery::default();
+        let mut stuck = StuckUp;
+        let keys = vec![(KEY_RIGHT_GUI, vec![])];
+        let sending = send_chords_with(&mut rec.held_modifier, keys, Duration::ZERO, &mut stuck);
+        assert!(tokio::time::timeout(Duration::from_millis(20), sending).await.is_err());
+        assert_eq!(rec.take_close_actions(), [CloseAction::ReleaseModifier(KEY_RIGHT_GUI)]);
     }
 }
