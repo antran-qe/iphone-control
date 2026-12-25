@@ -387,3 +387,25 @@
   - 代理的 `mjpegServerFramerate`（10）和 `mjpegScalingFactor`（50）是它的默认值，这次没有调。
 - **测试**：单测见回归清单 #381～#389；真机用 `tests/device/scenarios.py --platform android viewer`（要 `ICTL_VIEWER` 和 `ICTL_VIEWER_TOKEN`），`tests/device/android_ci.sh` 起控制台后会跑它。
 - **重新评估**：做 scrcpy（H.264、更高帧率、不靠 UiAutomation）的时候；Pixel 上量到的帧率或延迟不够用的时候；升级 UiAutomator2 之后它的 MJPEG 服务变了的时候。
+
+## D33：Android Wi-Fi（4c）：agent 跑在 Wi-Fi 连接上，读走 USB，只认 wifi on 打开的连接（2026-12-25）
+
+- **背景**：用户要两件事：拔线后会话照常继续，以及几台手机各有一个实例、可以没有线（[规格](superpowers/specs/2026-12-25-android-wifi-tcpip-design.md)、[计划](superpowers/plans/2026-12-25-android-wifi-tcpip.md)）。之前 `wifi` 在 Android 上被拒绝；守护进程会把同一台手机的 USB 和网络连接按设备 ID 归在一起，但不会自己打开或接回 Wi-Fi，而且连接一变（包括重新插线）就重启 agent。协议、`DaemonSnapshot` 和 iOS 的路径一个字不动（D29、D30、D31）。无线调试配对（Android 11+，TLS、mDNS）不在这次做，留给后面单独的 PR。
+- **决定**：
+  - **两条路里选 A：agent 跑在 Wi-Fi 连接上。** `wifi on` 用 `adb tcpip` 打开 5555 端口，经 Wi-Fi 重新启动 agent；守护进程跟着「agent 所在的连接」走，插拔线只改读取走哪条路，不重启 agent。B（agent 脱离 adb 后台运行，`am instrument` 不加 `-w`）没有选：没验证过，spike 里 shell 一死 agent 就成了「僵尸」，还会丢掉「agent 死了」的即时信号和死因，并改变所有 Android 手机的启动方式。
+  - **读走 USB，操作不重试（规格的第一条裁定）**：有线时读取（截图、界面树、`/status`、画面流）走 USB，没有线就走 agent 的连接；被拔线打断的读取在 agent 的连接上再读**一次**，读取没有副作用，这是 `u2` 和 `http` 「不重试」规则唯一且有意的例外。操作（点按、滑动、打字、按键、打开 App、有作用的 shell 命令）永远走 agent 的连接，拔线中途不会丢，也永远不会重发。`endpoint_id` 和 `attachment` 跟 agent 的连接，不跟读取路线，拔线前发出的请求不会因为「连接变了」被拒。
+  - **重新打开的时机（第二条）**：手机重启（丢了 `tcpip`）或换了网络后，按「插入」处理：手机出现在 USB 上，离开超过 15 秒才算下一次。每次插入最多重新打开一次，在 agent 启动之前、锁外做（和 `wifi on` 同一套流程，IP 变了就改记录），成功后 agent 直接在 Wi-Fi 上起；不在这个窗口里做，adbd 的重启会杀掉刚在 USB 上起好的 agent。失败后 agent 在 USB 上启动；手机没连 Wi-Fi 就什么都不改，之后最多每 60 秒再看一次。
+  - **任务闸门（第三条）**：agent 已经跑过（或启动过又失败）的那次插入里，只在没有打开的 AI 任务时才重新打开，任务进行中 agent 不会因此被重启。`wifi on` 和 iOS 一样，由 `ictl-tasks` 在有 AI 任务运行时拒绝，`wifi off` 不拦；文档写明在任务开始前或任务暂停、被接管时打开。
+  - **手动 `adb connect` 不认（第四条）**：网络连接（`ip:端口`）只有在「有记录、同一台手机、同一地址」时才用；没有记录的丢掉，只剩它的手机视为不存在，`devices` 说明忽略了哪个地址、怎么做。无线调试配对的服务（`_adb-tls-`）照旧可用。记下的地址被另一台手机拿到时，立刻断开、不再自动去连，直到那台手机下次经 USB 出现。
+  - **记录和范围**：每台手机一个文件，放在各实例共用的 `android-devices/wifi/` 下，文件名同设备租约，原子写入；只给真机，不给模拟器。固定的实例只改、只连自己那台；别的实例占着就说是哪个。
+  - **离线与换设备**：自动重连在设备锁之外、限时，按 10、20、40 秒、之后每 60 秒退避，只记第一次失败和恢复；有记录的 Wi-Fi 手机掉了，没固定的实例等 `ICTL_WIFI_HANDOFF_SECS`（默认 30 秒，和 iOS 同名）才换设备。离线通知给 Wi-Fi 手机多一句「插一次 USB」，不加事件类型。`wifi off` 先删记录，再在能找到手机时发 `usb:` 关 5555 端口，只经 Wi-Fi 控制的那台立刻放开、不发离线通知；`wifi on` 失败时关掉自己打开的端口，关不掉就说端口仍开着。
+- **理由**：A 在 spike 里验证过（经 Wi-Fi 重启 agent 1.43–1.64 秒，拔线后点按只慢约 51 毫秒），USB 的路径不变，agent 死了立刻知道；读取是重活（截图和画面流），有线时走 USB 更快，读取可以安全重试，操作不行，所以把「拔线不报错」和「操作不发两次」同时做到。只认 `wifi on` 打开的连接，是为了不让实例自己捡起一台没人为它打开 Wi-Fi 的手机，也不让别人的手机反复弹出 RSA 对话框。
+- **代价**：
+  - 打开 Wi-Fi 后操作每次约慢 50 毫秒（它们总走 agent 的连接）。
+  - 有线时 Wi-Fi 一掉 agent 就死，要经 USB 重新启动（约 2～3 秒，仍在 10 秒内）；它不会自己挪回 Wi-Fi，要等下次重启或再运行 `wifi on`。
+  - `adb tcpip` 在手机重启后就没了，换网络后记下的地址就不对了，要插一次线；没有任务时才会自动再试，任务进行中的会话要等。
+  - 在局域网上不加密地开着 5555 端口，靠已允许的 RSA 密钥挡着，`wifi on` 每次都提醒。端口固定 5555。
+  - 以前手动 `adb connect` 的人升级后会发现连接被忽略，要运行一次 `iphone-control wifi on`（见 CHANGELOG 的升级注意事项）。
+  - 模拟器 CI 测不了：它的网络地址从主机够不着，靠假 adb 的单测和真机。
+- **测试**：单测见回归清单 #420～#434（用假 adb，`ictl-android` 和 `ictl-android-daemon` 的 `wifi`、`core`、`devices`、`notify` 模块）；真机上的检查步骤（`wifi on`、拔线、重新插线、用 `host:disconnect` 模拟 Wi-Fi 掉线、`wifi off`）见规格第 10 节。
+- **重新评估**：做无线调试配对（不用线、换 IP 后靠 mDNS 找回）的时候；真机上量到的拔线中断或读取重试不够用的时候；想让 agent 在 Wi-Fi 恢复后自己挪回去的时候；B（脱离 adb 的 agent）验证过不会变成僵尸的时候。
