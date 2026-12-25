@@ -817,7 +817,65 @@ async fn a_shell_that_ends_starts_the_agent_again_at_once() {
     round(&d).await;
     assert_eq!(agent_id(&d).await, None, "the agent whose shell ended is gone");
     assert_eq!(*targets.lock().unwrap(), [on("emulator-5554", 1), on("emulator-5554", 1)], "started again");
-    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    // no check passed since its start: a lost agent, said why
+    let why = "The UiAutomator2 agent's shell ended before it passed a check";
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: Some(why.into()) });
+    adb.finish().await;
+}
+
+/// The shell of an agent that passed a check ends (its connection lost, `wifi off`): started again at once, no error,
+/// nothing counted toward the agent-down alert
+#[tokio::test]
+async fn a_shell_ending_after_a_passed_check_restarts_at_once_without_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    for n in 2..5 {
+        agent_up(&d).await;
+        round(&d).await;
+        assert_eq!(d.snapshot().state, DeviceState::Ready, "the check passed");
+        d.inner.lock().await.agent.end_shell();
+        round(&d).await;
+        assert_eq!(agent_id(&d).await, None);
+        assert_eq!(targets.lock().unwrap().len(), n, "started again at once");
+        assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    }
+    assert_eq!(d.inner.lock().await.alerts.agent, AgentWatch::default(), "nothing counted");
+    adb.finish().await;
+}
+
+/// An agent that comes up and whose shell ends before any check passes, start after start: started again at once the
+/// first time, then only after a wait, and the agent-down alert is told at the third
+#[tokio::test]
+async fn a_shell_ending_before_any_check_backs_off_and_tells_the_agent_is_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    let up_and_ended = || async {
+        let mut g = d.inner.lock().await;
+        let conn = Conn::of(g.current.as_ref().unwrap());
+        g.agent.install(conn, Dev::Fake(Box::new(crate::dispatch::tests::device())));
+        g.agent.end_shell();
+    };
+    up_and_ended().await;
+    round(&d).await;
+    assert_eq!(targets.lock().unwrap().len(), 2, "the first: started again at once");
+    up_and_ended().await;
+    round(&d).await;
+    round(&d).await;
+    assert_eq!(targets.lock().unwrap().len(), 2, "the second: waits {:?}", supervise::BACKOFF_START);
+    assert!(told(&d).is_empty(), "{:?}", told(&d));
+    d.inner.lock().await.agent.hurry();
+    round(&d).await;
+    assert_eq!(targets.lock().unwrap().len(), 3, "started after the wait");
+    up_and_ended().await;
+    round(&d).await;
+    let down = Event::AgentDown { why: "The UiAutomator2 agent's shell ended before it passed a check".into() };
+    assert_eq!(told(&d), [words(&down, "Pixel_9a")]);
     adb.finish().await;
 }
 
