@@ -800,6 +800,7 @@ mod tests {
         assert!(r.unset.contains(&env::URL.to_string()));
     }
 
+    #[cfg(unix)]
     /// `registry_with`'s instance under `<tmp>/instances-android`, beside an (empty) iOS registry `<tmp>/instances`;
     /// returns the iOS registry
     fn android_registry_with(name: &str, settings: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Registered) {
@@ -814,6 +815,7 @@ mod tests {
         (tmp, ios, r)
     }
 
+    #[cfg(unix)]
     /// A name is found in the iOS registry or the Android one beside it, with the platform of where it was
     #[test]
     fn find_looks_in_both_registries() {
@@ -825,6 +827,7 @@ mod tests {
         assert_eq!(find(&ios, "ipad").unwrap(), None);
     }
 
+    #[cfg(unix)]
     /// A name registered on both sides is an error naming both files, never one of them picked
     #[test]
     fn a_name_in_both_registries_is_an_error() {
@@ -894,6 +897,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// A named Android instance resolves from its registration like an iOS one, and is Android whatever the shared
     /// settings say
     #[test]
@@ -914,6 +918,7 @@ mod tests {
         assert!(pending.unwrap_err().contains("tab.pending"), "a reservation on the Android side is still being added");
     }
 
+    #[cfg(unix)]
     /// The shared settings file making the default instance Android doesn't make a named iOS instance Android
     #[test]
     fn a_named_ios_instance_stays_ios_when_the_default_is_android() {
