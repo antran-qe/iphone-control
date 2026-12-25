@@ -9,8 +9,10 @@ use ictl_android::identity::DeviceId;
 use ictl_protocol::{Data, DeviceState, Link, Request, Response, StatusData, instance};
 
 use super::*;
+use crate::dev::Dev;
 use crate::fake_adb::{FakeAdb, FakeEndpoint};
 use crate::notify::{AgentWatch, Event};
+use crate::wifi::records::{WifiRecord, WifiRecords};
 
 fn config(root: &Path, adb: ictl_android::adb::Adb) -> Config {
     Config {
@@ -25,6 +27,7 @@ fn config(root: &Path, adb: ictl_android::adb::Adb) -> Config {
         agent_apks: (root.join("server.apk"), root.join("test.apk")),
         agent_source: crate::config::ApkSource::DataDir,
         offline_alert: Duration::ZERO,
+        wifi_handoff: Duration::ZERO,
         notify: ictl_notify::NotifyConfig::default(),
         maintenance_dir: Some(root.join("maintenance")),
         adb,
@@ -43,6 +46,27 @@ fn phone_on_wifi(serial: &str, address: &str, transport: u64) -> FakeEndpoint {
         .prop("ro.serialno", serial)
         .prop("ro.product.model", "Pixel 8a")
         .prop("ro.build.version.release", "16")
+}
+
+const PHONE: &str = "0A1B2C3D4E5F";
+const WIFI: &str = "192.0.2.10:5555";
+
+fn phone_on_usb(transport: u64) -> FakeEndpoint {
+    FakeEndpoint::device(PHONE, transport)
+        .on_usb()
+        .prop("ro.serialno", PHONE)
+        .prop("ro.product.model", "Pixel 8a")
+        .prop("ro.build.version.release", "16")
+}
+
+/// Wi-Fi control turned on for [`PHONE`] at [`WIFI`], as `wifi on` records it
+fn turned_on(cfg: &Config) {
+    let record = WifiRecord { id: PHONE.into(), address: WIFI.into(), enabled_at: 1_800_000_000 };
+    WifiRecords::new(cfg.wifi_dir()).save(&record).unwrap();
+}
+
+fn on(serial: &str, transport: u64) -> AdbTarget {
+    AdbTarget::Transport { id: transport, serial: serial.into() }
 }
 
 fn id(text: &str) -> DeviceId {
@@ -103,7 +127,9 @@ async fn the_device_found_is_controlled_and_published() {
 async fn a_phone_on_wifi_is_published_with_its_link() {
     let tmp = tempfile::tempdir().unwrap();
     let adb = FakeAdb::start(vec![phone_on_wifi("0A1B2C3D4E5F", "192.0.2.10:5555", 1)]).await;
-    let d = Daemon::new(config(tmp.path(), adb.adb()));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
     round(&d).await;
     let s = d.snapshot();
     assert_eq!(s.device.unwrap().udid, "0A1B2C3D4E5F");
@@ -627,6 +653,722 @@ async fn remote_install_uses_the_transport_id() {
     adb.finish().await;
 }
 
+// ------------------------------------------------------------------ Wi-Fi: the agent's connection, the read route
+
+/// A start that never ends, the targets it was asked for kept
+fn recording() -> (supervise::Launch, Arc<std::sync::Mutex<Vec<AdbTarget>>>) {
+    let targets = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let launch: supervise::Launch = Arc::new({
+        let targets = targets.clone();
+        move |_, target: AdbTarget, _| {
+            targets.lock().unwrap().push(target);
+            Box::pin(std::future::pending())
+        }
+    });
+    (launch, targets)
+}
+
+/// The agent up on the connection the device is reached by now, its start replaced: a scripted surface. The next
+/// round routes its reads and checks it
+async fn agent_up(d: &Daemon) {
+    let mut g = d.inner.lock().await;
+    let conn = Conn::of(g.current.as_ref().expect("a device"));
+    g.agent.install(conn, Dev::Fake(Box::new(crate::dispatch::tests::device())));
+}
+
+/// Which agent runs on the device controlled now (none: `None`)
+async fn agent_id(d: &Daemon) -> Option<u64> {
+    d.inner.lock().await.mjpeg_route().map(|r| r.agent)
+}
+
+/// Where the agent's surface was told reads go
+async fn reads(d: &Daemon) -> Option<AdbTarget> {
+    d.inner.lock().await.surface().expect("an agent").fake().read_target().cloned()
+}
+
+/// A daemon for [`PHONE`], turned on for Wi-Fi, reached through `endpoints`, its agent up after two rounds
+async fn phone_with_agent(root: &Path, adb: &FakeAdb) -> (Arc<Daemon>, Arc<std::sync::Mutex<Vec<AdbTarget>>>) {
+    let cfg = config(root, adb.adb());
+    turned_on(&cfg);
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round(&d).await;
+    agent_up(&d).await;
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::Ready);
+    (d, targets)
+}
+
+#[tokio::test]
+async fn pulling_the_cable_keeps_the_agent_on_wifi() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_usb(1), phone_on_wifi(PHONE, WIFI, 2)]).await;
+    let (d, targets) = phone_with_agent(tmp.path(), &adb).await;
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2)], "started on Wi-Fi");
+    {
+        let g = d.inner.lock().await;
+        let current = g.current.as_ref().unwrap();
+        assert_eq!(current.read_target(), on(PHONE, 1), "reads on the cable");
+    }
+    assert_eq!(reads(&d).await, Some(on(PHONE, 1)));
+    assert_eq!(d.snapshot().link, Some(Link::Usb));
+    let (agent, endpoint) = (agent_id(&d).await.expect("up"), d.snapshot().endpoint_id);
+
+    adb.set(vec![phone_on_wifi(PHONE, WIFI, 2)]);
+    round(&d).await;
+    assert_eq!(agent_id(&d).await, Some(agent), "the same agent");
+    assert_eq!(targets.lock().unwrap().len(), 1, "no new start");
+    assert_eq!(d.snapshot().endpoint_id, endpoint);
+    assert_eq!(reads(&d).await, Some(on(WIFI, 2)), "reads on the agent's connection");
+    let s = d.snapshot();
+    assert_eq!((s.state, s.link), (DeviceState::Ready, Some(Link::Wifi)));
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn plugging_the_cable_back_moves_only_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_wifi(PHONE, WIFI, 2)]).await;
+    let (d, targets) = phone_with_agent(tmp.path(), &adb).await;
+    assert_eq!(reads(&d).await, Some(on(WIFI, 2)));
+    assert_eq!(d.snapshot().link, Some(Link::Wifi));
+    let (agent, endpoint) = (agent_id(&d).await.expect("up"), d.snapshot().endpoint_id);
+
+    adb.set(vec![phone_on_usb(3), phone_on_wifi(PHONE, WIFI, 2)]);
+    round(&d).await;
+    assert_eq!(agent_id(&d).await, Some(agent), "the same agent");
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2)], "no new start");
+    assert_eq!(d.snapshot().endpoint_id, endpoint);
+    assert_eq!(reads(&d).await, Some(on(PHONE, 3)));
+    let s = d.snapshot();
+    assert_eq!((s.state, s.link), (DeviceState::Ready, Some(Link::Usb)));
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn wifi_lost_with_the_cable_in_restarts_on_usb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_usb(1), phone_on_wifi(PHONE, WIFI, 2)]).await;
+    let (d, targets) = phone_with_agent(tmp.path(), &adb).await;
+    let endpoint = d.snapshot().endpoint_id;
+
+    adb.set(vec![phone_on_usb(1)]);
+    round(&d).await;
+    assert_eq!(agent_id(&d).await, None, "the agent on Wi-Fi is gone");
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2), on(PHONE, 1)], "started again on the cable");
+    let s = d.snapshot();
+    assert_eq!(s.state, DeviceState::WdaStarting { last_error: None });
+    assert_ne!(s.endpoint_id, endpoint, "another connection");
+    let g = d.inner.lock().await;
+    let current = g.current.as_ref().unwrap();
+    assert_eq!((current.serial.as_str(), current.transport_id), (PHONE, Some(1)));
+    drop(g);
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn without_a_record_the_agent_stays_on_the_cable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_usb(1), phone_on_wifi(PHONE, WIFI, 2)]).await;
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(PHONE, 1)]);
+    assert_eq!(d.inner.lock().await.found.ignored_wifi, [WIFI]);
+    let s = d.snapshot();
+    assert_eq!(s.link, Some(Link::Usb));
+    assert_eq!(s.links.get(PHONE).map(Vec::as_slice), Some(&[Link::Usb][..]), "the network one doesn't count");
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_request_made_before_unplug_is_not_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_usb(1), phone_on_wifi(PHONE, WIFI, 2)]).await;
+    let (d, _) = phone_with_agent(tmp.path(), &adb).await;
+    let endpoint = d.snapshot().endpoint_id.expect("an endpoint");
+
+    adb.set(vec![phone_on_wifi(PHONE, WIFI, 2)]);
+    round(&d).await;
+    let ctx = CallCtx { expect_endpoint: Some(endpoint), ..CallCtx::default() };
+    let tap = Request::Tap { x: 10.0, y: 20.0, count: 1 };
+    let r = ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(tap, std::time::Instant::now(), ctx)).await;
+    assert_eq!(crate::dispatch::tests::text(r), "Tapped (10,20)");
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_shell_that_ends_starts_the_agent_again_at_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    assert_eq!(targets.lock().unwrap().len(), 1);
+    {
+        // up, in a shell that ends at once (the fake has no `am instrument`)
+        let child = adb.adb().shell_spawn(on("emulator-5554", 1), "am instrument -w agent").await.unwrap();
+        let mut g = d.inner.lock().await;
+        let conn = Conn::of(g.current.as_ref().unwrap());
+        let surface = Dev::Fake(Box::new(crate::dispatch::tests::device()));
+        g.agent.install_with_shell(conn, surface, child, d.wake.clone());
+    }
+    woken(&d).await;
+    round(&d).await;
+    assert_eq!(agent_id(&d).await, None, "the agent whose shell ended is gone");
+    assert_eq!(*targets.lock().unwrap(), [on("emulator-5554", 1), on("emulator-5554", 1)], "started again");
+    // no check passed since its start: a lost agent, said why
+    let why = "The UiAutomator2 agent's shell ended before it passed a check";
+    assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: Some(why.into()) });
+    adb.finish().await;
+}
+
+/// The shell of an agent that passed a check ends (its connection lost, `wifi off`): started again at once, no error,
+/// nothing counted toward the agent-down alert
+#[tokio::test]
+async fn a_shell_ending_after_a_passed_check_restarts_at_once_without_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    for n in 2..5 {
+        agent_up(&d).await;
+        round(&d).await;
+        assert_eq!(d.snapshot().state, DeviceState::Ready, "the check passed");
+        d.inner.lock().await.agent.end_shell();
+        round(&d).await;
+        assert_eq!(agent_id(&d).await, None);
+        assert_eq!(targets.lock().unwrap().len(), n, "started again at once");
+        assert_eq!(d.snapshot().state, DeviceState::WdaStarting { last_error: None });
+    }
+    assert_eq!(d.inner.lock().await.alerts.agent, AgentWatch::default(), "nothing counted");
+    adb.finish().await;
+}
+
+/// An agent that comes up and whose shell ends before any check passes, start after start: started again at once the
+/// first time, then only after a wait, and the agent-down alert is told at the third
+#[tokio::test]
+async fn a_shell_ending_before_any_check_backs_off_and_tells_the_agent_is_down() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![emulator("emulator-5554", "Pixel_9a", 1)]).await;
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(config(tmp.path(), adb.adb()), launch);
+    round(&d).await;
+    let up_and_ended = || async {
+        let mut g = d.inner.lock().await;
+        let conn = Conn::of(g.current.as_ref().unwrap());
+        g.agent.install(conn, Dev::Fake(Box::new(crate::dispatch::tests::device())));
+        g.agent.end_shell();
+    };
+    up_and_ended().await;
+    round(&d).await;
+    assert_eq!(targets.lock().unwrap().len(), 2, "the first: started again at once");
+    up_and_ended().await;
+    round(&d).await;
+    round(&d).await;
+    assert_eq!(targets.lock().unwrap().len(), 2, "the second: waits {:?}", supervise::BACKOFF_START);
+    assert!(told(&d).is_empty(), "{:?}", told(&d));
+    d.inner.lock().await.agent.hurry();
+    round(&d).await;
+    assert_eq!(targets.lock().unwrap().len(), 3, "started after the wait");
+    up_and_ended().await;
+    round(&d).await;
+    let down = Event::AgentDown { why: "The UiAutomator2 agent's shell ended before it passed a check".into() };
+    assert_eq!(told(&d), [words(&down, "Pixel_9a")]);
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn the_picture_follows_the_read_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_usb(1), phone_on_wifi(PHONE, WIFI, 2)]).await;
+    let (d, _) = phone_with_agent(tmp.path(), &adb).await;
+    let target = || d.mjpeg_route.borrow().as_ref().map(|r| r.target.clone());
+    assert_eq!(target(), Some(on(PHONE, 1)));
+    adb.set(vec![phone_on_wifi(PHONE, WIFI, 2)]);
+    round(&d).await;
+    assert_eq!(target(), Some(on(WIFI, 2)));
+    adb.finish().await;
+}
+
+// ------------------------------------------------------------------ Wi-Fi: reconnect, re-enable, the wait ([`crate::wifi::Keeper`])
+
+/// Waits up to 5 s for the keeper's connections and re-enable to end
+async fn settled(d: &Daemon) {
+    for _ in 0..500 {
+        if d.inner.lock().await.keeper.idle() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the keeper's work still runs after 5 s");
+}
+
+/// A round, then the keeper's work it started ended
+async fn round_settled(d: &Arc<Daemon>) {
+    round(d).await;
+    settled(d).await;
+}
+
+const ON_WIFI: &str = "30: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    inet 192.0.2.10/24 brd 192.0.2.255 scope global wlan0\n";
+
+/// [`PHONE`] on the cable, its Wi-Fi address `ip_output` says, adbd on USB only (it restarted)
+fn plugged_in(transport: u64, ip_output: &str) -> FakeEndpoint {
+    phone_on_usb(transport).shell(ictl_android::wifi::IP_CMD, ip_output)
+}
+
+#[tokio::test]
+async fn a_remembered_address_is_reconnected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi(PHONE, WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
+    round_settled(&d).await;
+    assert_eq!(adb.hosts(), [format!("host:connect:{WIFI}")]);
+    round(&d).await;
+    let s = d.snapshot();
+    assert_eq!((s.device.map(|d| d.udid), s.link), (Some(PHONE.into()), Some(Link::Wifi)));
+    // listed: not connected again
+    round_settled(&d).await;
+    assert_eq!(adb.hosts().len(), 1);
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_different_phone_at_the_address_is_dropped_and_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
+    round_settled(&d).await;
+    let dropped = [format!("host:connect:{WIFI}"), format!("host:disconnect:{WIFI}")];
+    assert_eq!(adb.hosts(), dropped);
+    for _ in 0..3 {
+        // however long it waited
+        d.inner.lock().await.keeper.hurry();
+        round_settled(&d).await;
+    }
+    assert_eq!(adb.hosts(), dropped, "left alone");
+    assert_eq!(d.snapshot().device, None);
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn two_pinned_instances_reconnect_only_their_own() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    let pinned = |dir: &str, name: &str, device: &str| {
+        let mut cfg = config(tmp.path(), adb.adb());
+        cfg.data_dir = tmp.path().join(dir);
+        cfg.instance = Some(name.into());
+        cfg.instance_id = name.into();
+        cfg.device = Some(device.into());
+        cfg
+    };
+    let a = pinned("a", "a", PHONE);
+    let records = WifiRecords::new(a.wifi_dir());
+    records.save(&WifiRecord { id: PHONE.into(), address: WIFI.into(), enabled_at: 1_800_000_000 }).unwrap();
+    let other = WifiRecord { id: "0B0B0B0B0B0B".into(), address: "192.0.2.11:5555".into(), enabled_at: 1_800_000_000 };
+    records.save(&other).unwrap();
+    let a = Daemon::new(a);
+    round_settled(&a).await;
+    assert_eq!(adb.hosts(), [format!("host:connect:{WIFI}")], "A connects its own alone");
+    let b = Daemon::new(pinned("b", "b", "0B0B0B0B0B0B"));
+    round_settled(&b).await;
+    assert_eq!(adb.hosts()[1..], ["host:connect:192.0.2.11:5555".to_owned()], "B its own alone");
+    adb.finish().await;
+}
+
+/// A daemon for [`PHONE`], turned on for Wi-Fi, whose connection to [`WIFI`] just failed, its agent's starts kept
+async fn lost_tcpip(root: &Path, adb: &FakeAdb) -> (Arc<Daemon>, Arc<std::sync::Mutex<Vec<AdbTarget>>>) {
+    adb.on_connect(WIFI, Err(format!("failed to connect to '{WIFI}': Connection refused")));
+    let cfg = config(root, adb.adb());
+    turned_on(&cfg);
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round_settled(&d).await;
+    assert_eq!(adb.hosts(), [format!("host:connect:{WIFI}")]);
+    (d, targets)
+}
+
+#[tokio::test]
+async fn plugging_a_phone_that_lost_tcpip_reenables_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    let (d, targets) = lost_tcpip(tmp.path(), &adb).await;
+    // restarted: plugged in, adbd on USB alone; reachable over Wi-Fi once port 5555 is open again
+    adb.on_connect(WIFI, Ok(phone_on_wifi(PHONE, WIFI, 2)));
+    adb.set(vec![plugged_in(1, ON_WIFI)]);
+    round(&d).await;
+    assert!(targets.lock().unwrap().is_empty(), "no agent on the cable while Wi-Fi is turned back on");
+    settled(&d).await;
+    assert_eq!(adb.services(), ["tcpip:5555"]);
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2)], "the agent started on Wi-Fi first");
+    assert_eq!(d.wifi.get(&id(PHONE)).unwrap().address, WIFI, "the same address");
+    // done once: not again on later rounds
+    round_settled(&d).await;
+    assert_eq!(adb.services(), ["tcpip:5555"]);
+    adb.finish().await;
+}
+
+/// Wi-Fi turned back on when plugged in, the agent up on it, then requests back to back keep rounds 30 s apart, the
+/// cable in all along: when Wi-Fi drops, the agent restarts on the cable at once, Wi-Fi isn't turned back on again
+#[tokio::test]
+async fn wifi_lost_with_the_cable_in_after_rounds_far_apart_restarts_on_usb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    let (d, targets) = lost_tcpip(tmp.path(), &adb).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi(PHONE, WIFI, 2)));
+    adb.set(vec![plugged_in(1, ON_WIFI)]);
+    round_settled(&d).await;
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2)], "the agent started on Wi-Fi");
+    agent_up(&d).await;
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::Ready);
+    for _ in 0..3 {
+        d.inner.lock().await.keeper.later(Duration::from_secs(30));
+        round_settled(&d).await;
+    }
+    assert_eq!(adb.services(), ["tcpip:5555"]);
+
+    // Wi-Fi drops (the agent's shell ends), the cable still in
+    adb.on_connect(WIFI, Err(format!("failed to connect to '{WIFI}': Connection refused")));
+    adb.set(vec![plugged_in(1, ON_WIFI)]);
+    d.inner.lock().await.keeper.later(Duration::from_secs(30));
+    round(&d).await;
+    assert!(!d.inner.lock().await.keeper.reenabling_for(&id(PHONE)), "Wi-Fi not turned back on");
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2), on(PHONE, 1)], "started again on the cable at once");
+    settled(&d).await;
+    assert_eq!(adb.services(), ["tcpip:5555"], "no `tcpip:` again");
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn reenable_updates_a_changed_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    let (d, targets) = lost_tcpip(tmp.path(), &adb).await;
+    let moved = "192.0.2.12:5555";
+    adb.on_connect(moved, Ok(phone_on_wifi(PHONE, moved, 2)));
+    adb.set(vec![plugged_in(1, &ON_WIFI.replace("192.0.2.10", "192.0.2.12"))]);
+    round_settled(&d).await;
+    assert_eq!(d.wifi.get(&id(PHONE)).unwrap().address, moved);
+    round_settled(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(moved, 2)]);
+    assert_eq!(d.snapshot().link, Some(Link::Usb), "reads on the cable");
+    assert_eq!(adb.hosts(), [format!("host:connect:{WIFI}"), format!("host:connect:{moved}")], "the old address left");
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_phone_off_wifi_is_not_held_back_and_looked_at_again_each_minute_without_a_task() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    let (d, targets) = lost_tcpip(tmp.path(), &adb).await;
+    adb.set(vec![plugged_in(1, "")]);
+    round_settled(&d).await;
+    assert!(adb.services().is_empty(), "nothing changed on a phone off Wi-Fi");
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(PHONE, 1)], "the agent starts on the cable");
+    let looked = |adb: &FakeAdb| adb.shells().iter().filter(|c| *c == ictl_android::wifi::IP_CMD).count();
+    // not again before a minute has passed, however many rounds run
+    for _ in 0..3 {
+        round_settled(&d).await;
+    }
+    assert_eq!(looked(&adb), 1, "{:?}", adb.shells());
+    // a minute later with a task open: left alone (turning Wi-Fi on would restart the agent mid-task)
+    let (task, _) = d.open_task("t", "o", &[], None).await.unwrap();
+    d.inner.lock().await.keeper.hurry();
+    round_settled(&d).await;
+    round_settled(&d).await;
+    assert_eq!(looked(&adb), 1, "{:?}", adb.shells());
+    // no task open: looked at again
+    let stop = Request::TaskControl {
+        id: task.id().to_owned(),
+        action: "stop".into(),
+        step: None,
+        approve: false,
+        by: Some("test".into()),
+        for_pid: None,
+        text: None,
+    };
+    d.handle(stop, std::time::Instant::now(), CallCtx::default()).await;
+    assert!(d.tasks.active().is_none(), "the task ended");
+    round_settled(&d).await;
+    assert_eq!(looked(&adb), 2, "{:?}", adb.shells());
+    round_settled(&d).await;
+    assert_eq!(looked(&adb), 2, "then a minute later again");
+    assert!(adb.services().is_empty());
+    assert_eq!(targets.lock().unwrap().len(), 1, "the agent left alone");
+    adb.finish().await;
+}
+
+/// The phone answers at the address after `tcpip:` is another one: the re-enable fails (the port closed again with
+/// `usb:`), the cable comes back on another transport each time, and still Wi-Fi is tried once in this plug-in and the
+/// agent starts on the cable
+#[tokio::test]
+async fn a_failed_reenable_is_tried_once_per_plug_and_the_agent_starts_on_usb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    let (d, targets) = lost_tcpip(tmp.path(), &adb).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 9)));
+    adb.set(vec![plugged_in(1, ON_WIFI)]);
+    round_settled(&d).await;
+    assert_eq!(adb.services(), ["tcpip:5555", "usb:"], "tried, and the port closed again");
+    assert!(targets.lock().unwrap().is_empty());
+    for transport in 2..6 {
+        // adbd restarted: back on another transport
+        adb.set(vec![plugged_in(transport, ON_WIFI)]);
+        round_settled(&d).await;
+    }
+    assert_eq!(adb.services(), ["tcpip:5555", "usb:"], "once in this plug-in");
+    let started = targets.lock().unwrap().clone();
+    assert!(!started.is_empty() && started.iter().all(|t| t.serial() == PHONE), "on the cable: {started:?}");
+    adb.finish().await;
+}
+
+/// The daemon starts with the phone already on its cable, never connected over Wi-Fi yet: Wi-Fi is turned back on
+/// before the agent's first start, without a plain connection first
+#[tokio::test]
+async fn a_phone_plugged_in_at_start_is_reenabled_before_the_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![plugged_in(1, ON_WIFI)]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi(PHONE, WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round(&d).await;
+    assert!(targets.lock().unwrap().is_empty(), "held back");
+    settled(&d).await;
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2)], "the first start on Wi-Fi");
+    assert_eq!(adb.services(), ["tcpip:5555"]);
+    assert_eq!(adb.hosts(), [format!("host:connect:{WIFI}")], "the re-enable's connection alone");
+    adb.finish().await;
+}
+
+/// Another phone took the address: once the phone is plugged in, Wi-Fi is turned back on at its new address rather
+/// than the old one connected again
+#[tokio::test]
+async fn plugging_in_after_another_phone_took_the_address_reenables_at_the_new_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round_settled(&d).await;
+    let dropped = [format!("host:connect:{WIFI}"), format!("host:disconnect:{WIFI}")];
+    assert_eq!(adb.hosts(), dropped);
+    let moved = "192.0.2.12:5555";
+    adb.on_connect(moved, Ok(phone_on_wifi(PHONE, moved, 3)));
+    adb.set(vec![plugged_in(1, &ON_WIFI.replace("192.0.2.10", "192.0.2.12"))]);
+    d.inner.lock().await.keeper.hurry();
+    round_settled(&d).await;
+    assert_eq!(adb.hosts()[2..], [format!("host:connect:{moved}")], "not the old address");
+    assert_eq!(d.wifi.get(&id(PHONE)).unwrap().address, moved);
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(moved, 3)]);
+    adb.finish().await;
+}
+
+/// Another phone took the address; the phone is plugged in off Wi-Fi: Wi-Fi isn't turned back on, and the old address
+/// isn't connected again however long it waits
+#[tokio::test]
+async fn plugging_in_off_wifi_after_another_phone_took_the_address_leaves_it_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let (launch, _) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round_settled(&d).await;
+    let dropped = [format!("host:connect:{WIFI}"), format!("host:disconnect:{WIFI}")];
+    assert_eq!(adb.hosts(), dropped);
+    adb.set(vec![plugged_in(1, "")]);
+    for _ in 0..4 {
+        d.inner.lock().await.keeper.hurry();
+        round_settled(&d).await;
+    }
+    assert!(adb.shells().iter().any(|c| c == ictl_android::wifi::IP_CMD), "looked at: {:?}", adb.shells());
+    assert!(adb.services().is_empty(), "{:?}", adb.services());
+    assert_eq!(adb.hosts(), dropped, "the old address left alone");
+    adb.finish().await;
+}
+
+/// adb lists the remembered address as another phone's (it connected a lost address again by itself, and the address
+/// is that phone's now): disconnected in the background and left alone from then on
+#[tokio::test]
+async fn a_remembered_address_adb_lists_as_another_phone_is_disconnected_and_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_wifi("0F0F0F0F0F0F", WIFI, 1)]).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
+    round_settled(&d).await;
+    let dropped = [format!("host:disconnect:{WIFI}")];
+    assert_eq!(adb.hosts(), dropped, "not connected first");
+    assert_eq!(d.snapshot().device, None, "the other phone isn't controlled");
+    for _ in 0..3 {
+        d.inner.lock().await.keeper.hurry();
+        round_settled(&d).await;
+    }
+    assert_eq!(adb.hosts(), dropped, "left alone");
+    adb.finish().await;
+}
+
+/// A reconnection to the address waits for it to be usable when the phone is plugged in and Wi-Fi is turned back on:
+/// it is stopped, so its wait running out during adbd's restart doesn't disconnect the new link
+#[tokio::test]
+async fn a_reenable_stops_a_reconnection_to_the_same_address() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    // connected, never usable: the reconnection waits up to 10 s
+    adb.on_connect(WIFI, Ok(FakeEndpoint::offline(WIFI)));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let (launch, _) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round(&d).await;
+    for _ in 0..500 {
+        if !adb.hosts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(d.inner.lock().await.keeper.connecting_to(WIFI), "the reconnection waits");
+    adb.set(vec![plugged_in(1, ON_WIFI), FakeEndpoint::offline(WIFI)]);
+    round(&d).await;
+    let g = d.inner.lock().await;
+    assert!(g.keeper.reenabling_for(&id(PHONE)), "turning Wi-Fi back on");
+    assert!(!g.keeper.connecting_to(WIFI), "the reconnection stopped");
+    drop(g);
+    drop(d);
+    adb.finish().await;
+}
+
+/// An AI task is open and the agent started on the cable in this plug-in, then its start failed: Wi-Fi isn't turned
+/// back on (it would restart the agent mid-task); once no task is open, it is
+#[tokio::test]
+async fn a_failed_agent_start_mid_task_does_not_reenable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![plugged_in(1, ON_WIFI), phone_on_wifi(PHONE, WIFI, 2)]).await;
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let starts = Arc::new(AtomicUsize::new(0));
+    let d = Daemon::with_launch(cfg, failing("boom", starts.clone()));
+    round(&d).await;
+    round(&d).await;
+    assert!(starts.load(Ordering::SeqCst) >= 1, "the agent was started in this plug-in");
+    let (task, _) = d.open_task("t", "o", &[], None).await.unwrap();
+    // Wi-Fi lost with the cable in, and not reachable
+    adb.on_connect(WIFI, Err(format!("failed to connect to '{WIFI}': Connection refused")));
+    adb.set(vec![plugged_in(1, ON_WIFI)]);
+    round_settled(&d).await;
+    round_settled(&d).await;
+    round_settled(&d).await;
+    assert_eq!(d.tasks.active().map(|t| t.id().to_owned()), Some(task.id().to_owned()));
+    assert!(adb.services().is_empty(), "{:?}", adb.services());
+    assert!(!adb.shells().iter().any(|c| c == ictl_android::wifi::IP_CMD), "not even looked at");
+    adb.finish().await;
+}
+
+/// The device controlled changes while the phone's re-enable runs: the new device's agent starts, the re-enable isn't
+/// stopped
+#[tokio::test]
+async fn switching_devices_during_a_reenable_starts_the_new_ones_agent() {
+    let tmp = tempfile::tempdir().unwrap();
+    // the connection after `tcpip:` keeps failing: the re-enable waits 10 s for the phone to listen
+    let adb = FakeAdb::start(vec![plugged_in(1, ON_WIFI), emulator("emulator-5554", "ictl-ci", 2)]).await;
+    adb.on_connect(WIFI, Err(format!("failed to connect to '{WIFI}': Connection refused")));
+    let cfg = config(tmp.path(), adb.adb());
+    turned_on(&cfg);
+    let (launch, targets) = recording();
+    let d = Daemon::with_launch(cfg, launch);
+    round(&d).await;
+    assert!(d.inner.lock().await.keeper.reenabling_for(&id(PHONE)), "turning Wi-Fi back on");
+    assert!(targets.lock().unwrap().is_empty());
+    for _ in 0..500 {
+        if !adb.hosts().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(adb.services(), ["tcpip:5555"], "under way: port 5555 opened, the address tried");
+    // the phone gone (adbd restarting): the emulator controlled now
+    adb.set(vec![emulator("emulator-5554", "ictl-ci", 2)]);
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on("emulator-5554", 2)], "the new device's agent starts");
+    assert!(d.inner.lock().await.keeper.reenabling_for(&id(PHONE)), "the re-enable runs on");
+    drop(d);
+    adb.finish().await;
+}
+
+#[tokio::test]
+async fn a_wifi_phone_that_blinks_out_is_waited_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_wifi(PHONE, WIFI, 1), emulator("emulator-5554", "ictl-ci", 2)]).await;
+    let mut cfg = config(tmp.path(), adb.adb());
+    cfg.wifi_handoff = Duration::from_millis(500);
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    assert_eq!(d.snapshot().device.unwrap().udid, PHONE);
+    adb.set(vec![emulator("emulator-5554", "ictl-ci", 2)]);
+    round(&d).await;
+    round(&d).await;
+    assert_eq!(d.snapshot().device, None, "not switched within the wait");
+    assert_eq!(holder(&d.cfg, &id(PHONE)).expect("its lease kept").by, "instance:default");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    round(&d).await;
+    assert_eq!(d.snapshot().device.unwrap().udid, "emulator:ictl-ci", "switched after it");
+    // back within the wait: the phone again
+    let tmp = tempfile::tempdir().unwrap();
+    adb.set(vec![phone_on_wifi(PHONE, WIFI, 3), emulator("emulator-5554", "ictl-ci", 2)]);
+    let mut cfg = config(tmp.path(), adb.adb());
+    cfg.wifi_handoff = Duration::from_secs(30);
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    adb.set(vec![emulator("emulator-5554", "ictl-ci", 2)]);
+    round(&d).await;
+    adb.set(vec![emulator("emulator-5554", "ictl-ci", 2), phone_on_wifi(PHONE, WIFI, 4)]);
+    round(&d).await;
+    assert_eq!(d.snapshot().device.unwrap().udid, PHONE);
+    settled(&d).await;
+    adb.finish().await;
+}
+
+/// The Wi-Fi phone controlled gone past the limit: told with how to bring it back
+#[tokio::test]
+async fn a_wifi_phone_gone_is_told_to_be_plugged_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![phone_on_wifi(PHONE, WIFI, 1)]).await;
+    let mut cfg = config(tmp.path(), adb.adb());
+    cfg.offline_alert = Duration::from_millis(1);
+    turned_on(&cfg);
+    let d = Daemon::new(cfg);
+    round(&d).await;
+    adb.set(vec![]);
+    round(&d).await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    round_settled(&d).await;
+    let offline = Event::DeviceOffline { minutes: 0, name: Some("Pixel 8a".into()), now_using: None, wifi: true };
+    assert_eq!(told(&d), [words(&offline, "Android")]);
+    adb.finish().await;
+}
+
 // ------------------------------------------------------------------ alerts ([`crate::notify`])
 
 /// What the daemon told so far, (title, body) each
@@ -691,7 +1433,7 @@ async fn a_device_gone_past_the_limit_is_told_by_name_and_when_back() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     round(&d).await;
     round(&d).await;
-    let offline = Event::DeviceOffline { minutes: 0, name: Some("Pixel_9a".into()), now_using: None };
+    let offline = Event::DeviceOffline { minutes: 0, name: Some("Pixel_9a".into()), now_using: None, wifi: false };
     assert_eq!(told(&d), [words(&offline, "Android")], "once");
     adb.set(vec![emulator("emulator-5554", "Pixel_9a", 2)]);
     round(&d).await;
@@ -725,7 +1467,7 @@ async fn no_device_at_all_is_told_as_no_device() {
     let tmp = tempfile::tempdir().unwrap();
     let adb = FakeAdb::start(vec![]).await;
     let d = past_the_limit(tmp.path(), &adb, None, None).await;
-    let none = Event::DeviceOffline { minutes: 0, name: None, now_using: None };
+    let none = Event::DeviceOffline { minutes: 0, name: None, now_using: None, wifi: false };
     assert_eq!(told(&d), [words(&none, "Android")]);
     adb.finish().await;
 }
@@ -740,11 +1482,11 @@ async fn devices_present_but_none_controlled_says_so() {
     assert_eq!(d.snapshot().state, DeviceState::Absent);
     let uncontrolled = Event::Uncontrolled { minutes: 0, state: None };
     assert_eq!(told(&d), [words(&uncontrolled, "Android")], "once");
-    let no_device = words(&Event::DeviceOffline { minutes: 0, name: None, now_using: None }, "Android");
+    let no_device = words(&Event::DeviceOffline { minutes: 0, name: None, now_using: None, wifi: false }, "Android");
     for lang in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
         let (title, body) = ictl_l10n::with_lang(lang, || uncontrolled.title_body("Android"));
         let none = ictl_l10n::with_lang(lang, || {
-            Event::DeviceOffline { minutes: 0, name: None, now_using: None }.title_body("Android")
+            Event::DeviceOffline { minutes: 0, name: None, now_using: None, wifi: false }.title_body("Android")
         });
         assert_ne!((&title, &body), (&none.0, &none.1), "{lang:?}");
         assert!(body.contains("iphone-control status") && body.contains("iphone-control select"), "{lang:?}: {body}");

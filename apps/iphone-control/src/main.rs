@@ -145,7 +145,7 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("列出经 USB 或 Wi-Fi 连接的设备，标出正在控制哪台", "List devices connected over USB or Wi-Fi and mark the one being controlled"))]
     Devices,
-    #[command(about = ictl_l10n::tr!("查看或设置已配对设备的 Wi-Fi 控制", "List or configure Wi-Fi control for paired devices"))]
+    #[command(about = ictl_l10n::tr!("查看或设置手机的 Wi-Fi 控制（iPhone/iPad 和 Android）", "List or configure Wi-Fi control of phones (iPhone/iPad and Android)"))]
     Wifi {
         #[command(subcommand)]
         action: Option<WifiAction>,
@@ -245,11 +245,11 @@ enum ServiceAction {
 
 #[derive(Subcommand)]
 enum WifiAction {
-    #[command(about = ictl_l10n::tr!("经 USB 为这台设备打开 Wi-Fi 控制", "Enable Wi-Fi control for this device over USB"))]
+    #[command(about = ictl_l10n::tr!("经 USB 为这台手机打开 Wi-Fi 控制", "Enable Wi-Fi control for this phone over USB"))]
     On { udid: Option<String> },
-    #[command(about = ictl_l10n::tr!("关闭 Wi-Fi 控制（离线设备可用 UDID 指定）", "Disable Wi-Fi control (use the UDID for an offline device)"))]
+    #[command(about = ictl_l10n::tr!("关闭 Wi-Fi 控制（离线的手机用它的 ID 指定：iPhone 的 UDID，Android 的设备 ID）", "Disable Wi-Fi control (name an offline phone by its ID: an iPhone's UDID, an Android device's ID)"))]
     Off { udid: Option<String> },
-    #[command(about = ictl_l10n::tr!("查看打开了 Wi-Fi 控制的设备和当前连接", "List enabled devices and their current connection"))]
+    #[command(about = ictl_l10n::tr!("查看打开了 Wi-Fi 控制的手机和当前连接", "List the phones Wi-Fi control is on for and their current connection"))]
     List,
 }
 
@@ -483,15 +483,15 @@ fn registered_platform(ios_registry: &Path, socket: &Path) -> Option<Platform> {
     })
 }
 
-/// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, WDA, Wi-Fi pairing), by the
-/// name they are typed with. `doctor` is not one: the Android daemon answers it with its own checks. Nor are
-/// `passcode` and `unlock-reset`: an Android phone has its own PIN auto-unlock
+/// The commands that only mean something for an iPhone or iPad (signing, the Apple ID, WDA), by the name they are
+/// typed with. `doctor` is not one: the Android daemon answers it with its own checks. Nor are `passcode` and
+/// `unlock-reset`: an Android phone has its own PIN auto-unlock. Nor is `wifi`: an Android phone is turned on for it
+/// over adb (`adb tcpip`)
 fn ios_only_name(command: Option<&Command>) -> Option<&'static str> {
     Some(match command? {
         Command::Login { .. } => "login",
         Command::Sign => "sign",
         Command::Resign { .. } => "resign",
-        Command::Wifi { .. } => "wifi",
         Command::WdaBridge { .. } => "wda-bridge",
         _ => return None,
     })
@@ -954,7 +954,8 @@ mod tests {
         assert_eq!(ios_only_name(None), None);
     }
 
-    /// An Android phone has a PIN to unlock with and a record of it being disabled: both commands are its own too
+    /// An Android phone has a PIN to unlock with and a record of it being disabled, and Wi-Fi control over adb: the
+    /// commands are its own too
     #[test]
     fn passcode_and_unlock_reset_are_not_ios_only() {
         use super::{Cli, Command, ios_only_name};
@@ -970,10 +971,7 @@ mod tests {
             assert_eq!(ios_only_name(cli.command.as_ref()), None, "{args:?}");
         }
         assert!(matches!(Cli::try_parse_from(["iphone-control", "wifi"]).unwrap().command, Some(Command::Wifi { .. })));
-        assert_eq!(
-            ios_only_name(Cli::try_parse_from(["iphone-control", "wifi"]).unwrap().command.as_ref()),
-            Some("wifi")
-        );
+        assert_eq!(ios_only_name(Cli::try_parse_from(["iphone-control", "wifi"]).unwrap().command.as_ref()), None);
     }
 
     /// Only the commands that print once and end get SIGPIPE's default disposition back

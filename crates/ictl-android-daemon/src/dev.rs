@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
+use ictl_android::adb::AdbTarget;
 use ictl_android::keyguard::Bouncer;
 use ictl_android::ops::{AndroidOps, FocusedField, ShellOutput};
 use ictl_android::surface::AndroidSurface;
@@ -40,6 +41,12 @@ impl Dev {
             #[cfg(test)]
             Dev::Fake(f) => f.alive(),
         }
+    }
+
+    /// Where reads go from now on ([`AndroidSurface::set_read_target`]: the cable while the agent runs over Wi-Fi);
+    /// a fake keeps it to be asked (`FakeDevice::read_target`)
+    pub(crate) fn set_read_target(&mut self, read: Option<AdbTarget>) {
+        each!(self, d => d.set_read_target(read))
     }
 
     /// The scripted device of a test

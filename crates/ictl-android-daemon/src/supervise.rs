@@ -1,10 +1,15 @@
 //! The UiAutomator2 agent on the device controlled: started, checked every round, and started again when it stops
 //! working, as the iOS daemon keeps WDA running (`ictl-daemon/src/supervise/wda.rs`, `machine.rs`).
 //!
+//! The agent runs on one connection (`Current::serial`) and stays there while it is listed: a cable plugged in or
+//! pulled out moves only where reads go (`Inner::route_reads`). A shell that ends is an agent gone, started again at
+//! once after a check passed since its start; before one did, it is a lost agent, started again with growing waits and
+//! counted toward the agent-down alert ([`AgentMachine::shell_ended`]).
+//!
 //! A start (install the agent when the device doesn't hold these APKs, start it, wait until it answers, open the
 //! surface: half a minute and more) runs in a task of its own, outside the device lock, so `Request::Daemon` and
 //! `Request::Status` keep answering. A later round takes its result, and only for the device it was made for, reached
-//! the same way (serial and adb transport): anything else is dropped.
+//! on the same connection (serial and adb transport): anything else is dropped.
 //!
 //! The agent keeps one session at a time: a session opened by another client makes the surface's unknown to the agent.
 //! So the health check goes through the surface's own session ([`AndroidSurface::alive`]), and nothing else may open
@@ -14,7 +19,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ictl_android::adb::{Adb, AdbTarget, ShellChild};
@@ -24,6 +29,7 @@ use ictl_android::ops::AndroidOps;
 use ictl_android::surface::AndroidSurface;
 use ictl_android::u2::U2Client;
 use ictl_protocol::{DeviceState, env};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crate::core::{Current, Daemon, Inner};
@@ -118,6 +124,27 @@ impl AgentMachine {
         }
     }
 
+    /// The agent's shell ended at `now` (the agent is gone with it). After a check passed since the last start, it is
+    /// started again at once (a connection lost, `wifi off`): not a failure. Before one did, it is a lost agent, as
+    /// [`MISSES_LIMIT`] misses are: started again at once the first time, then [`BACKOFF_START`] after the loss,
+    /// doubling up to [`BACKOFF_MAX`]. Whether it was lost (a start that didn't bring the agent to work)
+    pub fn shell_ended(&mut self, now: Instant) -> (AgentAction, bool) {
+        if self.tries == 0 {
+            self.tried();
+            return (AgentAction::Start, false);
+        }
+        let at = *self.next_start.get_or_insert_with(|| match self.tries {
+            1 => now,
+            n => now + backoff(n - 2),
+        });
+        (self.misses, self.first_miss) = (0, None);
+        if now < at {
+            return (AgentAction::None, true);
+        }
+        self.tried();
+        (AgentAction::Restart, true)
+    }
+
     /// Failed health checks in a row, since the last that passed or the last start
     pub fn misses(&self) -> u32 {
         self.misses
@@ -176,8 +203,17 @@ fn stopped_answering() -> String {
     )
 }
 
-/// How the agent was reached when it was started: the device, its serial and adb's transport. An agent (and its
-/// surface) belongs to that connection alone
+/// The agent's shell ended before a check passed since it was started: why it is being started again
+fn ended_unchecked() -> String {
+    ictl_l10n::tr!(
+        "UiAutomator2 代理的 shell 在通过检查之前就结束了",
+        "The UiAutomator2 agent's shell ended before it passed a check"
+    )
+    .to_owned()
+}
+
+/// The connection the agent was started on: the device, its serial and adb's transport. An agent (and its surface)
+/// belongs to that connection alone; where its reads go may move ([`Current::read`])
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Conn {
     id: DeviceId,
@@ -223,13 +259,41 @@ pub(crate) struct Agent {
     /// Which agent this is: another every time one is brought up, on the same connection too
     id: u64,
     surface: Dev,
+    /// Where its surface was last told reads go ([`Inner::route_reads`]); `None` before it was
+    reads: Option<AdbTarget>,
     /// Reads the agent's shell until it ends (`am instrument` says why in its last lines)
     drain: JoinHandle<()>,
+    /// Set when the shell ended: the agent is gone with it
+    ended: Arc<AtomicBool>,
 }
 
 impl Agent {
-    fn new(conn: Conn, surface: Dev, drain: JoinHandle<()>) -> Self {
-        Self { conn, id: AGENTS.fetch_add(1, Ordering::Relaxed), surface, drain }
+    fn new(conn: Conn, surface: Dev, drain: JoinHandle<()>, ended: Arc<AtomicBool>) -> Self {
+        Self { conn, id: AGENTS.fetch_add(1, Ordering::Relaxed), surface, reads: None, drain, ended }
+    }
+
+    /// The agent brought up on `conn`, in the shell `child`: read until it ends, which is said, marked
+    /// ([`Self::ended`]) and wakes the round (`wake`)
+    fn in_shell(conn: Conn, surface: Dev, mut child: ShellChild, wake: Arc<Notify>) -> Self {
+        let ended = Arc::new(AtomicBool::new(false));
+        let drain = tokio::spawn({
+            let ended = ended.clone();
+            async move {
+                let exit = child.wait().await;
+                tracing::info!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "代理的 shell 结束了（{exit:?}）：{}",
+                        "The agent's shell ended ({exit:?}): {}",
+                        child.output_tail()
+                    )
+                );
+                ended.store(true, Ordering::SeqCst);
+                // started again now rather than at the next round
+                wake.notify_one();
+            }
+        });
+        Self::new(conn, surface, drain, ended)
     }
 }
 
@@ -269,6 +333,12 @@ impl Supervisor {
         *self = Self::default();
     }
 
+    /// An agent runs, or is being started, on `conn`: turning Wi-Fi back on there would end it
+    pub(crate) fn on(&self, conn: &Conn) -> bool {
+        self.running.as_ref().is_some_and(|a| a.conn == *conn)
+            || self.starting.as_ref().is_some_and(|s| s.conn == *conn)
+    }
+
     /// The supervisor's health checks of the agent running that failed in a row ([`AgentMachine::misses`])
     pub(crate) fn missed_checks(&self) -> u32 {
         self.machine.misses()
@@ -280,10 +350,32 @@ impl Supervisor {
         self.machine.on_tick(Instant::now(), Health::Missed);
     }
 
-    /// For tests: `surface` as the agent running on `conn`, ready
+    /// For tests: `surface` as the agent running on `conn`, ready, in place of a start under way
     #[cfg(test)]
     pub(crate) fn install(&mut self, conn: Conn, surface: Dev) {
-        self.running = Some(Agent::new(conn, surface, tokio::spawn(async {})));
+        self.starting = None;
+        self.running = Some(Agent::new(conn, surface, tokio::spawn(async {}), Arc::default()));
+    }
+
+    /// For tests: the shell of the agent running ended, as its drain marks it
+    #[cfg(test)]
+    pub(crate) fn end_shell(&self) {
+        if let Some(a) = &self.running {
+            a.ended.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// For tests: the wait before the next start is over, as if its time had passed
+    #[cfg(test)]
+    pub(crate) fn hurry(&mut self) {
+        self.machine.next_start = None;
+    }
+
+    /// For tests: [`Self::install`], the agent in the shell `child` as a start leaves it
+    #[cfg(test)]
+    pub(crate) fn install_with_shell(&mut self, conn: Conn, surface: Dev, child: ShellChild, wake: Arc<Notify>) {
+        self.starting = None;
+        self.running = Some(Agent::in_shell(conn, surface, child, wake));
     }
 }
 
@@ -297,12 +389,25 @@ impl Inner {
     }
 
     /// Where the control page's picture comes from: the agent on the device controlled now, as [`Self::display`] has
-    /// it. Another agent (started again, on the same connection too) is another route
+    /// it, over the read route ([`Current::read_target`]). Another agent (started again, on the same connection too),
+    /// or the read route moved (a cable plugged in or pulled out), is another route
     pub(crate) fn mjpeg_route(&self) -> Option<MjpegRoute> {
         let current = self.current.as_ref()?;
         let conn = Conn::of(current);
         let agent = self.agent.running.as_ref().filter(|a| a.conn == conn)?;
-        Some(MjpegRoute { udid: current.info.udid.clone(), target: conn.target(), agent: agent.id })
+        Some(MjpegRoute { udid: current.info.udid.clone(), target: current.read_target(), agent: agent.id })
+    }
+
+    /// Tells the agent's surface on the device controlled now where reads go ([`Current::read_target`]), when that
+    /// isn't what it was told last
+    pub(crate) fn route_reads(&mut self) {
+        let Some(current) = self.current.as_ref() else { return };
+        let (conn, read) = (Conn::of(current), current.read_target());
+        let Some(agent) = self.agent.running.as_mut().filter(|a| a.conn == conn) else { return };
+        if agent.reads.as_ref() != Some(&read) {
+            agent.surface.set_read_target(Some(read.clone()));
+            agent.reads = Some(read);
+        }
     }
 
     /// [`Self::surface`] to read through (its `/status`): the agent's surface on the device controlled now, made for
@@ -337,6 +442,7 @@ impl Daemon {
             return;
         }
         let conn = Conn::of(current);
+        let mut ended = false;
         let health = if let Some(s) = &g.agent.starting {
             if !s.task.is_finished() || self.take_start(g, &conn).await {
                 // under way, or up: its first check at the next round
@@ -345,6 +451,12 @@ impl Daemon {
             Health::NotRunning
         } else {
             match &g.agent.running {
+                // its shell ended: gone, started again without missed checks ([`AgentMachine::shell_ended`])
+                Some(a) if a.conn == conn && a.ended.load(Ordering::SeqCst) => {
+                    g.agent.running = None;
+                    ended = true;
+                    Health::NotRunning
+                }
                 Some(a) if a.conn == conn => {
                     if a.surface.alive().await {
                         Health::Ready
@@ -358,8 +470,24 @@ impl Daemon {
                 }
             }
         };
-        let action = g.agent.machine.on_tick(Instant::now(), health);
-        if action == AgentAction::Restart || g.agent.machine.lost() {
+        // Wi-Fi is being turned back on for this device: adbd restarts, the agent is started where it is after that
+        let reenabling = g.keeper.reenabling_for(&conn.id);
+        if health == Health::NotRunning && reenabling {
+            return;
+        }
+        let action = if ended {
+            let (action, lost) = g.agent.machine.shell_ended(Instant::now());
+            if lost {
+                let why = ended_unchecked();
+                tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", why));
+                g.agent_failed(&why, &[]);
+                g.state = DeviceState::WdaStarting { last_error: Some(why) };
+            }
+            action
+        } else {
+            g.agent.machine.on_tick(Instant::now(), health)
+        };
+        if !ended && (action == AgentAction::Restart || g.agent.machine.lost()) {
             tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", stopped_answering()));
             // gone with it: nothing is sent to an agent that doesn't answer
             g.agent.running = None;
@@ -368,7 +496,8 @@ impl Daemon {
         }
         match action {
             AgentAction::None => {}
-            AgentAction::Start | AgentAction::Restart => self.spawn_start(g, conn),
+            AgentAction::Start | AgentAction::Restart if !reenabling => self.spawn_start(g, conn),
+            AgentAction::Start | AgentAction::Restart => {}
         }
         match health {
             Health::Ready => {
@@ -411,23 +540,10 @@ impl Daemon {
             }
         });
         match started {
-            Ok(Started { surface, mut child }) => {
+            Ok(Started { surface, child }) => {
                 tracing::info!("{}", ictl_l10n::log_tr!("UiAutomator2 代理已就绪", "The UiAutomator2 agent is ready"));
-                let wake = self.wake.clone();
-                let drain = tokio::spawn(async move {
-                    let exit = child.wait().await;
-                    tracing::info!(
-                        "{}",
-                        ictl_l10n::log_trf!(
-                            "代理的 shell 结束了（{exit:?}）：{}",
-                            "The agent's shell ended ({exit:?}): {}",
-                            child.output_tail()
-                        )
-                    );
-                    // checked now rather than at the next round
-                    wake.notify_one();
-                });
-                g.agent.running = Some(Agent::new(conn.clone(), Dev::Agent(surface), drain));
+                g.agent.running = Some(Agent::in_shell(conn.clone(), Dev::Agent(surface), child, self.wake.clone()));
+                g.route_reads();
                 g.agent.machine.started();
                 g.state = DeviceState::Ready;
                 true
@@ -686,6 +802,55 @@ mod tests {
         }
         assert_eq!(m.on_tick(first + 2 * TICK - S, Health::Missed), AgentAction::None);
         assert_eq!(m.on_tick(first + 2 * TICK, Health::Missed), AgentAction::Restart);
+    }
+
+    /// The shell of an agent that passed a check ends (a connection lost, `wifi off`): started again at once, not a
+    /// failure, as often as that happens
+    #[test]
+    fn a_shell_ending_after_a_passed_check_restarts_at_once() {
+        let t = Instant::now();
+        let mut m = AgentMachine::default();
+        assert_eq!(m.on_tick(t, Health::NotRunning), AgentAction::Start);
+        m.started();
+        for i in 1..=5 {
+            assert_eq!(m.on_tick(t + TICK * (2 * i), Health::Ready), AgentAction::None);
+            assert_eq!(m.shell_ended(t + TICK * (2 * i) + S), (AgentAction::Start, false), "end {i}");
+            m.started();
+        }
+    }
+
+    /// A start that comes up and whose shell ends before any check passes, again and again: started again at once the
+    /// first time, then 60, 120, 240 s after each end, each one lost (counted toward the agent-down alert)
+    #[test]
+    fn a_shell_ending_before_any_check_backs_off() {
+        let t = Instant::now();
+        let mut m = AgentMachine::default();
+        assert_eq!(m.on_tick(t, Health::NotRunning), AgentAction::Start);
+        m.started();
+        assert_eq!(m.shell_ended(t + S), (AgentAction::Restart, true), "the first: at once");
+        let mut ended = t + S;
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            m.started();
+            // up a second after its start, its shell ends a second later
+            ended += 2 * S;
+            assert_eq!(m.shell_ended(ended), (AgentAction::None, true));
+            let mut at = ended;
+            loop {
+                at += S;
+                assert!(at < t + 3600 * S, "{waits:?}");
+                if m.on_tick(at, Health::NotRunning) == AgentAction::Start {
+                    break;
+                }
+            }
+            waits.push((at - ended).as_secs());
+            ended = at;
+        }
+        assert_eq!(waits, [60, 120, 240]);
+        // a check that passes starts the waits over
+        m.started();
+        assert_eq!(m.on_tick(ended + TICK, Health::Ready), AgentAction::None);
+        assert_eq!(m.shell_ended(ended + TICK + S), (AgentAction::Start, false));
     }
 
     #[test]

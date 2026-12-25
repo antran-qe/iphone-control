@@ -31,8 +31,9 @@ const WHY_WORDS: usize = 200;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     /// The device under test (the one controlled last) can't be used for `minutes`. `name`: that device's name,
-    /// `None` when no device was found since the daemon started; `now_using`: the device the daemon controls instead
-    DeviceOffline { minutes: u64, name: Option<String>, now_using: Option<String> },
+    /// `None` when no device was found since the daemon started; `now_using`: the device the daemon controls instead;
+    /// `wifi`: Wi-Fi control was turned on for it, so how to get it back over Wi-Fi is said too (Wi-Fi spec 7)
+    DeviceOffline { minutes: u64, name: Option<String>, now_using: Option<String>, wifi: bool },
     /// Devices are found (adb lists them, usable or not) and none has been controlled since the daemon started, for
     /// `minutes`; `state`: the daemon's state for people when it says why (never a serial). Told under
     /// [`Event::DeviceOffline`]'s key, in its place: no sample of its own
@@ -97,7 +98,7 @@ impl Event {
     /// [`Self::samples`], the device that went away and came back called `device`
     fn samples_naming(device: &str) -> Vec<Event> {
         vec![
-            Self::DeviceOffline { minutes: 10, name: Some(device.to_owned()), now_using: None },
+            Self::DeviceOffline { minutes: 10, name: Some(device.to_owned()), now_using: None, wifi: false },
             Self::DeviceOnline { minutes: 12, name: device.to_owned(), still_using: None },
             Self::UnlockDisabled,
             Self::NeedsTrust,
@@ -122,21 +123,32 @@ impl Event {
     /// (the one that went away and came back is named by the event itself)
     pub(crate) fn title_body(&self, device: &str) -> (String, String) {
         match self {
-            Self::DeviceOffline { minutes, name: Some(name), now_using } => (
+            Self::DeviceOffline { minutes, name: Some(name), now_using, wifi } => (
                 {
                     let m = ictl_notify::minutes(*minutes);
                     ictl_l10n::trf!("{name} 已离线 {m}", "{name} offline for {m}")
                 },
-                match now_using {
-                    Some(other) => ictl_l10n::trf!(
-                        "连不上这台手机：检查 USB 线或无线调试，以及手机是否没电关机。agent 现在控制的是另一台设备：{other}。",
-                        "Can't reach this phone: check the USB cable or wireless debugging, and whether it ran out of battery. The agent now controls another device: {other}."
-                    ),
-                    None => ictl_l10n::tr!(
-                        "连不上这台手机：检查 USB 线或无线调试，以及手机是否没电关机。守护进程在等它回来，重新连上后会自动恢复。",
-                        "Can't reach this phone: check the USB cable or wireless debugging, and whether it ran out of battery. The daemon waits for it to come back and recovers automatically once it is reconnected."
-                    )
-                    .into(),
+                {
+                    let body = match now_using {
+                        Some(other) => ictl_l10n::trf!(
+                            "连不上这台手机：检查 USB 线或无线调试，以及手机是否没电关机。agent 现在控制的是另一台设备：{other}。",
+                            "Can't reach this phone: check the USB cable or wireless debugging, and whether it ran out of battery. The agent now controls another device: {other}."
+                        ),
+                        None => ictl_l10n::tr!(
+                            "连不上这台手机：检查 USB 线或无线调试，以及手机是否没电关机。守护进程在等它回来，重新连上后会自动恢复。",
+                            "Can't reach this phone: check the USB cable or wireless debugging, and whether it ran out of battery. The daemon waits for it to come back and recovers automatically once it is reconnected."
+                        )
+                        .into(),
+                    };
+                    if *wifi {
+                        let plug_in = ictl_l10n::tr!(
+                            "如果手机重启过或换了网络，它的 Wi-Fi 连接（adb tcpip）就没了：用 USB 接一次，守护进程会重新打开 Wi-Fi。",
+                            "If the phone restarted or changed networks, its Wi-Fi connection (adb tcpip) is gone: plug it in by USB once and the daemon turns Wi-Fi back on."
+                        );
+                        format!("{body}\n{plug_in}")
+                    } else {
+                        body
+                    }
                 },
             ),
             Self::DeviceOffline { minutes, name: None, .. } => (
@@ -447,8 +459,16 @@ impl Daemon {
         let seen = self.seen(g);
         let current = g.current.as_ref().map(|c| (&c.id, called(c)));
         let present = |id: &DeviceId| g.found.device(id).is_some();
-        let offline =
-            g.alerts.offline.observe(Instant::now(), self.cfg.offline_alert, current, chosen.as_ref(), &present, &seen);
+        let on_wifi = |id: &DeviceId| self.wifi.get(id).is_some();
+        let offline = g.alerts.offline.observe(
+            Instant::now(),
+            self.cfg.offline_alert,
+            current,
+            chosen.as_ref(),
+            &present,
+            &on_wifi,
+            &seen,
+        );
         if let Some(e) = offline {
             g.alerts.push(e);
         }

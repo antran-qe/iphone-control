@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use ictl_android::adb::{Adb, AdbError, Endpoint, EndpointState};
 use ictl_android::identity::{self, Device, DeviceId};
+use ictl_android::wifi::is_network_serial;
 use ictl_protocol::{DeviceInfo, Link, ListedDevice};
+
+use crate::wifi::records::WifiRecord;
 
 /// The longest one adb request may take here (the device list, one device's properties, starting to watch)
 pub const ADB_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,6 +39,8 @@ pub enum Pick {
 ///   [`crate::registry::reservations`]) is not, [`Pick::NeedsSelection`].
 /// - Else `restricted` (the default instance beside named ones, [`crate::registry::restricted`]): only the one
 ///   controlled now (`current`) while it is there, else [`Pick::NeedsSelection`].
+/// - Else, `wait_for` (a Wi-Fi phone controlled a moment ago, `Keeper::recent`) while it isn't
+///   there: [`Pick::Offline`], no other device taken meanwhile.
 /// - Else the one controlled now while it is there, else the first one found.
 pub fn pick(
     found: &[Device],
@@ -44,6 +49,7 @@ pub fn pick(
     current: Option<&DeviceId>,
     restricted: bool,
     reserved: &dyn Fn(&DeviceId) -> bool,
+    wait_for: Option<&DeviceId>,
 ) -> Pick {
     let present = |id: &DeviceId| found.iter().any(|d| &d.id == id);
     if let Some(fixed) = pinned.or(selected) {
@@ -55,6 +61,9 @@ pub fn pick(
             // nothing that names a device: none other is taken in its place
             None => Pick::Waiting,
         };
+    }
+    if let Some(id) = wait_for.filter(|id| !present(id)) {
+        return Pick::Offline(id.clone());
     }
     let kept = current.filter(|c| present(c)).cloned();
     if restricted {
@@ -77,6 +86,12 @@ pub struct Found {
     pub unusable: Vec<Endpoint>,
     /// What could not be told apart or read ([`identity::group`])
     pub warnings: Vec<String>,
+    /// The network connections `admit_network` dropped, by serial, for `devices` to mention. Never in `warnings`
+    /// or a state's reason, so no alert carries an address
+    pub ignored_wifi: Vec<String>,
+    /// The network connections whose device couldn't be read, each with its warning: in `warnings` once
+    /// `admit_network` admits it, else dropped with it
+    pub unread_network: Vec<(String, String)>,
 }
 
 impl Found {
@@ -141,9 +156,19 @@ pub(crate) async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Du
     }
     // what is no longer connected is forgotten
     *cache = fresh;
+    // whether a network connection whose device can't be read is warned of is `admit_network`'s to say
+    let (unread, usable): (Vec<_>, Vec<_>) =
+        usable.into_iter().partition(|(e, id)| id.is_err() && is_network_serial(&e.serial));
+    let unread_network = unread
+        .into_iter()
+        .flat_map(|(e, id)| {
+            let serial = e.serial.clone();
+            identity::group(vec![(e, id)]).1.into_iter().map(move |w| (serial.clone(), w))
+        })
+        .collect();
     let (devices, warnings) = identity::group(usable);
     props.retain(|id, _| devices.iter().any(|d| &d.id == id));
-    Ok(Found { devices, props, unusable, warnings })
+    Ok(Found { devices, props, unusable, warnings, ignored_wifi: Vec::new(), unread_network })
 }
 
 fn prop(props: &BTreeMap<String, String>, key: &str) -> String {
@@ -194,6 +219,15 @@ pub fn links(device: &Device) -> Vec<String> {
     out
 }
 
+/// How the snapshot says the device `id` is reached through `endpoint` ([`link_name`]); `None` for an emulator
+pub(crate) fn wire_link(id: &DeviceId, endpoint: &Endpoint) -> Option<Link> {
+    match link_name(id, endpoint) {
+        "usb" => Some(Link::Usb),
+        "wifi" => Some(Link::Wifi),
+        _ => None,
+    }
+}
+
 /// The links the snapshot can carry ([`Link`] has no emulator: an emulator has none)
 pub fn wire_links(device: &Device) -> Vec<Link> {
     links(device)
@@ -204,6 +238,83 @@ pub fn wire_links(device: &Device) -> Vec<Link> {
             _ => None,
         })
         .collect()
+}
+
+/// Keep of what adb lists on the network only what was turned on here: a phone's `ip:port` endpoint counts when a
+/// record names that phone and that address (a phone left in `tcpip` mode, or connected by hand, doesn't). Paired
+/// wireless debugging services (`_adb-tls-`) are the user's own doing and stay, and so does a loopback address
+/// (`127.0.0.0/8`, `[::1]`, `localhost`: WSA, Genymotion, redroid, which no cable can turn on). A phone left with no
+/// endpoint is gone; emulators are never touched. What adb lists on the network that can't be used (offline, not
+/// authorized), or whose device can't be read ([`Found::unread_network`]), counts only when a record names its
+/// address: a stale connection no one turned on drives no state, reason, warning or alert. What is dropped is in
+/// [`Found::ignored_wifi`]. Returns the remembered addresses adb lists as another phone's than the record's (the
+/// address given to another phone): dropped too, for the keeper to disconnect
+pub(crate) fn admit_network(found: &mut Found, records: &[WifiRecord]) -> Vec<String> {
+    let mut ignored = Vec::new();
+    let mut taken = Vec::new();
+    let unmanaged = |serial: &str| !is_network_serial(serial) || is_loopback(serial);
+    for device in &mut found.devices {
+        let DeviceId::Real(_) = device.id else { continue };
+        let id = device.id.to_string();
+        device.endpoints.retain(|e| {
+            let admitted = unmanaged(&e.serial) || records.iter().any(|r| r.id == id && r.address == e.serial);
+            if !admitted {
+                ignored.push(e.serial.clone());
+                if records.iter().any(|r| r.address == e.serial) {
+                    taken.push(e.serial.clone());
+                }
+            }
+            admitted
+        });
+    }
+    let gone: Vec<DeviceId> = found.devices.iter().filter(|d| d.endpoints.is_empty()).map(|d| d.id.clone()).collect();
+    found.devices.retain(|d| !d.endpoints.is_empty());
+    for id in gone {
+        found.props.remove(&id);
+    }
+    // whose it is can't be read on an endpoint that can't be used: the address alone says it was turned on
+    found.unusable.retain(|e| {
+        let admitted = unmanaged(&e.serial) || records.iter().any(|r| r.address == e.serial);
+        if !admitted {
+            ignored.push(e.serial.clone());
+        }
+        admitted
+    });
+    for (serial, warning) in std::mem::take(&mut found.unread_network) {
+        if unmanaged(&serial) || records.iter().any(|r| r.address == serial) {
+            found.warnings.push(warning);
+        } else if !ignored.contains(&serial) {
+            ignored.push(serial);
+        }
+    }
+    found.ignored_wifi.extend(ignored);
+    taken
+}
+
+/// Whether the network serial `serial` (`host:port`) is on this computer: `127.0.0.0/8`, `[::1]` or `localhost`
+fn is_loopback(serial: &str) -> bool {
+    let Some((host, _)) = serial.rsplit_once(':') else { return false };
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// The endpoint the agent runs on: `keep` (serial and adb's transport id) while that connection is still listed, so
+/// it isn't moved for nothing; else the Wi-Fi one `wifi` names; else the first, a cable
+pub(crate) fn agent_endpoint<'a>(
+    device: &'a Device,
+    wifi: Option<&WifiRecord>,
+    keep: Option<(&str, Option<u64>)>,
+) -> &'a Endpoint {
+    keep.and_then(|(serial, transport)| {
+        device.endpoints.iter().find(|e| e.serial == serial && (transport.is_none() || e.transport_id == transport))
+    })
+    .or_else(|| wifi.and_then(|w| device.endpoints.iter().find(|e| e.serial == w.address)))
+    .unwrap_or(&device.endpoints[0])
+}
+
+/// Where reads go: the cable, when there is one
+pub(crate) fn read_endpoint(device: &Device) -> Option<&Endpoint> {
+    device.endpoints.iter().find(|e| e.usb)
 }
 
 /// The device as `ListDevices` lists it
@@ -257,53 +368,77 @@ mod tests {
     #[test]
     fn pick_pinned_never_falls_back() {
         let found = [emulator("B", "emulator-5554")];
-        assert_eq!(pick(&found, Some("emulator:A"), None, None, false, &free), Pick::Offline(id("emulator:A")));
+        assert_eq!(pick(&found, Some("emulator:A"), None, None, false, &free, None), Pick::Offline(id("emulator:A")));
         // nor to the device held, nor when the instance is restricted
         let b = id("emulator:B");
-        assert_eq!(pick(&found, Some("emulator:A"), None, Some(&b), true, &free), Pick::Offline(id("emulator:A")));
+        assert_eq!(
+            pick(&found, Some("emulator:A"), None, Some(&b), true, &free, None),
+            Pick::Offline(id("emulator:A"))
+        );
         // an adb serial is never an id: the emulator on that port isn't taken for it
-        assert_eq!(pick(&found, Some("emulator-5554"), None, None, false, &free), Pick::Offline(id("emulator-5554")));
+        assert_eq!(
+            pick(&found, Some("emulator-5554"), None, None, false, &free, None),
+            Pick::Offline(id("emulator-5554"))
+        );
         // the AVD name as written, not another case of it
-        assert_eq!(pick(&found, Some("emulator:b"), None, None, false, &free), Pick::Offline(id("emulator:b")));
-        assert_eq!(pick(&found, Some("emulator:B"), None, None, false, &free), Pick::Device(b));
+        assert_eq!(pick(&found, Some("emulator:b"), None, None, false, &free, None), Pick::Offline(id("emulator:b")));
+        assert_eq!(pick(&found, Some("emulator:B"), None, None, false, &free, None), Pick::Device(b));
         // nothing named, nothing taken
-        assert_eq!(pick(&found, Some(""), None, None, false, &free), Pick::Waiting);
+        assert_eq!(pick(&found, Some(""), None, None, false, &free, None), Pick::Waiting);
     }
 
     #[test]
     fn pick_selected_like_pinned_and_pinned_first() {
         let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
-        assert_eq!(pick(&found, None, Some("emulator:B"), None, false, &free), Pick::Device(id("emulator:B")));
-        assert_eq!(pick(&found, None, Some("emulator:C"), None, false, &free), Pick::Offline(id("emulator:C")));
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, false, &free, None), Pick::Device(id("emulator:B")));
+        assert_eq!(pick(&found, None, Some("emulator:C"), None, false, &free, None), Pick::Offline(id("emulator:C")));
         assert_eq!(
-            pick(&found, Some("emulator:A"), Some("emulator:B"), None, false, &free),
+            pick(&found, Some("emulator:A"), Some("emulator:B"), None, false, &free, None),
             Pick::Device(id("emulator:A"))
         );
         // a selection is what lets the restricted default instance control a device
-        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &free), Pick::Device(id("emulator:B")));
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &free, None), Pick::Device(id("emulator:B")));
     }
 
     #[test]
     fn pick_keeps_current_while_connected() {
         let b = id("emulator:B");
         let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
-        assert_eq!(pick(&found, None, None, Some(&b), false, &free), Pick::Device(b.clone()));
+        assert_eq!(pick(&found, None, None, Some(&b), false, &free, None), Pick::Device(b.clone()));
         // gone: the first one found
         let found = [emulator("A", "emulator-5554")];
-        assert_eq!(pick(&found, None, None, Some(&b), false, &free), Pick::Device(id("emulator:A")));
-        assert_eq!(pick(&[], None, None, Some(&b), false, &free), Pick::Waiting);
-        assert_eq!(pick(&[], None, None, None, false, &free), Pick::Waiting);
+        assert_eq!(pick(&found, None, None, Some(&b), false, &free, None), Pick::Device(id("emulator:A")));
+        assert_eq!(pick(&[], None, None, Some(&b), false, &free, None), Pick::Waiting);
+        assert_eq!(pick(&[], None, None, None, false, &free, None), Pick::Waiting);
+    }
+
+    #[test]
+    fn pick_waits_for_a_wifi_phone_instead_of_switching() {
+        let phone = id("0A1B2C3D4E5F");
+        let found = [real("0B0B0B0B0B0B", &[("0B0B0B0B0B0B", true)])];
+        let wait = Some(&phone);
+        assert_eq!(pick(&found, None, None, Some(&phone), false, &free, wait), Pick::Offline(phone.clone()));
+        assert_eq!(pick(&found, None, None, Some(&phone), false, &free, None), Pick::Device(id("0B0B0B0B0B0B")));
+        // back: controlled again, not the other one
+        let both =
+            [real("0B0B0B0B0B0B", &[("0B0B0B0B0B0B", true)]), real("0A1B2C3D4E5F", &[("192.0.2.10:5555", false)])];
+        assert_eq!(pick(&both, None, None, Some(&phone), false, &free, wait), Pick::Device(phone.clone()));
+        // pinned or selected: those rules first
+        assert_eq!(
+            pick(&found, None, Some("0B0B0B0B0B0B"), None, false, &free, wait),
+            Pick::Device(id("0B0B0B0B0B0B"))
+        );
     }
 
     #[test]
     fn restricted_default_needs_selection() {
         let a = id("emulator:A");
         let found = [emulator("A", "emulator-5554")];
-        assert_eq!(pick(&found, None, None, None, true, &free), Pick::NeedsSelection);
-        assert_eq!(pick(&[], None, None, None, true, &free), Pick::NeedsSelection);
+        assert_eq!(pick(&found, None, None, None, true, &free, None), Pick::NeedsSelection);
+        assert_eq!(pick(&[], None, None, None, true, &free, None), Pick::NeedsSelection);
         // the one controlled now is kept while it is there
-        assert_eq!(pick(&found, None, None, Some(&a), true, &free), Pick::Device(a.clone()));
-        assert_eq!(pick(&[], None, None, Some(&a), true, &free), Pick::NeedsSelection);
+        assert_eq!(pick(&found, None, None, Some(&a), true, &free, None), Pick::Device(a.clone()));
+        assert_eq!(pick(&[], None, None, Some(&a), true, &free, None), Pick::NeedsSelection);
     }
 
     /// C1: a selection of a device a named instance has (registered, or getting it) is not the default instance's
@@ -313,15 +448,18 @@ mod tests {
     fn a_selected_device_reserved_by_another_instance_is_not_picked() {
         let found = [emulator("A", "emulator-5554"), emulator("B", "emulator-5556")];
         let b_reserved = |d: &DeviceId| d == &id("emulator:B");
-        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &b_reserved), Pick::NeedsSelection);
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &b_reserved, None), Pick::NeedsSelection);
         // nor kept because it is the one controlled now
         let b = id("emulator:B");
-        assert_eq!(pick(&found, None, Some("emulator:B"), Some(&b), true, &b_reserved), Pick::NeedsSelection);
+        assert_eq!(pick(&found, None, Some("emulator:B"), Some(&b), true, &b_reserved, None), Pick::NeedsSelection);
         // away as well: not waited for as this instance's
-        assert_eq!(pick(&found[..1], None, Some("emulator:B"), None, true, &b_reserved), Pick::NeedsSelection);
+        assert_eq!(pick(&found[..1], None, Some("emulator:B"), None, true, &b_reserved, None), Pick::NeedsSelection);
         // another device selected is picked as before
-        assert_eq!(pick(&found, None, Some("emulator:A"), None, true, &b_reserved), Pick::Device(id("emulator:A")));
-        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &free), Pick::Device(b));
+        assert_eq!(
+            pick(&found, None, Some("emulator:A"), None, true, &b_reserved, None),
+            Pick::Device(id("emulator:A"))
+        );
+        assert_eq!(pick(&found, None, Some("emulator:B"), None, true, &free, None), Pick::Device(b));
     }
 
     #[test]
@@ -340,9 +478,9 @@ mod tests {
         let (devices, warnings) = identity::group(vec![same("emulator-5554"), same("emulator-5556")]);
         assert!(devices.is_empty());
         assert_eq!(warnings.len(), 1);
-        assert_eq!(pick(&devices, None, None, None, false, &free), Pick::Waiting);
+        assert_eq!(pick(&devices, None, None, None, false, &free, None), Pick::Waiting);
         assert_eq!(
-            pick(&devices, Some("emulator:Pixel_9a"), None, None, false, &free),
+            pick(&devices, Some("emulator:Pixel_9a"), None, None, false, &free, None),
             Pick::Offline(id("emulator:Pixel_9a"))
         );
         // the warning in the state's reason: `crate::state` (`warnings_are_in_the_reason`) and the round
@@ -401,6 +539,142 @@ mod tests {
         assert_eq!(links(&real("0A1B2C3D4E5F", &[("0A1B2C3D4E5F", false)])), ["usb"]);
     }
 
+    fn found_of(devices: Vec<Device>) -> Found {
+        let props = devices.iter().map(|d| (d.id.clone(), BTreeMap::new())).collect();
+        Found { devices, props, ..Found::default() }
+    }
+
+    fn record(address: &str) -> WifiRecord {
+        WifiRecord { id: "0A1B2C3D4E5F".into(), address: address.into(), enabled_at: 1_800_000_000 }
+    }
+
+    fn serials(device: &Device) -> Vec<&str> {
+        device.endpoints.iter().map(|e| e.serial.as_str()).collect()
+    }
+
+    const USB: (&str, bool) = ("0A1B2C3D4E5F", true);
+    const WIFI: (&str, bool) = ("192.0.2.10:5555", false);
+
+    #[test]
+    fn network_endpoint_without_a_record_is_ignored() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        admit_network(&mut found, &[]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F"]);
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+        assert!(found.warnings.is_empty());
+    }
+
+    #[test]
+    fn network_endpoint_with_its_record_counts() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F", "192.0.2.10:5555"]);
+        assert!(found.ignored_wifi.is_empty());
+    }
+
+    #[test]
+    fn a_record_for_another_address_does_not_admit_this_one() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        admit_network(&mut found, &[record("192.0.2.11:5555")]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F"]);
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+    }
+
+    #[test]
+    fn a_record_of_another_phone_does_not_admit_this_one() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        let other = WifiRecord { id: "FFFFFFFFFFFF".into(), ..record("192.0.2.10:5555") };
+        admit_network(&mut found, &[other]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F"]);
+    }
+
+    #[test]
+    fn a_phone_only_on_unadmitted_wifi_disappears() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[WIFI]), emulator("Pixel_9a", "emulator-5554")]);
+        admit_network(&mut found, &[]);
+        assert_eq!(found.devices.iter().map(|d| d.id.to_string()).collect::<Vec<_>>(), ["emulator:Pixel_9a"]);
+        assert!(!found.props.contains_key(&id("0A1B2C3D4E5F")));
+        assert!(found.props.contains_key(&id("emulator:Pixel_9a")));
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+    }
+
+    #[test]
+    fn unusable_network_endpoint_without_a_record_is_ignored() {
+        let offline = |serial: &str| Endpoint {
+            serial: serial.into(),
+            state: EndpointState::Offline,
+            transport_id: Some(3),
+            model: None,
+            usb: false,
+        };
+        let tls = "adb-0A1B2C3D4E5F-abc._adb-tls-connect._tcp";
+        let mut found = Found {
+            unusable: vec![
+                offline("192.0.2.11:5555"),
+                offline("0A1B2C3D4E5F"),
+                offline(tls),
+                offline("192.0.2.10:5555"),
+            ],
+            ..Found::default()
+        };
+        admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        let left: Vec<&str> = found.unusable.iter().map(|e| e.serial.as_str()).collect();
+        assert_eq!(
+            left,
+            ["0A1B2C3D4E5F", tls, "192.0.2.10:5555"],
+            "a cable, a paired service and the one turned on stay"
+        );
+        assert_eq!(found.ignored_wifi, ["192.0.2.11:5555"]);
+    }
+
+    #[test]
+    fn paired_tls_endpoints_stay_without_a_record() {
+        let tls = "adb-0A1B2C3D4E5F-abc._adb-tls-connect._tcp";
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[(tls, false)])]);
+        admit_network(&mut found, &[]);
+        assert_eq!(serials(&found.devices[0]), [tls]);
+        assert!(found.ignored_wifi.is_empty());
+    }
+
+    #[test]
+    fn agent_endpoint_keeps_the_one_it_runs_on() {
+        let phone = real("0A1B2C3D4E5F", &[USB, WIFI]);
+        let wifi = record("192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, Some(&wifi), Some(("0A1B2C3D4E5F", None))).serial, "0A1B2C3D4E5F");
+    }
+
+    #[test]
+    fn agent_endpoint_prefers_wifi_when_turned_on() {
+        let phone = real("0A1B2C3D4E5F", &[USB, WIFI]);
+        let wifi = record("192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, Some(&wifi), None).serial, "192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, None, None).serial, "0A1B2C3D4E5F");
+        // turned on for an address that isn't listed: the cable
+        assert_eq!(agent_endpoint(&phone, Some(&record("192.0.2.11:5555")), None).serial, "0A1B2C3D4E5F");
+    }
+
+    #[test]
+    fn agent_endpoint_falls_back_when_the_kept_one_is_gone() {
+        let phone = real("0A1B2C3D4E5F", &[USB]);
+        let wifi = record("192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, Some(&wifi), Some(("192.0.2.10:5555", None))).serial, "0A1B2C3D4E5F");
+    }
+
+    #[test]
+    fn agent_endpoint_does_not_keep_a_reconnected_transport() {
+        let mut phone = real("0A1B2C3D4E5F", &[USB, WIFI]);
+        phone.endpoints[1].transport_id = Some(4);
+        // the Wi-Fi connection it ran on (transport 3) is a new one now: not "the one it runs on"
+        assert_eq!(agent_endpoint(&phone, None, Some(("192.0.2.10:5555", Some(3)))).serial, "0A1B2C3D4E5F");
+        assert_eq!(agent_endpoint(&phone, None, Some(("192.0.2.10:5555", Some(4)))).serial, "192.0.2.10:5555");
+    }
+
+    #[test]
+    fn read_endpoint_is_the_cable() {
+        assert_eq!(read_endpoint(&real("0A1B2C3D4E5F", &[WIFI, USB])).map(|e| e.serial.as_str()), Some("0A1B2C3D4E5F"));
+        assert!(read_endpoint(&real("0A1B2C3D4E5F", &[WIFI])).is_none());
+    }
+
     fn emulator_endpoint(serial: &str, avd: &str, transport: u64) -> FakeEndpoint {
         FakeEndpoint::device(serial, transport)
             .prop("ro.boot.qemu.avd_name", avd)
@@ -453,6 +727,70 @@ mod tests {
         assert_eq!(found.warnings.len(), 1);
         assert!(found.warnings[0].contains("emulator-5554"), "{:?}", found.warnings);
         adb.finish().await;
+    }
+
+    /// A network connection whose device can't be read names its address in the warning: kept only when a record
+    /// names that address, else dropped silently as any network connection no one turned on (never in a state's reason)
+    #[tokio::test]
+    async fn an_unreadable_network_endpoint_without_a_record_warns_of_nothing() {
+        let adb = FakeAdb::start(vec![
+            FakeEndpoint::device("192.0.2.11:5555", 1).props_fail(),
+            FakeEndpoint::device("192.0.2.10:5555", 2).props_fail(),
+            FakeEndpoint::device("0B0B0B0B0B0B", 3).on_usb().props_fail(),
+        ])
+        .await;
+        let mut found = discover(&adb.adb(), &mut PropsCache::new()).await.unwrap();
+        assert_eq!(found.warnings.len(), 1, "the cable's alone before admission: {:?}", found.warnings);
+        admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
+        assert!(found.warnings.iter().all(|w| !w.contains("192.0.2.11")), "{:?}", found.warnings);
+        assert!(
+            found.warnings.iter().any(|w| w.contains("192.0.2.10:5555")),
+            "the one turned on: {:?}",
+            found.warnings
+        );
+        assert!(found.warnings.iter().any(|w| w.contains("0B0B0B0B0B0B")), "{:?}", found.warnings);
+        assert_eq!(found.ignored_wifi, ["192.0.2.11:5555"]);
+        assert!(found.unread_network.is_empty());
+        adb.finish().await;
+    }
+
+    /// WSA, Genymotion, redroid: reached at a loopback address no cable can turn on, and used as before
+    #[test]
+    fn loopback_network_endpoints_stay_without_a_record() {
+        let loopbacks = ["127.0.0.1:5555", "127.0.0.2:58526", "[::1]:5555", "localhost:5555", "LOCALHOST:5037"];
+        let devices = loopbacks.iter().map(|&s| real(&format!("{s}-device"), &[(s, false)])).collect();
+        let mut found = found_of(devices);
+        found.unusable = vec![Endpoint {
+            serial: "127.0.0.1:5556".into(),
+            state: EndpointState::Offline,
+            transport_id: Some(9),
+            model: None,
+            usb: false,
+        }];
+        admit_network(&mut found, &[]);
+        assert_eq!(found.devices.len(), loopbacks.len());
+        assert_eq!(found.unusable.len(), 1);
+        assert!(found.ignored_wifi.is_empty(), "{:?}", found.ignored_wifi);
+        // a LAN address next to them is still dropped
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[("127.0.0.1:5555", false), WIFI])]);
+        admit_network(&mut found, &[]);
+        assert_eq!(serials(&found.devices[0]), ["127.0.0.1:5555"]);
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+    }
+
+    /// A remembered address that adb lists as another phone's (the address given to it) is dropped, and said taken
+    #[test]
+    fn a_remembered_address_on_another_phone_is_taken() {
+        let mut found = found_of(vec![real("0B0B0B0B0B0B", &[("0B0B0B0B0B0B", true), WIFI])]);
+        let taken = admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        assert_eq!(taken, ["192.0.2.10:5555"]);
+        assert_eq!(serials(&found.devices[0]), ["0B0B0B0B0B0B"]);
+        // on the phone the record names: admitted, not taken; an address nobody remembers: dropped, not taken
+        let mut found =
+            found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI]), real("0B0B0B0B0B0B", &[("192.0.2.11:5555", false)])]);
+        assert!(admit_network(&mut found, &[record("192.0.2.10:5555")]).is_empty());
+        assert_eq!(found.ignored_wifi, ["192.0.2.11:5555"]);
     }
 
     #[tokio::test]

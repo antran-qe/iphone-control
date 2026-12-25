@@ -195,7 +195,10 @@ pub async fn wait_ready(client: &U2Client, max: Duration) -> Result<Duration, U2
 /// Whether the agent works: `/status` says ready **and** the UI tree reads within 5 seconds.
 /// `/status` alone is not enough: an agent whose connection to the UI framework broke (after
 /// `adb tcpip`, in the spike) goes on answering `ready: true` while every tree read fails or
-/// hangs. Needs a session on `client` ([`U2Client::new_session`]); without one it is `false`.
+/// hangs. `/status` is asked over the agent's own connection, where inputs go
+/// ([`U2Client::status_on_agent`]), so a half-open link there isn't called working because reads
+/// go over USB; the tree is a read. Needs a session on `client` ([`U2Client::new_session`]);
+/// without one it is `false`.
 pub async fn alive(client: &U2Client) -> bool {
     alive_within(client, ALIVE_WITHIN).await
 }
@@ -204,7 +207,7 @@ pub async fn alive(client: &U2Client) -> bool {
 /// calls together.
 async fn alive_within(client: &U2Client, within: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + within;
-    match tokio::time::timeout_at(deadline, client.status()).await {
+    match tokio::time::timeout_at(deadline, client.status_on_agent()).await {
         Ok(Ok(true)) => {}
         _ => return false,
     }

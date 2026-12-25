@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use ictl_android::adb::AdbTarget;
 use ictl_android::identity::{Device, DeviceId};
 use ictl_behavior::Caches;
-use ictl_protocol::{DaemonSnapshot, DeviceInfo, DeviceState, InstanceIdentity};
+use ictl_protocol::{DaemonSnapshot, DeviceInfo, DeviceState, InstanceIdentity, Link};
 use ictl_tasks::Tasks;
 use tokio::sync::{Mutex, Notify, watch};
 
@@ -26,6 +27,8 @@ use crate::select::Apart;
 use crate::state::{self, Saved};
 use crate::supervise::{self, Conn, Launch, Supervisor};
 use crate::unlock::Unlock;
+use crate::wifi::Keeper;
+use crate::wifi::records::WifiRecords;
 use crate::{Config, registry};
 
 pub use crate::supervise::TICK;
@@ -70,13 +73,28 @@ pub struct CallCtx {
 /// The device controlled now
 pub(crate) struct Current {
     pub(crate) id: DeviceId,
-    /// The adb serial it is reached by now (a cable first): it changes with the port or the address, the id doesn't
+    /// The adb serial of the agent's connection: the one its shell runs on, which every input goes through
+    /// ([`devices::agent_endpoint`]: Wi-Fi when it was turned on, else the cable). It changes with the port or the
+    /// address, the id doesn't
     pub(crate) serial: String,
     /// adb's transport of that serial: new at every connection (an emulator restarted on the same port gets another)
     pub(crate) transport_id: Option<u64>,
+    /// The cable (serial and adb's transport) while the device is plugged in: reads go there ([`Self::read_target`]).
+    /// `None` without one
+    pub(crate) read: Option<(String, Option<u64>)>,
     pub(crate) info: DeviceInfo,
     /// Its system properties, as read when it was found
     pub(crate) props: BTreeMap<String, String>,
+}
+
+impl Current {
+    /// Where reads go: the cable while there is one, else the agent's connection
+    pub(crate) fn read_target(&self) -> AdbTarget {
+        match &self.read {
+            Some((serial, transport)) => AdbTarget::new(serial.clone(), *transport),
+            None => AdbTarget::new(self.serial.clone(), self.transport_id),
+        }
+    }
 }
 
 /// What only one request at a time may use: the device and what is known of it
@@ -108,6 +126,8 @@ pub(crate) struct Inner {
     pub(crate) apps: Installed,
     /// The alerts found and not yet told, and what was told ([`crate::notify`])
     pub(crate) alerts: Alerts,
+    /// What keeps the phones Wi-Fi control was turned on for within reach ([`crate::wifi::Keeper`])
+    pub(crate) keeper: Keeper,
 }
 
 pub struct Daemon {
@@ -131,8 +151,9 @@ pub struct Daemon {
     pub(crate) give_way: Notify,
     /// When the last action on the device ended
     pub(crate) last_action: std::sync::Mutex<Option<Instant>>,
-    /// Counts the connections to a device: one more each time the device controlled, or the way it is reached,
-    /// changes. A request that arrived on one isn't carried out on the next ([`Daemon::endpoint_id`])
+    /// Counts the connections to a device: one more each time the device controlled, or the agent's connection to it
+    /// ([`Current::serial`]), changes; the read route moving doesn't count. A request that arrived on one isn't
+    /// carried out on the next ([`Daemon::endpoint_id`])
     pub(crate) attachment: AtomicU64,
     /// Held by the install running: installs queue among themselves (an APK goes to the same place on the device)
     pub(crate) installing: Arc<Mutex<()>>,
@@ -143,6 +164,8 @@ pub struct Daemon {
     pub(crate) mjpeg_route: watch::Sender<Option<MjpegRoute>>,
     /// The alerts being sent ([`Self::flush_alerts`]), waited for a moment on shutdown
     pub(crate) sends: Sends,
+    /// The phones Wi-Fi control was turned on for ([`Config::wifi_dir`], shared by every instance)
+    pub(crate) wifi: WifiRecords,
     /// The words of every alert told, (title, body): what this crate's tests check
     #[cfg(test)]
     pub(crate) told: std::sync::Mutex<Vec<(String, String)>>,
@@ -185,6 +208,7 @@ impl Daemon {
         };
         let secrets = Secrets::new(&cfg.root);
         migrate_unlock_disabled(&secrets);
+        let wifi = WifiRecords::new(cfg.wifi_dir());
         Arc::new(Self {
             cfg,
             inner: Mutex::new(Inner {
@@ -202,6 +226,7 @@ impl Daemon {
                 secrets,
                 apps: Installed::default(),
                 alerts: Alerts::new(Instant::now()),
+                keeper: Keeper::default(),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
@@ -217,6 +242,7 @@ impl Daemon {
             apart: Arc::default(),
             mjpeg_route: watch::channel(None).0,
             sends: Sends::default(),
+            wifi,
             #[cfg(test)]
             told: std::sync::Mutex::default(),
             #[cfg(test)]
@@ -265,9 +291,9 @@ impl Daemon {
         format!("{}:{attachment}", self.boot_id)
     }
 
-    /// The device controlled from now on (`None`: none). Another device, or the same one reached another way (or
-    /// again), is another connection: what was read of the screen is forgotten, and a task on the device looks again
-    /// before it acts
+    /// The device controlled from now on (`None`: none). Another device, or the agent's connection to the same one
+    /// another (or again), is another connection; the read route moving alone isn't. On another connection what was
+    /// read of the screen is forgotten, and a task on the device looks again before it acts
     pub(crate) fn set_current(&self, g: &mut Inner, next: Option<Current>) {
         let before = g.current.as_ref().map(Conn::of);
         if before != next.as_ref().map(Conn::of) {
@@ -314,8 +340,8 @@ impl Daemon {
     }
 
     /// Finds the devices, picks the one to control and takes its lease
-    async fn round(&self, g: &mut Inner) {
-        let found = match devices::discover(&self.cfg.adb, &mut g.props_cache).await {
+    pub(crate) async fn round(&self, g: &mut Inner) {
+        let mut found = match devices::discover(&self.cfg.adb, &mut g.props_cache).await {
             Ok(found) => {
                 g.list_errors = 0;
                 found
@@ -336,13 +362,20 @@ impl Daemon {
                 Found { warnings: vec![e.to_string()], ..Found::default() }
             }
         };
+        // a network connection no one turned on here drives nothing: not picked, not in a state's reason
+        let records = self.wifi.load_all();
+        let taken = devices::admit_network(&mut found, &records);
         let restricted = registry::restricted(&self.cfg);
         let fixed = self.cfg.device.is_some() || g.saved.selected.is_some();
-        let held = g.current.as_ref().map(|c| c.id.clone());
+        // a Wi-Fi phone controlled a moment ago is waited for a while before another device is taken (spec 7)
+        let recent = g.keeper.recent(Instant::now(), self.cfg.wifi_handoff, &records);
+        let held = g.current.as_ref().map(|c| c.id.clone()).or_else(|| recent.clone());
+        let wait_for = recent.filter(|id| found.device(id).is_none());
         let pinned = self.cfg.device.as_deref();
         let reservations = registry::reservations(&self.cfg);
         let reserved = |id: &DeviceId| reservations.as_ref().is_some_and(|s| s.reserved_by(&id.to_string()).is_some());
-        match devices::pick(&found.devices, pinned, g.saved.selected.as_deref(), held.as_ref(), restricted, &reserved) {
+        let selected = g.saved.selected.as_deref();
+        match devices::pick(&found.devices, pinned, selected, held.as_ref(), restricted, &reserved, wait_for.as_ref()) {
             Pick::Device(id) => self.control(g, &found, id, !fixed && !restricted).await,
             Pick::NeedsSelection => {
                 self.let_go(g);
@@ -364,6 +397,32 @@ impl Daemon {
             }
         }
         g.found = found;
+        let mine = self.keeps(g.saved.selected.clone(), restricted, &reserved);
+        self.keep_wifi(g, &records, &taken, &mine).await;
+    }
+
+    /// Whose remembered Wi-Fi phones this instance connects again (spec 5): the one it is pinned to and no other;
+    /// else, when another instance neither holds its lease nor has it reserved, the one `selected`, and any other
+    /// when the instance isn't `restricted` (the default instance beside named ones)
+    fn keeps<'a>(
+        &'a self,
+        selected: Option<String>,
+        restricted: bool,
+        reserved: &'a (dyn Fn(&DeviceId) -> bool + Sync),
+    ) -> impl Fn(&DeviceId) -> bool + Sync + 'a {
+        let pinned = self.cfg.device.as_deref().map(|p| DeviceId::parse(p.trim()));
+        let selected = selected.and_then(|s| DeviceId::parse(s.trim()));
+        move |id: &DeviceId| {
+            if let Some(pinned) = &pinned {
+                return pinned.as_ref() == Some(id);
+            }
+            let elsewhere = || {
+                lease::holder(&self.cfg.devices_dir(), id)
+                    .and_then(|h| h.instance_name().map(str::to_owned))
+                    .is_some_and(|n| n != self.cfg.instance_name())
+            };
+            (selected.as_ref() == Some(id) || !restricted) && !reserved(id) && !elsewhere()
+        }
     }
 
     /// Controls `id` (found), its lease taken if this instance doesn't hold it yet. `automatic` (nothing pinned or
@@ -409,20 +468,24 @@ impl Daemon {
                 return;
             }
         }
-        let Some(lease) = &mut g.lease else { return };
-        let Some(device) = lease_device(found, lease) else { return };
+        let Some(device) = g.lease.as_ref().and_then(|lease| lease_device(found, lease)) else { return };
         let props = found.props.get(&device.id).cloned().unwrap_or_default();
         let info = devices::device_info(&device.id, &props);
-        if let Err(e) = lease.describe(self.holder(&info)) {
+        if let Some(lease) = &mut g.lease
+            && let Err(e) = lease.describe(self.holder(&info))
+        {
             tracing::debug!("describing the lease of {} failed: {e}", device.id);
         }
-        let endpoint = &device.endpoints[0];
-        // another device, or the same one on another connection (port, address, adb transport): whatever was known of
-        // the agent was another's, or is gone with the connection. The agent is started from here on (`WdaStarting`
-        // until it is ready)
-        let same = g.current.as_ref().is_some_and(|c| {
-            c.id == device.id && c.serial == endpoint.serial && c.transport_id == endpoint.transport_id
-        });
+        // the agent stays on its connection while that is listed (a cable plugged in or pulled out moves reads alone);
+        // else Wi-Fi when it was turned on, else the cable
+        let record = self.wifi.get(&device.id);
+        let kept = g.current.as_ref().filter(|c| c.id == device.id).map(|c| (c.serial.clone(), c.transport_id));
+        let endpoint = devices::agent_endpoint(device, record.as_ref(), kept.as_ref().map(|(s, t)| (s.as_str(), *t)));
+        // another device, or the agent's connection gone (port, address, adb transport): whatever was known of the
+        // agent was another's, or is gone with the connection. The agent is started from here on (`WdaStarting` until
+        // it is ready)
+        let same =
+            kept.is_some_and(|(serial, transport)| serial == endpoint.serial && transport == endpoint.transport_id);
         if !same || !matches!(g.state, DeviceState::WdaStarting { .. } | DeviceState::Ready) {
             g.state = DeviceState::WdaStarting { last_error: None };
             g.agent.reset();
@@ -431,10 +494,12 @@ impl Daemon {
             id: device.id.clone(),
             serial: endpoint.serial.clone(),
             transport_id: endpoint.transport_id,
+            read: devices::read_endpoint(device).map(|e| (e.serial.clone(), e.transport_id)),
             info,
             props,
         };
         self.set_current(g, Some(next));
+        g.route_reads();
         g.state_reason = state::join_reasons(found.warnings.iter().cloned());
     }
 
@@ -479,11 +544,14 @@ impl Daemon {
             .map(|d| (d.id.to_string(), devices::wire_links(d)))
             .filter(|(_, l)| !l.is_empty())
             .collect();
-        let link = g
-            .current
-            .as_ref()
-            .and_then(|c| g.found.device(&c.id))
-            .and_then(|d| devices::wire_links(d).first().copied());
+        // the way reads go: the cable while there is one, else the agent's connection
+        let link = g.current.as_ref().and_then(|c| match c.read {
+            Some(_) => Some(Link::Usb),
+            None => g.found.device(&c.id).and_then(|d| {
+                let agent = d.endpoints.iter().find(|e| e.serial == c.serial && e.transport_id == c.transport_id)?;
+                devices::wire_link(&d.id, agent)
+            }),
+        });
         let pinned = self.cfg.device.clone().or_else(|| g.saved.selected.clone());
         let display = g.display();
         let route = g.mjpeg_route();

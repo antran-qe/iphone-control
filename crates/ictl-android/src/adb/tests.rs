@@ -1308,3 +1308,124 @@ async fn finish_surfaces_a_handler_panic() {
     assert_eq!(server.adb().host("host:version").await.unwrap(), "0029");
     server.finish().await;
 }
+
+/// A server that answers one `host:` request with `reply` and checks the request it got.
+async fn host_server(request: &'static str, reply: &'static str) -> FakeAdb {
+    FakeAdb::start(move |mut conn| async move {
+        assert_eq!(conn.read_request().await, request);
+        conn.reply(reply).await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn connect_sends_host_connect_and_accepts_connected() {
+    let server = host_server("host:connect:192.0.2.10:5555", "connected to 192.0.2.10:5555").await;
+    assert!(server.adb().connect("192.0.2.10:5555").await.is_ok());
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn connect_accepts_already_connected() {
+    let server = host_server("host:connect:192.0.2.10:5555", "already connected to 192.0.2.10:5555").await;
+    assert!(server.adb().connect("192.0.2.10:5555").await.is_ok());
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn connect_failure_carries_adbs_words() {
+    let server =
+        host_server("host:connect:192.0.2.10:5555", "failed to connect to '192.0.2.10:5555': Connection refused").await;
+    let err = server.adb().connect("192.0.2.10:5555").await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m.contains("Connection refused")), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_sends_host_disconnect() {
+    let server = host_server("host:disconnect:192.0.2.10:5555", "disconnected 192.0.2.10:5555").await;
+    assert!(server.adb().disconnect("192.0.2.10:5555").await.is_ok());
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_of_an_unknown_address_is_ok() {
+    let server = FakeAdb::start(|mut conn| async move {
+        assert_eq!(conn.read_request().await, "host:disconnect:192.0.2.10:5555");
+        conn.fail("no such device '192.0.2.10:5555'").await;
+    })
+    .await;
+    assert!(server.adb().disconnect("192.0.2.10:5555").await.is_ok());
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn disconnect_still_reports_other_failures() {
+    let server = FakeAdb::start(|mut conn| async move {
+        conn.read_request().await;
+        conn.fail("protocol fault").await;
+    })
+    .await;
+    let err = server.adb().disconnect("192.0.2.10:5555").await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m == "protocol fault"), "{err:?}");
+    server.finish().await;
+}
+
+/// A server that takes `host:transport-id:7` and `service`, writes `text` and hangs up.
+async fn restart_server(service: &'static str, text: &'static str) -> FakeAdb {
+    FakeAdb::start(move |mut conn| async move {
+        let (transport, got) = accept_service_on(&mut conn).await;
+        assert_eq!(transport, "host:transport-id:7");
+        assert_eq!(got, service);
+        conn.stream.write_all(text.as_bytes()).await.unwrap();
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tcpip_opens_the_service_on_the_target() {
+    let server = restart_server("tcpip:5555", "restarting in TCP mode port: 5555\n").await;
+    assert!(server.adb().tcpip(AdbTarget::new("0A1B2C3D4E5F", Some(7)), 5555).await.is_ok());
+    server.finish().await;
+
+    let server = restart_server("tcpip:5555", "error: closed").await;
+    let err = server.adb().tcpip(AdbTarget::new("0A1B2C3D4E5F", Some(7)), 5555).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Failed(m) if m.contains("error: closed")), "{err:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn usb_opens_the_service() {
+    let server = restart_server("usb:", "restarting in USB mode\n").await;
+    assert!(server.adb().usb(AdbTarget::new("0A1B2C3D4E5F", Some(7))).await.is_ok());
+    server.finish().await;
+}
+
+/// A server that takes `tcpip:5555` on transport 7, writes `text`, and then resets the connection
+/// (adbd restarting cuts it): an I/O error at the client once what was written has been read.
+async fn cut_restart_server(text: &'static str) -> FakeAdb {
+    FakeAdb::start(move |mut conn| async move {
+        let (_, got) = accept_service_on(&mut conn).await;
+        assert_eq!(got, "tcpip:5555");
+        conn.stream.write_all(text.as_bytes()).await.unwrap();
+        conn.stream.flush().await.unwrap();
+        // what was written is read before the reset comes
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        conn.stream.set_zero_linger().unwrap();
+    })
+    .await
+}
+
+/// adbd said it restarts, then the stream broke: it did restart, so that is success. A stream
+/// that broke before it said so is the error it was.
+#[tokio::test]
+async fn a_restart_said_before_the_stream_broke_is_success() {
+    let server = cut_restart_server("restarting in TCP mode port: 5555\n").await;
+    assert!(server.adb().tcpip(AdbTarget::new("0A1B2C3D4E5F", Some(7)), 5555).await.is_ok());
+    server.finish().await;
+
+    let server = cut_restart_server("").await;
+    let err = server.adb().tcpip(AdbTarget::new("0A1B2C3D4E5F", Some(7)), 5555).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Io(_)), "{err:?}");
+    server.finish().await;
+}

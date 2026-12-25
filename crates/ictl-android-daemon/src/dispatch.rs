@@ -179,6 +179,10 @@ impl Daemon {
         if matches!(req, Request::SelectDevice { .. }) {
             return Box::pin(self.select_admitted(&req, queued_at, ctx, admission)).await;
         }
+        // with the device lock, not on the connection it arrived on either: it may move the agent to another one
+        if matches!(req, Request::Wifi { .. } | Request::WifiList) {
+            return Box::pin(self.wifi_admitted(&req, queued_at, ctx, admission)).await;
+        }
         // a check the page repeats anyway: only while nothing else wants the device
         let background = ctx.background
             && matches!(
@@ -404,9 +408,9 @@ impl Daemon {
             },
             // answered before the device lock is held here: the snapshot, the tasks' requests, what Android has no
             // counterpart for ([`not_on_android`]), install and uninstall ([`Self::handle_apart`]), the selection
-            // ([`Daemon::select_admitted`]), `doctor` ([`Self::handle_doctor`]), `unlock-reset`
-            // ([`Daemon::unlock_reset_now`]). Every request is listed, so a new one
-            // is given its place
+            // ([`Daemon::select_admitted`]), Wi-Fi control ([`Daemon::wifi_admitted`]), `doctor`
+            // ([`Self::handle_doctor`]), `unlock-reset` ([`Daemon::unlock_reset_now`]). Every request is listed, so a
+            // new one is given its place
             Request::Daemon
             | Request::InstallApp { .. }
             | Request::UninstallApp { .. }
@@ -646,7 +650,8 @@ pub(crate) fn admit(
             ))
         )));
     }
-    if req.is_device_action() && queued_at.elapsed() > STALE {
+    // turning Wi-Fi control off lands on no screen: never dropped for waiting (the iOS daemon's exception)
+    if req.is_device_action() && !matches!(req, Request::Wifi { on: false, .. }) && queued_at.elapsed() > STALE {
         return Err(Response::error(ictl_l10n::trf!(
             "守护进程正忙,这个操作排队超过 {} 秒,已放弃执行(以免落到已经变化的屏幕上);先截图看看再重试",
             "The daemon is busy and this action waited in the queue for more than {} seconds, so it was dropped (it could have landed on a changed screen); take a screenshot and try again",

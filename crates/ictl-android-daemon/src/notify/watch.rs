@@ -87,8 +87,10 @@ impl OfflineWatch {
     }
 
     /// What the round at `now` found: `current`, the device controlled (its id and name); `chosen`, the one pinned or
-    /// selected; `present`, whether a device is among those found; `seen`, what was found when nothing is controlled.
-    /// What to tell of the device under test, `after` the limit of a time away (zero: never told, still tracked)
+    /// selected; `present`, whether a device is among those found; `on_wifi`, whether Wi-Fi control was turned on for a
+    /// device (its going away then says how to get it back); `seen`, what was found when nothing is controlled. What to
+    /// tell of the device under test, `after` the limit of a time away (zero: never told, still tracked)
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe(
         &mut self,
         now: Instant,
@@ -96,6 +98,7 @@ impl OfflineWatch {
         current: Option<(&DeviceId, &str)>,
         chosen: Option<&DeviceId>,
         present: &dyn Fn(&DeviceId) -> bool,
+        on_wifi: &dyn Fn(&DeviceId) -> bool,
         seen: &Seen,
     ) -> Option<Event> {
         match &mut self.under {
@@ -114,7 +117,7 @@ impl OfflineWatch {
                     let e = match seen {
                         // not told, and not spent: still told once it is another
                         Seen::Quiet => return None,
-                        Seen::Nothing => Event::DeviceOffline { minutes, name: None, now_using: None },
+                        Seen::Nothing => Event::DeviceOffline { minutes, name: None, now_using: None, wifi: false },
                         Seen::Uncontrolled { state } => Event::Uncontrolled { minutes, state: state.clone() },
                     };
                     away.due(now, after).then_some(e)
@@ -162,8 +165,20 @@ impl OfflineWatch {
                     minutes: gone.minutes(now),
                     name: Some(name.clone()),
                     now_using: other,
+                    wifi: on_wifi(id),
                 })
             }
+        }
+    }
+}
+
+impl OfflineWatch {
+    /// The user cut the device `id` off on purpose (`wifi off` of a phone reached over Wi-Fi alone): its going away
+    /// isn't told, nor its coming back. As when the user moves on, nothing is watched until a device is controlled
+    /// again; the device under test is another one, nothing changes
+    pub(crate) fn let_go(&mut self, id: &DeviceId) {
+        if matches!(&self.under, UnderTest::Device { id: under, .. } if under == id) {
+            self.under = UnderTest::MovedOn;
         }
     }
 }

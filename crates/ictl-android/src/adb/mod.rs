@@ -25,6 +25,8 @@ use tokio::net::TcpStream;
 /// The port adb's server listens on unless `ANDROID_ADB_SERVER_PORT` says otherwise.
 const DEFAULT_PORT: u16 = 5037;
 const PORT_ENV: &str = "ANDROID_ADB_SERVER_PORT";
+/// How long adbd gets to answer a `tcpip:` or `usb:` restart and close the stream.
+const RESTART_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Why an adb server request did not work.
 #[derive(Debug, thiserror::Error)]
@@ -167,6 +169,64 @@ impl Adb {
         send(&mut stream, service).await?;
         read_status(&mut stream).await?;
         Ok(AdbStream { inner: stream })
+    }
+
+    /// `adb connect <addr>`: have the server open a network connection to the adb daemon at `addr`
+    /// (`192.0.2.10:5555`). adb answers `OKAY` even when it could not connect and says so in words,
+    /// so only `connected to ...` and `already connected to ...` are success; anything else is
+    /// [`AdbError::Failed`] with adb's words.
+    pub async fn connect(&self, addr: &str) -> Result<(), AdbError> {
+        let answer = self.host(&format!("host:connect:{addr}")).await?;
+        let answer = answer.trim();
+        if answer.starts_with("connected to ") || answer.starts_with("already connected to ") {
+            Ok(())
+        } else {
+            Err(AdbError::Failed(answer.to_string()))
+        }
+    }
+
+    /// `adb disconnect <addr>`. An address adb has no connection to (`no such device`) is already
+    /// what was asked for, so that is `Ok`.
+    pub async fn disconnect(&self, addr: &str) -> Result<(), AdbError> {
+        match self.host(&format!("host:disconnect:{addr}")).await {
+            Ok(_) => Ok(()),
+            Err(AdbError::Failed(m)) if m.starts_with("no such device") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `adb tcpip <port>`: restart the device's adbd listening on TCP `port` as well as USB. adbd
+    /// says `restarting in TCP mode port: <port>` and closes the stream as it restarts.
+    pub async fn tcpip(&self, target: impl Into<AdbTarget>, port: u16) -> Result<(), AdbError> {
+        self.restart_service(target.into(), &format!("tcpip:{port}"), "restarting in TCP mode").await
+    }
+
+    /// `adb usb`: restart the device's adbd on USB only, dropping its TCP listener.
+    pub async fn usb(&self, target: impl Into<AdbTarget>) -> Result<(), AdbError> {
+        self.restart_service(target.into(), "usb:", "restarting in USB mode").await
+    }
+
+    /// Open `service` on `target` and read adbd's words to the end of the stream (adbd closes it
+    /// as it restarts): `Ok` when they contain `expect`, else [`AdbError::Failed`] with them.
+    /// Words that said `expect` before the stream broke or the wait ran out are `Ok` too: adbd
+    /// said it restarts, and its restart is what cuts the stream.
+    async fn restart_service(&self, target: AdbTarget, service: &str, expect: &str) -> Result<(), AdbError> {
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(RESTART_WAIT, async {
+            let mut stream = self.open(&target, service).await?;
+            stream.read_to_end(&mut out).await?;
+            Ok::<_, AdbError>(())
+        })
+        .await;
+        let text = String::from_utf8_lossy(&out);
+        if text.contains(expect) {
+            return Ok(());
+        }
+        match read {
+            Err(_) => Err(AdbError::Io(io::ErrorKind::TimedOut.into())),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(())) => Err(AdbError::Failed(text.trim().to_string())),
+        }
     }
 
     /// Connect, send `cmd`, and read the status: what every request starts with.

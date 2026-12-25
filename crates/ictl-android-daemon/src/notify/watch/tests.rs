@@ -39,7 +39,7 @@ impl Rounds {
         found: &[DeviceId],
     ) -> Option<Event> {
         let seen = if found.is_empty() { Seen::Nothing } else { Seen::Uncontrolled { state: None } };
-        self.watch.observe(self.t0 + at, after, current, chosen, &|id| found.contains(id), &seen)
+        self.watch.observe(self.t0 + at, after, current, chosen, &|id| found.contains(id), &|_| false, &seen)
     }
 
     /// A round with the Pixel gone, nothing controlled
@@ -83,7 +83,7 @@ fn gone_past_the_limit_alerts_once_naming_the_device_now_used() {
     }
     assert_eq!(
         r.on_emu(MIN * 11),
-        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: Some(EMU.into()) })
+        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: Some(EMU.into()), wifi: false })
     );
     assert_eq!(r.on_emu(MIN * 12), None, "once");
     assert_eq!(r.on_emu(MIN * 21), None, "still once");
@@ -92,7 +92,7 @@ fn gone_past_the_limit_alerts_once_naming_the_device_now_used() {
     assert_eq!(r.gone(MIN), None);
     assert_eq!(
         r.gone(MIN * 11 + MIN / 2),
-        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: None })
+        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: None, wifi: false })
     );
     assert_eq!(r.gone(MIN * 30), None);
 }
@@ -114,7 +114,7 @@ fn back_after_an_alert_says_so_and_who_is_still_used() {
     assert_eq!(r.back(MIN * 15), None);
     assert_eq!(
         r.back(MIN * 25),
-        Some(Event::DeviceOffline { minutes: 10, name: Some(EMU.into()), now_using: Some(PIXEL.into()) })
+        Some(Event::DeviceOffline { minutes: 10, name: Some(EMU.into()), now_using: Some(PIXEL.into()), wifi: false })
     );
     // controlled again itself: nothing else is used
     let mut r = Rounds::new(LIMIT);
@@ -162,7 +162,47 @@ fn a_device_the_user_chose_replaces_the_one_under_test() {
     assert_eq!(r.see(MIN * 32, LIMIT, None, Some(&chosen), &[]), None);
     assert_eq!(
         r.see(MIN * 42, LIMIT, None, Some(&chosen), &[]),
-        Some(Event::DeviceOffline { minutes: 10, name: Some(EMU.into()), now_using: None })
+        Some(Event::DeviceOffline { minutes: 10, name: Some(EMU.into()), now_using: None, wifi: false })
+    );
+}
+
+/// `wifi off` of the phone reached over Wi-Fi alone: its going away is the user's doing, never told; controlled
+/// again, it is watched again
+#[test]
+fn a_device_let_go_of_on_purpose_is_not_told_offline() {
+    let mut r = Rounds::new(LIMIT);
+    r.watch.let_go(&emu());
+    assert_eq!(r.gone(MIN), None);
+    assert!(
+        matches!(r.gone(MIN * 11 + MIN / 2), Some(Event::DeviceOffline { .. })),
+        "another one let go of: still told"
+    );
+    let mut r = Rounds::new(LIMIT);
+    r.watch.let_go(&pixel());
+    for m in [1, 11, 30, 60] {
+        assert_eq!(r.gone(MIN * m), None, "gone {m} min");
+    }
+    assert_eq!(r.back(MIN * 61), None, "nor its coming back");
+    assert_eq!(r.gone(MIN * 62), None);
+    assert_eq!(
+        r.gone(MIN * 72 + MIN / 2),
+        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: None, wifi: false }),
+        "watched again once controlled again"
+    );
+}
+
+#[test]
+fn a_wifi_phone_gone_is_told_as_one() {
+    let t0 = Instant::now();
+    let mut watch = OfflineWatch::new(t0);
+    let found = |id: &DeviceId| *id == pixel();
+    let on_wifi = |id: &DeviceId| *id == pixel();
+    let seen = Seen::Uncontrolled { state: None };
+    assert_eq!(watch.observe(t0, LIMIT, Some((&pixel(), PIXEL)), None, &found, &on_wifi, &seen), None);
+    assert_eq!(watch.observe(t0 + MIN, LIMIT, None, None, &|_| false, &on_wifi, &Seen::Nothing), None);
+    assert_eq!(
+        watch.observe(t0 + MIN * 11, LIMIT, None, None, &|_| false, &on_wifi, &Seen::Nothing),
+        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: None, wifi: true })
     );
 }
 
@@ -171,21 +211,24 @@ fn no_device_since_start_alerts_once() {
     let t0 = Instant::now();
     let mut watch = OfflineWatch::new(t0);
     let none = |_: &DeviceId| false;
-    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, None, None, &none, &Seen::Nothing), None);
+    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, None, None, &none, &|_| false, &Seen::Nothing), None);
     assert_eq!(
-        watch.observe(t0 + MIN * 10, LIMIT, None, None, &none, &Seen::Nothing),
-        Some(Event::DeviceOffline { minutes: 10, name: None, now_using: None })
+        watch.observe(t0 + MIN * 10, LIMIT, None, None, &none, &|_| false, &Seen::Nothing),
+        Some(Event::DeviceOffline { minutes: 10, name: None, now_using: None, wifi: false })
     );
-    assert_eq!(watch.observe(t0 + MIN * 20, LIMIT, None, None, &none, &Seen::Nothing), None, "once");
+    assert_eq!(watch.observe(t0 + MIN * 20, LIMIT, None, None, &none, &|_| false, &Seen::Nothing), None, "once");
     let found = |id: &DeviceId| *id == emu();
     assert_eq!(
-        watch.observe(t0 + MIN * 25, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Nothing),
+        watch.observe(t0 + MIN * 25, LIMIT, Some((&emu(), EMU)), None, &found, &|_| false, &Seen::Nothing),
         Some(Event::DeviceOnline { minutes: 25, name: EMU.into(), still_using: None })
     );
-    assert_eq!(watch.observe(t0 + MIN * 26, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Nothing), None);
+    assert_eq!(
+        watch.observe(t0 + MIN * 26, LIMIT, Some((&emu(), EMU)), None, &found, &|_| false, &Seen::Nothing),
+        None
+    );
     // a device in time says nothing
     let mut watch = OfflineWatch::new(t0);
-    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Nothing), None);
+    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, Some((&emu(), EMU)), None, &found, &|_| false, &Seen::Nothing), None);
 }
 
 #[test]
@@ -194,30 +237,30 @@ fn devices_none_controlled_are_told_as_such_and_quiet_ones_not_at_all() {
     let none = |_: &DeviceId| false;
     let held = Seen::Uncontrolled { state: Some("held by x".into()) };
     let mut watch = OfflineWatch::new(t0);
-    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, None, None, &none, &held), None);
+    assert_eq!(watch.observe(t0 + MIN * 9, LIMIT, None, None, &none, &|_| false, &held), None);
     assert_eq!(
-        watch.observe(t0 + MIN * 10, LIMIT, None, None, &none, &held),
+        watch.observe(t0 + MIN * 10, LIMIT, None, None, &none, &|_| false, &held),
         Some(Event::Uncontrolled { minutes: 10, state: Some("held by x".into()) })
     );
     // one time without a device, whatever is found: told once
-    assert_eq!(watch.observe(t0 + MIN * 11, LIMIT, None, None, &none, &Seen::Nothing), None, "once");
+    assert_eq!(watch.observe(t0 + MIN * 11, LIMIT, None, None, &none, &|_| false, &Seen::Nothing), None, "once");
     let found = |id: &DeviceId| *id == emu();
     assert_eq!(
-        watch.observe(t0 + MIN * 12, LIMIT, Some((&emu(), EMU)), None, &found, &held),
+        watch.observe(t0 + MIN * 12, LIMIT, Some((&emu(), EMU)), None, &found, &|_| false, &held),
         Some(Event::DeviceOnline { minutes: 12, name: EMU.into(), still_using: None })
     );
     // quiet: never told, and not spent, so what is found after that is told
     let mut watch = OfflineWatch::new(t0);
-    assert_eq!(watch.observe(t0 + MIN * 30, LIMIT, None, None, &none, &Seen::Quiet), None);
-    assert_eq!(watch.observe(t0 + MIN * 31, LIMIT, None, None, &none, &Seen::Quiet), None);
+    assert_eq!(watch.observe(t0 + MIN * 30, LIMIT, None, None, &none, &|_| false, &Seen::Quiet), None);
+    assert_eq!(watch.observe(t0 + MIN * 31, LIMIT, None, None, &none, &|_| false, &Seen::Quiet), None);
     assert_eq!(
-        watch.observe(t0 + MIN * 32, LIMIT, None, None, &none, &Seen::Nothing),
-        Some(Event::DeviceOffline { minutes: 32, name: None, now_using: None })
+        watch.observe(t0 + MIN * 32, LIMIT, None, None, &none, &|_| false, &Seen::Nothing),
+        Some(Event::DeviceOffline { minutes: 32, name: None, now_using: None, wifi: false })
     );
     // controlled after a quiet time: nothing to say it is back from
     let mut watch = OfflineWatch::new(t0);
-    assert_eq!(watch.observe(t0 + MIN * 30, LIMIT, None, None, &none, &Seen::Quiet), None);
-    assert_eq!(watch.observe(t0 + MIN * 31, LIMIT, Some((&emu(), EMU)), None, &found, &Seen::Quiet), None);
+    assert_eq!(watch.observe(t0 + MIN * 30, LIMIT, None, None, &none, &|_| false, &Seen::Quiet), None);
+    assert_eq!(watch.observe(t0 + MIN * 31, LIMIT, Some((&emu(), EMU)), None, &found, &|_| false, &Seen::Quiet), None);
 }
 
 #[test]
@@ -229,13 +272,13 @@ fn zero_limit_never_alerts() {
     assert_eq!(r.see(MIN * 61, off, Some((&pixel(), PIXEL)), None, &[pixel()]), None);
     let t0 = Instant::now();
     let mut watch = OfflineWatch::new(t0);
-    assert_eq!(watch.observe(t0 + MIN * 600, off, None, None, &|_| false, &Seen::Nothing), None);
+    assert_eq!(watch.observe(t0 + MIN * 600, off, None, None, &|_| false, &|_| false, &Seen::Nothing), None);
     // still tracked meanwhile: turned on, the Pixel's time away counts from when it went
     let mut r = Rounds::new(off);
     assert_eq!(r.see(MIN, off, None, None, &[]), None);
     assert_eq!(
         r.see(MIN * 11, LIMIT, None, None, &[]),
-        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: None })
+        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: None, wifi: false })
     );
 }
 

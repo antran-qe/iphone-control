@@ -22,3 +22,4 @@ pub mod surface;
 pub mod system;
 pub mod tree;
 pub mod u2;
+pub mod wifi;

@@ -46,6 +46,7 @@ pub(crate) fn config(root: &Path) -> Config {
         agent_apks: (root.join("server.apk"), root.join("test.apk")),
         agent_source: crate::config::ApkSource::DataDir,
         offline_alert: Duration::ZERO,
+        wifi_handoff: Duration::ZERO,
         notify: ictl_notify::NotifyConfig::default(),
         maintenance_dir: Some(root.join("maintenance")),
         adb: ictl_android::adb::Adb::new(closed_port()),
@@ -91,7 +92,7 @@ pub(crate) async fn rig_on(adb: Option<ictl_android::adb::Adb>, fake: Option<Fak
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         let info = devices::device_info(&id, &props);
-        let current = Current { id, serial: "emulator-5554".into(), transport_id: Some(1), info, props };
+        let current = Current { id, serial: "emulator-5554".into(), transport_id: Some(1), read: None, info, props };
         if let Some(fake) = fake {
             g.agent.install(Conn::of(&current), Dev::Fake(Box::new(fake)));
         }
@@ -239,7 +240,7 @@ async fn ios_only_request_says_not_on_android() {
     assert_eq!(message, "Not available on Android (resign)");
     assert_eq!(failure, PREFLIGHT);
     let touch = Request::Touch { phase: ictl_protocol::TouchPhase::Down, x: 1.0, y: 2.0 };
-    for req in [Request::WifiList, Request::ScreenStream, Request::WebTargets, touch] {
+    for req in [Request::ScreenStream, Request::WebTargets, touch] {
         let (message, failure) = error(r.call(req, CallCtx::default()).await);
         assert!(message.starts_with("Not available on Android ("), "{message}");
         assert_eq!(failure, PREFLIGHT);

@@ -3,10 +3,18 @@
 //!
 //! It answers what the daemon asks of adb while it finds devices: `host:devices-l`, `host:track-devices-l` (the
 //! list again at every [`FakeAdb::set`]) and `getprop` through `host:transport-id:<id>` (or `host:transport:<serial>`)
-//! and then `shell,v2,raw:getprop`, and `host:version` (`0029`). A shell command the endpoint was given an answer for
+//! and then `shell,v2,raw:getprop`, and `host:version` (`0029`). `getprop '<key>'` prints that property (empty when
+//! it isn't set) and isn't counted among the shell commands. A shell command the endpoint was given an answer for
 //! ([`FakeEndpoint::shell`]) prints it and exits 0. A transport id no longer listed is refused in adb's words. Any
-//! other shell command fails (exit code 1, nothing printed): the agent isn't on the device. Any other service
-//! (`sync:`, `tcp:`) is refused.
+//! other shell command fails (exit code 1, nothing printed): the agent isn't on the device.
+//! `host:connect:<addr>` is answered from a script ([`FakeAdb::on_connect`]): the endpoint scripted is listed from
+//! then on (and pushed to whoever tracks devices), a scripted failure is adb's words, an address with no script
+//! is refused. `host:disconnect:<addr>` stops listing that address (`no such device` when it wasn't). Both are
+//! recorded ([`FakeAdb::hosts`]). The device services `tcpip:<port>` and `usb:` answer as adbd does
+//! (`restarting in TCP mode port: <port>`, `restarting in USB mode`) and close, or are refused where the endpoint
+//! says so ([`FakeEndpoint::refuses`]); they are recorded either way ([`FakeAdb::services`]), and the listing doesn't
+//! change, unless the endpoint cuts that service ([`FakeEndpoint::cut`]). Any other service (`sync:`, `tcp:`) is
+//! refused.
 //! Every connection reads all the client sends before it ends (macOS turns unread bytes into a reset).
 
 use std::net::SocketAddr;
@@ -30,6 +38,11 @@ pub(crate) struct FakeEndpoint {
     props_fail: bool,
     /// The shell commands with an answer, and what each prints
     shells: Vec<(String, String)>,
+    /// The restart services (`tcpip:<port>`, `usb:`) adbd refuses here
+    refused: Vec<String>,
+    /// A restart service whose stream is cut before adbd says it restarts, and what the endpoint is after it
+    /// ([`FakeEndpoint::cut`])
+    cut: Option<(String, Option<Box<FakeEndpoint>>)>,
 }
 
 impl FakeEndpoint {
@@ -43,12 +56,25 @@ impl FakeEndpoint {
             props: Vec::new(),
             props_fail: false,
             shells: Vec::new(),
+            refused: Vec::new(),
+            cut: None,
         }
     }
 
     /// A device on a cable that hasn't accepted this computer's key
     pub(crate) fn unauthorized(serial: &str) -> Self {
         Self { state: "unauthorized".into(), transport: None, usb: true, ..Self::device(serial, 0) }
+    }
+
+    /// A connection adb keeps but can't use now (a network address whose phone doesn't answer)
+    pub(crate) fn offline(serial: &str) -> Self {
+        Self { state: "offline".into(), transport: None, ..Self::device(serial, 0) }
+    }
+
+    /// Listed on a cable (`usb:` in the list)
+    pub(crate) fn on_usb(mut self) -> Self {
+        self.usb = true;
+        self
     }
 
     pub(crate) fn prop(mut self, key: &str, value: &str) -> Self {
@@ -59,6 +85,19 @@ impl FakeEndpoint {
     /// The shell command `cmd` prints `stdout` and exits 0
     pub(crate) fn shell(mut self, cmd: &str, stdout: &str) -> Self {
         self.shells.push((cmd.into(), stdout.into()));
+        self
+    }
+
+    /// adbd refuses the restart service `service` (`usb:`, `tcpip:5555`): it is still recorded
+    pub(crate) fn refuses(mut self, service: &str) -> Self {
+        self.refused.push(service.into());
+        self
+    }
+
+    /// adbd restarts on the restart service `service` but its stream ends before it says so (cut as adbd restarted):
+    /// still recorded, and the endpoint is `then` from there on (no longer listed when `None`)
+    pub(crate) fn cut(mut self, service: &str, then: Option<FakeEndpoint>) -> Self {
+        self.cut = Some((service.into(), then.map(Box::new)));
         self
     }
 
@@ -96,6 +135,12 @@ struct Shared {
     shells: Vec<String>,
     /// The requests that chose a device (`host:transport-id:<id>`, `host:transport:<serial>`), in order
     transports: Vec<String>,
+    /// What `host:connect:<addr>` gives, by address ([`FakeAdb::on_connect`])
+    connects: Vec<(String, Result<FakeEndpoint, String>)>,
+    /// The `host:connect:` and `host:disconnect:` requests, in order
+    hosts: Vec<String>,
+    /// The device services other than a shell opened (`tcpip:5555`, `usb:`), in order
+    services: Vec<String>,
 }
 
 pub(crate) struct FakeAdb {
@@ -131,7 +176,7 @@ impl FakeAdb {
                     let h = if silent {
                         tokio::spawn(drain(stream))
                     } else {
-                        tokio::spawn(serve(stream, shared.clone(), changed.subscribe()))
+                        tokio::spawn(serve(stream, shared.clone(), changed.subscribe(), changed.clone()))
                     };
                     handlers.lock().unwrap().push(h);
                 }
@@ -164,6 +209,24 @@ impl FakeAdb {
     /// order
     pub(crate) fn transports(&self) -> Vec<String> {
         self.shared.lock().unwrap().transports.clone()
+    }
+
+    /// `host:connect:<addr>` from now on: `Ok`, `endpoint` is listed (and pushed to whoever tracks devices) and adb
+    /// says `connected to <addr>`; `Err`, adb says those words and nothing is listed
+    pub(crate) fn on_connect(&self, addr: &str, result: Result<FakeEndpoint, String>) {
+        let mut shared = self.shared.lock().unwrap();
+        shared.connects.retain(|(a, _)| a != addr);
+        shared.connects.push((addr.into(), result));
+    }
+
+    /// The `host:connect:<addr>` and `host:disconnect:<addr>` requests, in order
+    pub(crate) fn hosts(&self) -> Vec<String> {
+        self.shared.lock().unwrap().hosts.clone()
+    }
+
+    /// The device services opened other than a shell (`tcpip:5555`, `usb:`), in order
+    pub(crate) fn services(&self) -> Vec<String> {
+        self.shared.lock().unwrap().services.clone()
     }
 
     /// How many connections were made to it
@@ -262,8 +325,74 @@ fn transport_of(req: &str) -> Option<Wanted<'_>> {
     req.strip_prefix("host:transport:").map(Wanted::Serial)
 }
 
-async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch::Receiver<u64>) {
+/// `host:connect:<addr>`: what adb answers, the endpoint scripted listed and pushed
+fn connect(shared: &Mutex<Shared>, changed: &watch::Sender<u64>, addr: &str) -> String {
+    let mut shared = shared.lock().unwrap();
+    shared.hosts.push(format!("host:connect:{addr}"));
+    let scripted = shared.connects.iter().find(|(a, _)| a == addr).map(|(_, r)| r.clone());
+    match scripted {
+        Some(Ok(endpoint)) => {
+            if shared.endpoints.iter().any(|e| e.serial == addr) {
+                return format!("already connected to {addr}");
+            }
+            shared.endpoints.push(endpoint);
+            drop(shared);
+            changed.send_modify(|n| *n += 1);
+            format!("connected to {addr}")
+        }
+        Some(Err(words)) => words,
+        None => format!("failed to connect to '{addr}': Connection refused"),
+    }
+}
+
+/// `host:disconnect:<addr>`: `Ok` with adb's words when it was listed (no longer), else `Err` with them
+fn disconnect(shared: &Mutex<Shared>, changed: &watch::Sender<u64>, addr: &str) -> Result<String, String> {
+    let mut shared = shared.lock().unwrap();
+    shared.hosts.push(format!("host:disconnect:{addr}"));
+    let before = shared.endpoints.len();
+    shared.endpoints.retain(|e| e.serial != addr);
+    if shared.endpoints.len() == before {
+        return Err(format!("no such device '{addr}'"));
+    }
+    drop(shared);
+    changed.send_modify(|n| *n += 1);
+    Ok(format!("disconnected {addr}"))
+}
+
+/// What adbd says to a restart service (`tcpip:<port>`, `usb:`); `None` for any other service
+fn restart_words(service: &str) -> Option<String> {
+    if service == "usb:" {
+        return Some("restarting in USB mode\n".into());
+    }
+    let port = service.strip_prefix("tcpip:")?;
+    Some(format!("restarting in TCP mode port: {port}\n"))
+}
+
+/// `getprop '<key>'`: the key
+fn single_prop(cmd: &str) -> Option<&str> {
+    cmd.strip_prefix("getprop '")?.strip_suffix('\'')
+}
+
+async fn serve(
+    mut s: TcpStream,
+    shared: Arc<Mutex<Shared>>,
+    mut changed: watch::Receiver<u64>,
+    notify: watch::Sender<u64>,
+) {
     let Some(req) = read_request(&mut s).await else { return };
+    if let Some(addr) = req.strip_prefix("host:connect:") {
+        let words = connect(&shared, &notify, addr);
+        s.write_all(&[b"OKAY".to_vec(), block(&words)].concat()).await.unwrap();
+        return drain(s).await;
+    }
+    if let Some(addr) = req.strip_prefix("host:disconnect:") {
+        let reply = match disconnect(&shared, &notify, addr) {
+            Ok(words) => [b"OKAY".to_vec(), block(&words)].concat(),
+            Err(words) => [b"FAIL".to_vec(), block(&words)].concat(),
+        };
+        s.write_all(&reply).await.unwrap();
+        return drain(s).await;
+    }
     match req.as_str() {
         "host:version" => {
             let reply = [b"OKAY".to_vec(), block("0029")].concat();
@@ -274,6 +403,8 @@ async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch:
             s.write_all(&reply).await.unwrap();
         }
         "host:track-devices-l" => {
+            // the server going away is what ends a tracker: it holds no sender of its own
+            drop(notify);
             changed.borrow_and_update();
             let first = [b"OKAY".to_vec(), block(&listing(&shared))].concat();
             s.write_all(&first).await.unwrap();
@@ -303,6 +434,34 @@ async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch:
                 };
                 s.write_all(b"OKAY").await.unwrap();
                 let service = read_request(&mut s).await.unwrap_or_default();
+                if let Some(words) = restart_words(&service) {
+                    shared.lock().unwrap().services.push(service.clone());
+                    if endpoint.refused.contains(&service) {
+                        s.write_all(&[b"FAIL".to_vec(), block("closed")].concat()).await.unwrap();
+                        return drain(s).await;
+                    }
+                    if let Some((_, then)) = endpoint.cut.as_ref().filter(|(cut, _)| *cut == service) {
+                        {
+                            let mut shared = shared.lock().unwrap();
+                            let at = shared.endpoints.iter().position(|e| wanted.is(e));
+                            match (at, then) {
+                                (Some(i), Some(then)) => shared.endpoints[i] = (**then).clone(),
+                                (Some(i), None) => {
+                                    shared.endpoints.remove(i);
+                                }
+                                (None, _) => {}
+                            }
+                        }
+                        notify.send_modify(|n| *n += 1);
+                        s.write_all(b"OKAY").await.unwrap();
+                        let _ = s.shutdown().await;
+                        return drain(s).await;
+                    }
+                    s.write_all(&[b"OKAY".to_vec(), words.into_bytes()].concat()).await.unwrap();
+                    // adbd closes the stream as it restarts
+                    let _ = s.shutdown().await;
+                    return drain(s).await;
+                }
                 let Some(cmd) = service.strip_prefix("shell,v2,raw:") else {
                     let msg = format!("unknown service {service}");
                     s.write_all(&[b"FAIL".to_vec(), block(&msg)].concat()).await.unwrap();
@@ -312,7 +471,14 @@ async fn serve(mut s: TcpStream, shared: Arc<Mutex<Shared>>, mut changed: watch:
                 // the client closes stdin
                 let mut close = [0u8; 5];
                 s.read_exact(&mut close).await.unwrap();
-                let out = if cmd != "getprop" {
+                let out = if let Some(key) = single_prop(cmd) {
+                    if endpoint.props_fail {
+                        [packet(2, b"getprop: no"), packet(3, &[1])].concat()
+                    } else {
+                        let value = endpoint.props.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v.as_str());
+                        [packet(1, format!("{value}\n").as_bytes()), packet(3, &[0])].concat()
+                    }
+                } else if cmd != "getprop" {
                     shared.lock().unwrap().shells.push(cmd.to_owned());
                     match endpoint.shells.iter().find(|(c, _)| c == cmd) {
                         Some((_, stdout)) => [packet(1, stdout.as_bytes()), packet(3, &[0])].concat(),

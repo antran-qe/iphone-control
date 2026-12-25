@@ -4,8 +4,16 @@
 //! port ([`Adb::open`] with `tcp:6790`) and closes it with the answer, so no host port is
 //! forwarded and no connection state outlives a call.
 //!
-//! No call is ever retried, here or by reconnecting: a tap that timed out may have landed, and
-//! a second one would be a double tap. [`U2Error::delivery`] tells the caller what it may assume.
+//! An input (a tap, a swipe, a key, a text, the session calls) goes to the agent's own target
+//! and is never retried, here or by reconnecting: a tap that timed out may have landed, and a
+//! second one would be a double tap. [`U2Error::delivery`] tells the caller what it may assume.
+//!
+//! A read (`/status`, the tree, a screenshot, an element's attributes, the device info) goes to
+//! the read target when one is set ([`U2Client::set_read_target`]: USB while the agent runs over
+//! Wi-Fi). A read whose stream failed there is asked once more of the agent's own target; a read
+//! changes nothing on the device, so asking twice is safe. A read the agent itself refused is not
+//! asked again. The health check's `/status` goes to the agent's own target
+//! ([`U2Client::status_on_agent`]), where inputs go.
 
 use crate::adb::{Adb, AdbError, AdbStream, AdbTarget};
 use crate::http::{self, HttpError};
@@ -73,8 +81,12 @@ impl U2Error {
 #[derive(Debug)]
 pub struct U2Client {
     adb: Adb,
-    /// The device the agent runs on, by adb's transport id when adb gave one.
+    /// The device the agent runs on, by adb's transport id when adb gave one: every input goes
+    /// there.
     target: AdbTarget,
+    /// Where reads go when it is another connection than `target`; `None` when they go to
+    /// `target`.
+    read_target: Mutex<Option<AdbTarget>>,
     /// The id from [`U2Client::new_session`], used by every call under `/session/<id>`.
     session: Mutex<Option<String>>,
     timeouts: Timeouts,
@@ -98,18 +110,27 @@ impl Default for Timeouts {
 
 impl U2Client {
     pub fn new(adb: Adb, target: AdbTarget) -> Self {
-        Self { adb, target, session: Mutex::new(None), timeouts: Timeouts::default() }
+        Self { adb, target, read_target: Mutex::new(None), session: Mutex::new(None), timeouts: Timeouts::default() }
+    }
+
+    /// Send the reads that follow over `read` (the USB connection while the agent runs over
+    /// Wi-Fi). `None`, or the agent's own target, sends them to the agent's target. Inputs always
+    /// go to the agent's target.
+    pub fn set_read_target(&self, read: Option<AdbTarget>) {
+        *self.read_target.lock().expect("read target lock") = read.filter(|read| *read != self.target);
     }
 
     /// Whether the agent says it is ready. A ready agent may still fail to read the UI: this is
     /// not a liveness check on its own.
     pub async fn status(&self) -> Result<bool, U2Error> {
-        let (status, answer) = self.call("GET", "/status", None, self.timeouts.status).await?;
-        match &answer["value"]["ready"] {
-            Value::Bool(ready) => Ok(*ready),
-            Value::String(ready) => Ok(ready == "true"),
-            _ => Err(unexpected(status, "no `ready` in /status", &answer)),
-        }
+        ready(self.read_call("GET", "/status", None, self.timeouts.status).await?)
+    }
+
+    /// [`U2Client::status`] asked of the agent's own target, whatever the read target: what a
+    /// health check needs, since inputs go there. A link to the agent that stopped carrying
+    /// anything isn't hidden by reads that go elsewhere. Not retried.
+    pub async fn status_on_agent(&self) -> Result<bool, U2Error> {
+        ready(success(self.exchange(&self.target, "GET", "/status", None, self.timeouts.status).await?)?)
     }
 
     /// Open a session, keep its id for the calls that follow, and apply the session settings
@@ -138,7 +159,7 @@ impl U2Client {
     /// The UI tree as uiautomator XML, every window included.
     pub async fn source(&self, timeout: Duration) -> Result<String, U2Error> {
         let path = self.session_path("/source")?;
-        let (status, answer) = self.call("GET", &path, None, timeout).await?;
+        let (status, answer) = self.read_call("GET", &path, None, timeout).await?;
         match answer["value"].as_str() {
             Some(xml) => Ok(xml.to_string()),
             None => Err(unexpected(status, "no XML in /source", &answer)),
@@ -148,7 +169,7 @@ impl U2Client {
     /// The screen as PNG.
     pub async fn screenshot(&self) -> Result<Vec<u8>, U2Error> {
         let path = self.session_path("/screenshot")?;
-        let (status, answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        let (status, answer) = self.read_call("GET", &path, None, self.timeouts.call).await?;
         let Some(encoded) = answer["value"].as_str() else {
             return Err(unexpected(status, "no image in /screenshot", &answer));
         };
@@ -206,7 +227,7 @@ impl U2Client {
     pub async fn find_focused(&self) -> Result<Option<String>, U2Error> {
         let path = self.session_path("/element")?;
         let body = json!({"strategy": "-android uiautomator", "selector": FOCUSED_SELECTOR});
-        let (status, answer) = self.exchange("POST", &path, Some(&body), self.timeouts.call).await?;
+        let (status, answer) = self.read_exchange("POST", &path, Some(&body), self.timeouts.call).await?;
         if status == 404 && answer["value"]["error"] == "no such element" {
             return Ok(None);
         }
@@ -224,7 +245,7 @@ impl U2Client {
     /// it: `"true"`/`"false"` for a flag, empty when it has no value.
     pub async fn element_attr(&self, id: &str, name: &str) -> Result<String, U2Error> {
         let path = self.element_path(id, &format!("/attribute/{name}"))?;
-        let (_, answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        let (_, answer) = self.read_call("GET", &path, None, self.timeouts.call).await?;
         Ok(match &answer["value"] {
             Value::String(text) => text.clone(),
             Value::Null => String::new(),
@@ -235,7 +256,7 @@ impl U2Client {
     /// The text of an element. An empty field reads as its hint (v10.6.6).
     pub async fn element_text(&self, id: &str) -> Result<String, U2Error> {
         let path = self.element_path(id, "/text")?;
-        let (status, answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        let (status, answer) = self.read_call("GET", &path, None, self.timeouts.call).await?;
         match answer["value"].as_str() {
             Some(text) => Ok(text.to_string()),
             None => Err(unexpected(status, "no text in the element's text", &answer)),
@@ -310,7 +331,7 @@ impl U2Client {
     /// What the agent knows of the device (`apiVersion`, `displayDensity`, `realDisplaySize`, ...).
     pub async fn device_info(&self) -> Result<Value, U2Error> {
         let path = self.session_path("/appium/device/info")?;
-        let (_, mut answer) = self.call("GET", &path, None, self.timeouts.call).await?;
+        let (_, mut answer) = self.read_call("GET", &path, None, self.timeouts.call).await?;
         Ok(answer["value"].take())
     }
 
@@ -347,8 +368,8 @@ impl U2Client {
         self.session_path(&format!("/element/{id}{tail}"))
     }
 
-    /// [`U2Client::exchange`], where only a success status is an answer: any other is
-    /// [`U2Error::Agent`].
+    /// An input or session call: [`U2Client::exchange`] on the agent's target, where only a
+    /// success status is an answer. Never retried.
     async fn call(
         &self,
         method: &str,
@@ -356,25 +377,54 @@ impl U2Client {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<(u16, Value), U2Error> {
-        let (status, answer) = self.exchange(method, path, body, timeout).await?;
-        if !(200..300).contains(&status) {
-            return Err(agent_error(status, &answer));
-        }
-        Ok((status, answer))
+        success(self.exchange(&self.target, method, path, body, timeout).await?)
     }
 
-    /// Open a stream to the agent, send one request and read the answer, all within `timeout`:
-    /// its status and JSON, whatever the status. An answer that is not JSON is
-    /// [`U2Error::Agent`]. Never retried.
-    async fn exchange(
+    /// A read: [`U2Client::read_exchange`], where only a success status is an answer.
+    async fn read_call(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<(u16, Value), U2Error> {
+        success(self.read_exchange(method, path, body, timeout).await?)
+    }
+
+    /// A read: [`U2Client::exchange`] on the read target, and when the stream failed there
+    /// ([`U2Error::Transport`]), once more on the agent's target, with a timeout of its own. Any
+    /// answer from the agent, an error status included, is kept as it is. Without a read target
+    /// apart from the agent's, one exchange on the agent's target.
+    async fn read_exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(u16, Value), U2Error> {
+        let read = self.read_target.lock().expect("read target lock").clone();
+        if let Some(read) = read {
+            match self.exchange(&read, method, path, body, timeout).await {
+                Err(U2Error::Transport(_)) => {}
+                answer => return answer,
+            }
+        }
+        self.exchange(&self.target, method, path, body, timeout).await
+    }
+
+    /// Open a stream to the agent on `target`, send one request and read the answer, all within
+    /// `timeout`: its status and JSON, whatever the status. An answer that is not JSON is
+    /// [`U2Error::Agent`]. Not retried here.
+    async fn exchange(
+        &self,
+        target: &AdbTarget,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<(u16, Value), U2Error> {
         let deadline = http::deadline_after(timeout);
-        let stream = match timeout_at(deadline, self.adb.open(&self.target, AGENT_SERVICE)).await {
+        let stream = match timeout_at(deadline, self.adb.open(target, AGENT_SERVICE)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => return Err(U2Error::Transport(HttpError::Connect(e.to_string()))),
             Err(_) => {
@@ -382,7 +432,7 @@ impl U2Client {
                     "{0:?} 内没能打开到 {1} 的 {2} 流",
                     "no {2} stream to {1} within {0:?}",
                     timeout,
-                    self.target.serial(),
+                    target.serial(),
                     AGENT_SERVICE
                 ))));
             }
@@ -405,6 +455,23 @@ pub async fn open_mjpeg(adb: &Adb, target: &AdbTarget) -> Result<AdbStream, AdbE
     stream.write_all(MJPEG_GET).await?;
     stream.flush().await?;
     Ok(stream)
+}
+
+/// What `/status` says of `ready`.
+fn ready((status, answer): (u16, Value)) -> Result<bool, U2Error> {
+    match &answer["value"]["ready"] {
+        Value::Bool(ready) => Ok(*ready),
+        Value::String(ready) => Ok(ready == "true"),
+        _ => Err(unexpected(status, "no `ready` in /status", &answer)),
+    }
+}
+
+/// The answer when its status is a success; any other is [`U2Error::Agent`].
+fn success((status, answer): (u16, Value)) -> Result<(u16, Value), U2Error> {
+    if !(200..300).contains(&status) {
+        return Err(agent_error(status, &answer));
+    }
+    Ok((status, answer))
 }
 
 /// An answer with an error status: the agent's message, else its error code, else the answer.

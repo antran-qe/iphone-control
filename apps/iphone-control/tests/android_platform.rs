@@ -44,7 +44,6 @@ fn ios_only_commands_refuse_on_android_before_doing_anything() {
         ("login", &["login", "--reprovision-anisette"]),
         ("sign", &["sign"]),
         ("resign", &["resign", "--force"]),
-        ("wifi", &["wifi", "on"]),
         ("wda-bridge", &["wda-bridge"]),
     ] {
         let out = run(root, Some("android"), args);
@@ -61,7 +60,7 @@ fn ios_only_commands_refuse_on_android_before_doing_anything() {
 }
 
 /// Chinese first, as everywhere; and the same commands are not refused on iOS (they go on and fail on the missing
-/// daemon, not with this). `doctor` is not refused on Android either: the Android daemon answers it
+/// daemon, not with this). `doctor` and `wifi` are not refused on Android either: the Android daemon answers them
 #[test]
 fn the_refusal_is_in_the_language_and_ios_is_not_refused() {
     let tmp = tempfile::tempdir().unwrap();
@@ -81,9 +80,11 @@ fn the_refusal_is_in_the_language_and_ios_is_not_refused() {
         "这条命令只用于 iPhone/iPad：sign\nAndroid 的对应功能会在以后的版本提供。\n"
     );
     for platform in [None, Some("ios"), Some("android")] {
-        let out = run(tmp.path(), platform, &["doctor"]);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_ne!(out.status.code(), Some(2), "{stderr}");
-        assert!(!stderr.contains("iPhone/iPad only"), "{stderr}");
+        for args in [&["doctor"][..], &["wifi", "list"]] {
+            let out = run(tmp.path(), platform, args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_ne!(out.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(!stderr.contains("iPhone/iPad only"), "{args:?}: {stderr}");
+        }
     }
 }

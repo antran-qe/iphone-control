@@ -23,6 +23,11 @@
 - 通知可以发到 Slack：给一个频道建好 Incoming Webhook，把它的地址交给 `iphone-control setup --reconfigure`（输入不显示，必须以 `https://hooks.slack.com/` 开头），或在设置文件里填 `SLACK_WEBHOOK_URL`。一条消息是加粗的标题，下面是正文。这个地址是秘密：从不打印，发送失败的日志里也不带它，控制台的 AI agent 也拿不到。在 `setup` 里选定一个渠道会清掉其他渠道；iPhone 的通知其余都没变。
 - Android 通知，经 Telegram、Bark 或 Slack 发出，手机用型号称呼（模拟器用 AVD 名），从不带序列号：被测设备离线满 `OFFLINE_ALERT_MIN` 分钟（即使守护进程这期间改去控制另一台，通知里会写明是哪台）以及它回来了；守护进程启动以来一直没有安卓设备；自动解锁被停用（手动解锁，用 `passcode set` 核对 PIN，再 `unlock-reset`）；adb 等着授权（点「允许」，并打开「停用 adb 授权超时功能」）；UiAutomator2 agent 连续 3 次启动都没就绪，以及它恢复了；守护进程异常退出后重启（30 分钟内最多一条）；AI 任务在等你确认（只含标题和动作）。没配渠道时只写进日志。Android 的 `setup` 又有了通知这一步。通知里的家目录显示为 `~`，错误里的路径不会带出用户名。
 - Android 实例上 `iphone-control notify-test [事件]` 发的是 Android 的通知（`offline`、`online`、`unlock`、`trust`、`agent`、`agent-back`、`daemon`、`task-waiting`），标题以「[测试]」开头；`iphone-control status` 在 Android 上也会显示通知是否已配置。
+- Android 经 Wi-Fi 控制：`iphone-control wifi on`（接着数据线时）在真机上打开 `adb tcpip`、连上并记下地址，之后拔线，AI 任务或会话照常继续；`wifi off` 再关掉 5555 端口，`wifi list` 列出每台手机。每台手机可以各有一个实例，不必各占一个 USB 口。拔线后操作不会被发两次，被拔线打断的读取会再试一次；手机重启或换了网络后，插一次线就会自动重新打开，离线通知里也会提示这样做。`adb tcpip` 在局域网上不加密地开着 5555 端口，`wifi on` 会提醒；见[Android 经 Wi-Fi 控制](docs/android-wifi.md)。
+
+### 升级注意事项
+
+- Android：守护进程现在会忽略不是 `iphone-control wifi on` 建立的网络连接，例如手动 `adb connect <ip>:5555` 的那种，直到接着数据线运行一次 `iphone-control wifi on`；`iphone-control devices` 会说忽略了哪个地址。用无线调试配对的连接，以及连到这台电脑本身的连接（`127.0.0.1`、`[::1]`、`localhost`：Windows 安卓子系统、Genymotion、redroid），照旧可用。
 
 ## [0.5.1] - 2026-12-12
 

@@ -6,8 +6,14 @@
 //! a cached tree compares the tree's screen with the screen now, and a stale one would hide a
 //! turn of the phone. A tap or swipe is converted to px with the display of the latest read.
 //!
-//! Inputs are sent once. A failed one keeps what the agent's client knows of its delivery
+//! Inputs (gestures, keys, typing, [`AndroidOps::shell`], installs) go to the agent's target and
+//! are sent once. A failed one keeps what the agent's client knows of its delivery
 //! ([`U2Error::delivery`]) and is never sent again.
+//!
+//! Reads (the display, the window state, the keyboard, the tree, screenshots) go to the read
+//! target when one is set ([`AndroidSurface::set_read_target`]: USB while the agent runs over
+//! Wi-Fi). A read that failed there is asked once more of the agent's target; a read changes
+//! nothing on the device, so asking twice is safe.
 //!
 //! A turn of the phone from 90° to 270° (or back) keeps the screen's size, so the shared loops'
 //! size check does not see it. The surface remembers the rotation of its latest view of the
@@ -50,9 +56,13 @@ const SOURCE_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 pub struct AndroidSurface {
     adb: Adb,
-    /// The device, by adb's transport id when adb gave one: every connection of the surface and its
-    /// agent client goes there, so a serial reused by another device is never reached.
+    /// The device, by adb's transport id when adb gave one: the connection the agent runs on, where
+    /// every input goes. Addressed by the transport id, a serial reused by another device is never
+    /// reached.
     target: AdbTarget,
+    /// Where reads go when it is another connection than `target` (USB while the agent runs over
+    /// Wi-Fi); `None` when they go to `target`.
+    read_target: Option<AdbTarget>,
     client: U2Client,
     /// The display of the latest read: what a tap or swipe is converted to px with.
     display: Display,
@@ -84,7 +94,37 @@ impl AndroidSurface {
             .new_session()
             .await
             .map_err(|e| ictl_l10n::trf!("打不开 UiAutomator2 会话：{e}", "Cannot open a UiAutomator2 session: {e}"))?;
-        Ok(AndroidSurface { adb, target, client, display, view_rotation: None, ime, profile, props })
+        Ok(AndroidSurface { adb, target, read_target: None, client, display, view_rotation: None, ime, profile, props })
+    }
+
+    /// Send the reads that follow, this surface's and its agent client's, over `read` (the USB
+    /// connection while the agent runs over Wi-Fi). `None`, or the agent's own target, sends them
+    /// to the agent's target. Inputs always go to the agent's target.
+    pub fn set_read_target(&mut self, read: Option<AdbTarget>) {
+        self.read_target = read.filter(|read| *read != self.target);
+        self.client.set_read_target(self.read_target.clone());
+    }
+
+    /// Where reads go now: the read target, or the agent's target when none is set.
+    pub fn read_target(&self) -> AdbTarget {
+        self.read_target.clone().unwrap_or_else(|| self.target.clone())
+    }
+
+    /// A shell command that only reads: run on the read target, and when adb fails there, once
+    /// more on the agent's target. A command that ran and exited with an error is not run again.
+    async fn read_shell(&self, cmd: &str, timeout: Duration) -> Result<ShellOutput, AdbError> {
+        if let Some(read) = &self.read_target
+            && let Ok(out) = self.adb.shell(read, cmd, timeout).await
+        {
+            return Ok(out);
+        }
+        self.adb.shell(&self.target, cmd, timeout).await
+    }
+
+    /// The display now ([`read_display`]), read over [`AndroidSurface::read_shell`].
+    async fn current_display(&self) -> Result<Display, String> {
+        let out = self.read_shell(GEOMETRY_CMD, SHELL_TIMEOUT).await.map_err(screen_unread)?;
+        parse_display(&out.text())
     }
 
     /// Whether the agent works ([`crate::agent::alive`]), checked through this surface's own
@@ -114,7 +154,7 @@ impl AndroidSurface {
         let fail = |e: &dyn std::fmt::Display| {
             Failure::msg(ictl_l10n::trf!("读不到窗口状态：{e}", "Cannot read the window state: {e}"))
         };
-        let out = self.adb.shell(&self.target, WINDOW_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
+        let out = self.read_shell(WINDOW_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
         if out.code != 0 {
             return Err(fail(&format!("`{WINDOW_CMD}` exited with {}", out.code)));
         }
@@ -144,12 +184,18 @@ impl AndroidSurface {
 /// error, never taken as upright: display 0's logical display info is `null` for a moment before
 /// the window manager sets it, and a tap converted with a guessed rotation would land elsewhere.
 pub async fn read_display(adb: &Adb, target: impl Into<AdbTarget>) -> Result<Display, String> {
-    let out = adb
-        .shell(target, GEOMETRY_CMD, SHELL_TIMEOUT)
-        .await
-        .map_err(|e| ictl_l10n::trf!("读不到屏幕状态：{e}", "Cannot read the screen state: {e}"))?;
-    let text = out.text();
-    let rotation = display::parse_rotation(&text).ok_or_else(|| {
+    let out = adb.shell(target, GEOMETRY_CMD, SHELL_TIMEOUT).await.map_err(screen_unread)?;
+    parse_display(&out.text())
+}
+
+/// Why the display could not be read: the shell of [`GEOMETRY_CMD`] failed.
+fn screen_unread(e: AdbError) -> String {
+    ictl_l10n::trf!("读不到屏幕状态：{e}", "Cannot read the screen state: {e}")
+}
+
+/// The display in what [`GEOMETRY_CMD`] printed ([`read_display`]).
+fn parse_display(text: &str) -> Result<Display, String> {
+    let rotation = display::parse_rotation(text).ok_or_else(|| {
         ictl_l10n::tr!(
             "读不到屏幕的旋转方向（dumpsys display 里没有内置屏幕的 mOverrideDisplayInfo）",
             "Cannot read the screen rotation (dumpsys display has no mOverrideDisplayInfo for the built-in display)"
@@ -157,7 +203,7 @@ pub async fn read_display(adb: &Adb, target: impl Into<AdbTarget>) -> Result<Dis
         .to_owned()
     })?;
     // The output holds `wm size`'s and `wm density`'s lines; `parse` finds each by its key.
-    Display::parse(&text, &text, rotation)
+    Display::parse(text, text, rotation)
         .map_err(|e| ictl_l10n::trf!("读不懂屏幕尺寸或密度：{e}", "Cannot read the screen size or density: {e}"))
 }
 
@@ -224,13 +270,13 @@ fn to_ms(secs: f64) -> Result<u64, Failure> {
 
 impl Surface for AndroidSurface {
     async fn screen(&mut self) -> Result<ScreenSize, Failure> {
-        self.display = read_display(&self.adb, &self.target).await.map_err(Failure::preflight)?;
+        self.display = self.current_display().await.map_err(Failure::preflight)?;
         Ok(self.display.screen())
     }
 
     /// The tree and the display are read side by side, and the tree mapped with that display.
     async fn tree(&mut self) -> Result<Tree, Failure> {
-        let (xml, display) = tokio::join!(self.client.source(SOURCE_TIMEOUT), read_display(&self.adb, &self.target));
+        let (xml, display) = tokio::join!(self.client.source(SOURCE_TIMEOUT), self.current_display());
         let xml = xml.map_err(Failure::msg)?;
         self.display = display.map_err(Failure::msg)?;
         let ctx = MapCtx {
@@ -417,7 +463,7 @@ impl AndroidOps for AndroidSurface {
         let fail = |e: &dyn std::fmt::Display| {
             Failure::msg(ictl_l10n::trf!("读不到键盘状态：{e}", "Cannot read the keyboard state: {e}"))
         };
-        let out = self.adb.shell(&self.target, IME_SHOWN_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
+        let out = self.read_shell(IME_SHOWN_CMD, SHELL_TIMEOUT).await.map_err(|e| fail(&e))?;
         if out.code != 0 {
             return Err(fail(&format!("`{IME_SHOWN_CMD}` exited with {}", out.code)));
         }
