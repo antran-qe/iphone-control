@@ -105,10 +105,48 @@ pub fn slack_text(title: &str, body: &str) -> String {
     format!("*{}*\n{}", escape(title), escape(body))
 }
 
+/// `s` with the home directory `home` written as `~`, so an alert never carries the user name in a path. Only where
+/// `home` ends a path name: the next character is `/`, the end, or not one of a path name's (ASCII alphanumeric, `.`,
+/// `_`, `-`), so `/Users/an` leaves `/Users/anna/x` alone. A `home` that is `None`, empty or `/` changes nothing
+pub fn hide_home(s: &str, home: Option<&str>) -> String {
+    let home = home.map_or("", |h| h.trim_end_matches('/'));
+    if home.is_empty() {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut done = 0;
+    for (at, _) in s.match_indices(home) {
+        let end = at + home.len();
+        let ends_a_name =
+            s[end..].chars().next().is_none_or(|c| c == '/' || !(c.is_ascii_alphanumeric() || "._-".contains(c)));
+        if ends_a_name {
+            out.push_str(&s[done..at]);
+            out.push('~');
+            done = end;
+        }
+    }
+    out.push_str(&s[done..]);
+    out
+}
+
+/// A count of minutes in the language of the time: "1 minute", "10 minutes", "1 分钟", "10 分钟"
+pub fn minutes(n: u64) -> String {
+    match n {
+        1 => ictl_l10n::tr!("1 分钟", "1 minute").into(),
+        _ => ictl_l10n::trf!("{n} 分钟", "{n} minutes"),
+    }
+}
+
 /// Sends through every channel set up and returns how many succeeded. A failure is only logged (without the URL: the
-/// token or the webhook is in it), never stops the daemon. `group` is Bark's `group` (what it collects alerts under)
+/// token or the webhook is in it), never stops the daemon. `group` is Bark's `group` (what it collects alerts under).
+/// The home directory (`HOME`) is written as `~` in the title and the body first ([`hide_home`]): an error text that
+/// carries a path must not tell a (maybe shared) channel the user name
 pub async fn send(cfg: &NotifyConfig, group: &str, title: &str, body: &str) -> usize {
     use reqwest::header::CONTENT_TYPE;
+    let home = std::env::var("HOME").ok();
+    let home = home.as_deref();
+    let (title, body) = (hide_home(title, home), hide_home(body, home));
+    let (title, body) = (title.as_str(), body.as_str());
     let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).build() {
         Ok(c) => c,
         Err(e) => {
@@ -180,6 +218,40 @@ mod tests {
     #[test]
     fn slack_text_escapes_and_bolds_title() {
         assert_eq!(slack_text("A&B <x>", "1 > 0"), "*A&amp;B &lt;x&gt;*\n1 &gt; 0");
+    }
+
+    #[test]
+    fn hide_home_replaces_the_home_directory() {
+        let said = "Agent APK not found at /Users/u/.local/share/iphone-control/a.apk; set X";
+        let want = "Agent APK not found at ~/.local/share/iphone-control/a.apk; set X";
+        assert_eq!(hide_home(said, Some("/Users/u")), want);
+        assert_eq!(hide_home(said, Some("/Users/u/")), want);
+        assert_eq!(hide_home("/Users/u/a and /Users/u/b", Some("/Users/u")), "~/a and ~/b");
+    }
+
+    #[test]
+    fn hide_home_leaves_a_longer_name_alone() {
+        let home = Some("/Users/an");
+        assert_eq!(hide_home("/Users/anna/x", home), "/Users/anna/x");
+        assert_eq!(hide_home("/Users/an/x", home), "~/x");
+        assert_eq!(hide_home("in /Users/an", home), "in ~");
+        assert_eq!(hide_home("(/Users/an)", home), "(~)");
+    }
+
+    #[test]
+    fn hide_home_without_a_usable_home_changes_nothing() {
+        for home in [None, Some(""), Some("/")] {
+            assert_eq!(hide_home("at /Users/u/x and /", home), "at /Users/u/x and /");
+        }
+    }
+
+    #[test]
+    fn minutes_is_singular_for_one() {
+        use ictl_l10n::{Lang, with_lang};
+        let en = |n| with_lang(Lang::En, || minutes(n));
+        assert_eq!((en(1), en(0), en(10)), ("1 minute".to_owned(), "0 minutes".to_owned(), "10 minutes".to_owned()));
+        let zh = |n| with_lang(Lang::Zh, || minutes(n));
+        assert_eq!((zh(1), zh(10)), ("1 分钟".to_owned(), "10 分钟".to_owned()));
     }
 
     #[test]

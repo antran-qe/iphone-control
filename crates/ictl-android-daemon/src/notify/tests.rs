@@ -73,6 +73,13 @@ fn offline_says_which_device_the_agent_uses_now() {
 }
 
 #[test]
+fn one_minute_offline_is_singular() {
+    let e = Event::DeviceOffline { minutes: 1, name: Some("Pixel".into()), now_using: None };
+    assert_eq!(words(&e, Lang::En).0, "Pixel offline for 1 minute");
+    assert_eq!(words(&e, Lang::Zh).0, "Pixel 已离线 1 分钟");
+}
+
+#[test]
 fn offline_without_another_device_waits_and_with_none_ever_says_so() {
     let waits = Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: None };
     let (_, body) = words(&waits, Lang::En);

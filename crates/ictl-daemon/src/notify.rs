@@ -126,7 +126,10 @@ impl Event {
         let (name, kind) = (&t.name, t.kind);
         match self {
             Self::WifiIdentity(udid) => (ictl_l10n::tr!("Wi-Fi 连接已停用", "Wi-Fi connection blocked").into(), format!("{udid}: {}", crate::wifi::identity_message())),
-            Self::WifiOffline { minutes } => (ictl_l10n::trf!("{name} Wi-Fi 离线", "{name} offline on Wi-Fi"), ictl_l10n::trf!("已离线 {minutes} 分钟。可能锁屏休眠了，请唤醒或插线。", "Unreachable for {minutes} minutes. Wake the phone or reconnect USB.")),
+            Self::WifiOffline { minutes } => {
+                let m = ictl_notify::minutes(*minutes);
+                (ictl_l10n::trf!("{name} Wi-Fi 离线", "{name} offline on Wi-Fi"), ictl_l10n::trf!("已离线 {m}。可能锁屏休眠了，请唤醒或插线。", "Unreachable for {m}. Wake the phone or reconnect USB."))
+            }
             Self::ResignFailed(why) => (
                 ictl_l10n::trf!("{name} WDA 重签失败", "{name}: re-signing WDA failed"),
                 ictl_l10n::trf!("{why}\n描述文件过期后 WDA 将无法启动(截图/点击的 HID 路线不受影响)。\n排查: iphone-control doctor", "{why}\nOnce the provisioning profile expires WDA can't start (the HID path for screenshots/taps is not affected).\nTroubleshoot: iphone-control doctor"),
@@ -145,10 +148,16 @@ impl Event {
                 ictl_l10n::tr!("整串密码输完手机仍锁着(可能密码配置不对),或输入途中出错、无法确认密码是否已提交。为免累计输错,自动解锁已停用。\n请人工解锁手机、核对密码(iphone-control passcode set),再运行 iphone-control unlock-reset。", "The phone stayed locked after entering the whole passcode (the configured passcode may be wrong), or an error happened while entering it so it's unclear whether it was submitted. Auto-unlock is now disabled so wrong attempts don't pile up.\nUnlock the phone by hand, check the passcode (iphone-control passcode set), then run iphone-control unlock-reset.").into(),
             ),
             Self::DeviceOffline { minutes } => (
-                ictl_l10n::trf!("{name} 已离线 {minutes} 分钟", "{name} offline for {minutes} minutes"),
+                {
+                    let m = ictl_notify::minutes(*minutes);
+                    ictl_l10n::trf!("{name} 已离线 {m}", "{name} offline for {m}")
+                },
                 ictl_l10n::tr!("连不上手机:检查 USB 线、手机是否没电关机。重新连上后会自动恢复。", "Can't reach the phone: check the USB cable and whether the phone ran out of battery. It recovers automatically once reconnected.").into(),
             ),
-            Self::DeviceOnline { minutes } => (ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"), ictl_l10n::trf!("离线约 {minutes} 分钟,正在自动恢复。", "Offline for about {minutes} minutes, recovering automatically.")),
+            Self::DeviceOnline { minutes } => {
+                let m = ictl_notify::minutes(*minutes);
+                (ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"), ictl_l10n::trf!("离线约 {m},正在自动恢复。", "Offline for about {m}, recovering automatically."))
+            }
             Self::CertificateChanged { revoked: true } => (
                 ictl_l10n::tr!("签名证书换了,旧证书已被吊销", "Signing certificate replaced, an old one was revoked").into(),
                 ictl_l10n::tr!("这次签名新建了证书;免费 Apple ID 最多两张,满了就吊销了一张旧的。用旧证书签的 WDA(可能在别的设备,或用同一个 Apple ID 的其他机器、其他侧载工具上)起不来了:这里控制的设备切过去时会自动重签,也可以运行 iphone-control sign。", "This signing created a new certificate; a free Apple ID holds at most two, so an old one was revoked. WDA signed with it (maybe on other devices, or on other machines or sideloading tools using the same Apple ID) won't start any more: devices controlled here are re-signed automatically when you switch to them, or run iphone-control sign.").into(),
@@ -345,6 +354,13 @@ mod tests {
         let (title, _) =
             ictl_l10n::with_lang(ictl_l10n::Lang::En, || Event::DeviceOffline { minutes: 3 }.title_body(&ipad));
         assert_eq!(title, "客厅的iPad offline for 3 minutes");
+    }
+
+    #[test]
+    fn one_minute_offline_is_singular() {
+        let t = Target::sample();
+        let title = ictl_l10n::with_lang(ictl_l10n::Lang::En, || Event::DeviceOffline { minutes: 1 }.title_body(&t).0);
+        assert_eq!(title, "iPhone offline for 1 minute");
     }
 
     #[test]

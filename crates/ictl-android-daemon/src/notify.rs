@@ -123,7 +123,10 @@ impl Event {
     pub(crate) fn title_body(&self, device: &str) -> (String, String) {
         match self {
             Self::DeviceOffline { minutes, name: Some(name), now_using } => (
-                ictl_l10n::trf!("{name} 已离线 {minutes} 分钟", "{name} offline for {minutes} minutes"),
+                {
+                    let m = ictl_notify::minutes(*minutes);
+                    ictl_l10n::trf!("{name} 已离线 {m}", "{name} offline for {m}")
+                },
                 match now_using {
                     Some(other) => ictl_l10n::trf!(
                         "连不上这台手机：检查 USB 线或无线调试，以及手机是否没电关机。agent 现在控制的是另一台设备：{other}。",
@@ -137,7 +140,10 @@ impl Event {
                 },
             ),
             Self::DeviceOffline { minutes, name: None, .. } => (
-                ictl_l10n::trf!("{minutes} 分钟没有安卓设备", "No Android device for {minutes} minutes"),
+                {
+                    let m = ictl_notify::minutes(*minutes);
+                    ictl_l10n::trf!("{m}没有安卓设备", "No Android device for {m}")
+                },
                 ictl_l10n::tr!(
                     "守护进程启动以来没有找到安卓设备：检查 USB 线、手机是否打开了 USB 调试，再用 iphone-control devices 看看。",
                     "No Android device has been found since the daemon started: check the USB cable and that USB debugging is on, then see iphone-control devices."
@@ -153,26 +159,32 @@ impl Event {
                     })
                     .unwrap_or_default();
                 (
-                    ictl_l10n::trf!("{minutes} 分钟没有控制安卓设备", "No Android device controlled for {minutes} minutes"),
+                    {
+                        let m = ictl_notify::minutes(*minutes);
+                        ictl_l10n::trf!("{m}没有控制安卓设备", "No Android device controlled for {m}")
+                    },
                     ictl_l10n::trf!(
                         "找到了安卓设备，但守护进程启动以来没有控制其中任何一台。{state}\n用 iphone-control status 看原因，用 iphone-control select 选一台。",
                         "Android devices were found, but the daemon hasn't controlled any of them since it started.{state}\nSee why with iphone-control status; choose one with iphone-control select."
                     ),
                 )
             }
-            Self::DeviceOnline { minutes, name, still_using } => (
-                ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"),
-                match still_using {
-                    Some(other) => ictl_l10n::trf!(
-                        "离线约 {minutes} 分钟。守护进程继续控制 {other}，不会自动切回；要换回这台，运行 iphone-control select。",
-                        "Offline for about {minutes} minutes. The daemon keeps controlling {other} and doesn't switch back by itself; to switch back, run iphone-control select."
-                    ),
-                    None => ictl_l10n::trf!(
-                        "离线约 {minutes} 分钟，正在自动恢复。",
-                        "Offline for about {minutes} minutes, recovering automatically."
-                    ),
-                },
-            ),
+            Self::DeviceOnline { minutes, name, still_using } => {
+                let m = ictl_notify::minutes(*minutes);
+                (
+                    ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"),
+                    match still_using {
+                        Some(other) => ictl_l10n::trf!(
+                            "离线约 {m}。守护进程继续控制 {other}，不会自动切回；要换回这台，运行 iphone-control select。",
+                            "Offline for about {m}. The daemon keeps controlling {other} and doesn't switch back by itself; to switch back, run iphone-control select."
+                        ),
+                        None => ictl_l10n::trf!(
+                            "离线约 {m}，正在自动恢复。",
+                            "Offline for about {m}, recovering automatically."
+                        ),
+                    },
+                )
+            }
             Self::UnlockDisabled => (
                 ictl_l10n::trf!("{device} 自动解锁失败，已停用", "{device}: auto-unlock failed and was disabled"),
                 ictl_l10n::tr!(
