@@ -1017,6 +1017,39 @@ async fn plugging_a_phone_that_lost_tcpip_reenables_it() {
     adb.finish().await;
 }
 
+/// Wi-Fi turned back on when plugged in, the agent up on it, then requests back to back keep rounds 30 s apart, the
+/// cable in all along: when Wi-Fi drops, the agent restarts on the cable at once, Wi-Fi isn't turned back on again
+#[tokio::test]
+async fn wifi_lost_with_the_cable_in_after_rounds_far_apart_restarts_on_usb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let adb = FakeAdb::start(vec![]).await;
+    let (d, targets) = lost_tcpip(tmp.path(), &adb).await;
+    adb.on_connect(WIFI, Ok(phone_on_wifi(PHONE, WIFI, 2)));
+    adb.set(vec![plugged_in(1, ON_WIFI)]);
+    round_settled(&d).await;
+    round(&d).await;
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2)], "the agent started on Wi-Fi");
+    agent_up(&d).await;
+    round(&d).await;
+    assert_eq!(d.snapshot().state, DeviceState::Ready);
+    for _ in 0..3 {
+        d.inner.lock().await.keeper.later(Duration::from_secs(30));
+        round_settled(&d).await;
+    }
+    assert_eq!(adb.services(), ["tcpip:5555"]);
+
+    // Wi-Fi drops (the agent's shell ends), the cable still in
+    adb.on_connect(WIFI, Err(format!("failed to connect to '{WIFI}': Connection refused")));
+    adb.set(vec![plugged_in(1, ON_WIFI)]);
+    d.inner.lock().await.keeper.later(Duration::from_secs(30));
+    round(&d).await;
+    assert!(!d.inner.lock().await.keeper.reenabling_for(&id(PHONE)), "Wi-Fi not turned back on");
+    assert_eq!(*targets.lock().unwrap(), [on(WIFI, 2), on(PHONE, 1)], "started again on the cable at once");
+    settled(&d).await;
+    assert_eq!(adb.services(), ["tcpip:5555"], "no `tcpip:` again");
+    adb.finish().await;
+}
+
 #[tokio::test]
 async fn reenable_updates_a_changed_address() {
     let tmp = tempfile::tempdir().unwrap();

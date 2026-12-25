@@ -68,12 +68,13 @@ impl Watch {
     }
 }
 
-/// One plug-in of a remembered phone: from when it is seen on the cable until it has been off it longer than
-/// [`RESTART_WINDOW`] (the restarts of adbd the daemon causes stay inside it)
-#[derive(Debug)]
+/// One plug-in of a remembered phone: from when it is seen on the cable until it has been seen off it longer than
+/// [`RESTART_WINDOW`] (the restarts of adbd the daemon causes stay inside it). Rounds far apart on the cable don't end
+/// it: none runs while requests hold the device back to back
+#[derive(Debug, Default)]
 struct Plug {
-    /// When the cable was last seen
-    last_on_usb: Instant,
+    /// When a round first saw the phone off the cable, since it was last on it; `None`: on it
+    off_usb_since: Option<Instant>,
     /// Wi-Fi was turned back on, or tried, in this plug-in: once only (a phone that doesn't take it isn't restarted
     /// again and again), but for [`Self::off_wifi_retry`]
     reenable_tried: bool,
@@ -81,12 +82,6 @@ struct Plug {
     agent_started: bool,
     /// Found off Wi-Fi: looked at again from then on, while no task is open
     off_wifi_retry: Option<Instant>,
-}
-
-impl Plug {
-    fn new(now: Instant) -> Self {
-        Self { last_on_usb: now, reenable_tried: false, agent_started: false, off_wifi_retry: None }
-    }
 }
 
 /// A re-enable under way: the phone, and what it gives (the address)
@@ -243,8 +238,10 @@ impl Keeper {
         });
     }
 
-    /// The plug-ins at `now`: each remembered phone `found` on its cable is in the plug-in it was in when it was last
-    /// seen there at most [`RESTART_WINDOW`] ago, else in a new one. The device controlled is noted (`controlled`)
+    /// The plug-ins at `now`: a remembered phone `found` on its cable stays in its plug-in unless it was seen off the
+    /// cable more than [`RESTART_WINDOW`] before `now` (and not on it since): then, or without one, it starts a new
+    /// one. However long since the last round, a phone seen on the cable each time stays in its plug-in. The device
+    /// controlled is noted (`controlled`)
     pub(crate) fn plugged(
         &mut self,
         now: Instant,
@@ -257,13 +254,15 @@ impl Keeper {
         for record in records {
             let Some(id) = DeviceId::parse(&record.id) else { continue };
             if !on_usb(found, &id) {
+                if let Some(plug) = self.plugs.get_mut(&record.id) {
+                    plug.off_usb_since.get_or_insert(now);
+                }
                 continue;
             }
-            let plug = self.plugs.entry(record.id.clone()).or_insert_with(|| Plug::new(now));
-            if now.saturating_duration_since(plug.last_on_usb) > RESTART_WINDOW {
-                *plug = Plug::new(now);
+            let plug = self.plugs.entry(record.id.clone()).or_default();
+            if plug.off_usb_since.take().is_some_and(|since| now.saturating_duration_since(since) > RESTART_WINDOW) {
+                *plug = Plug::default();
             }
-            plug.last_on_usb = now;
         }
     }
 
@@ -378,6 +377,14 @@ impl Keeper {
         }
         for plug in self.plugs.values_mut() {
             plug.off_wifi_retry = plug.off_wifi_retry.map(|_| Instant::now());
+        }
+    }
+
+    /// For tests: `by` passed with no round, as when requests hold the device back to back
+    #[cfg(test)]
+    pub(crate) fn later(&mut self, by: Duration) {
+        for plug in self.plugs.values_mut() {
+            plug.off_usb_since = plug.off_usb_since.map(|since| since - by);
         }
     }
 
@@ -679,6 +686,7 @@ mod tests {
             assert!(k.due(at, &records, &on_cable(PHONE), &all).is_empty(), "round {n}");
         }
         // unplugged, a new plug-in later, not controlled: still not
+        k.plugged(t0 + s(1980), &records, &Found::default(), None);
         k.plugged(t0 + s(2000), &records, &on_cable(PHONE), None);
         assert!(k.due(t0 + s(2000), &records, &on_cable(PHONE), &all).is_empty());
         assert!(k.due(t0 + s(2100), &records, &Found::default(), &all).is_empty());
@@ -731,12 +739,63 @@ mod tests {
         k.plugged(t0 + s(8), &records, &on_cable(PHONE), Some(&phone));
         assert!(!k.should_reenable(t0 + s(8), &phone, false, false), "the same plug-in");
         // unplugged longer than the restart window, then plugged in: a new one
+        k.plugged(t0 + s(12), &records, &Found::default(), Some(&phone));
         k.plugged(t0 + s(30), &records, &on_cable(PHONE), Some(&phone));
         assert!(k.should_reenable(t0 + s(30), &phone, false, false));
         // its address listed, or not remembered (no plug-in): no
         assert!(!k.should_reenable(t0 + s(30), &phone, true, false));
         assert!(!Keeper::default().should_reenable(t0, &phone, false, false));
         assert!(!k.should_reenable(t0, &id(OTHER), false, false));
+    }
+
+    /// Requests hold the device back to back and no round runs for 40 s, the cable in all along: the same plug-in
+    #[test]
+    fn a_long_gap_between_rounds_on_the_cable_is_the_same_plug_session() {
+        let t0 = Instant::now();
+        let records = [record(PHONE, WIFI)];
+        let mut k = plugged_in(t0);
+        let phone = id(PHONE);
+        assert!(k.should_reenable(t0, &phone, false, false));
+        k.tried_reenable(&phone);
+        let later = t0 + Duration::from_secs(40);
+        k.plugged(later, &records, &on_cable(PHONE), Some(&phone));
+        assert!(!k.should_reenable(later, &phone, false, false), "tried in this plug-in already");
+        assert!(!k.awaits_reenable(&phone, &on_cable(PHONE)));
+    }
+
+    #[test]
+    fn off_the_cable_up_to_the_restart_window_is_the_same_plug_session() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let records = [record(PHONE, WIFI)];
+        let mut k = plugged_in(t0);
+        let phone = id(PHONE);
+        k.tried_reenable(&phone);
+        k.plugged(t0 + s(10), &records, &Found::default(), Some(&phone));
+        k.plugged(t0 + s(20), &records, &on_cable(PHONE), Some(&phone));
+        assert!(!k.should_reenable(t0 + s(20), &phone, false, false), "10 s off: the same plug-in");
+        assert!(!k.awaits_reenable(&phone, &on_cable(PHONE)));
+        // seen off again later: counted from then, not from the first time
+        k.plugged(t0 + s(50), &records, &Found::default(), Some(&phone));
+        k.plugged(t0 + s(60), &records, &on_cable(PHONE), Some(&phone));
+        assert!(!k.should_reenable(t0 + s(60), &phone, false, false), "10 s off again: the same plug-in");
+    }
+
+    #[test]
+    fn off_the_cable_past_the_restart_window_is_a_new_plug_session() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let records = [record(PHONE, WIFI)];
+        let mut k = plugged_in(t0);
+        let phone = id(PHONE);
+        k.tried_reenable(&phone);
+        k.agent_ran(&phone);
+        k.plugged(t0 + s(10), &records, &Found::default(), Some(&phone));
+        // still off: counted from the first round that saw it off
+        k.plugged(t0 + s(25), &records, &Found::default(), Some(&phone));
+        k.plugged(t0 + s(30), &records, &on_cable(PHONE), Some(&phone));
+        assert!(k.should_reenable(t0 + s(30), &phone, false, false), "20 s off: a re-enable is due again");
+        assert!(k.awaits_reenable(&phone, &on_cable(PHONE)));
     }
 
     #[test]
