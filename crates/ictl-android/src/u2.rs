@@ -9,7 +9,7 @@
 //! second one would be a double tap. [`U2Error::delivery`] tells the caller what it may assume.
 //!
 //! A read (`/status`, the tree, a screenshot, an element's attributes, the device info) goes to
-//! the read target when one is set ([`U2Client::set_read_target`]: USB while the agent runs over
+//! the read target when one is set (but the health check's `/status`, [`U2Client::status_on_agent`]) ([`U2Client::set_read_target`]: USB while the agent runs over
 //! Wi-Fi). A read whose stream failed there is asked once more of the agent's own target; a read
 //! changes nothing on the device, so asking twice is safe. A read the agent itself refused is not
 //! asked again.
@@ -122,12 +122,14 @@ impl U2Client {
     /// Whether the agent says it is ready. A ready agent may still fail to read the UI: this is
     /// not a liveness check on its own.
     pub async fn status(&self) -> Result<bool, U2Error> {
-        let (status, answer) = self.read_call("GET", "/status", None, self.timeouts.status).await?;
-        match &answer["value"]["ready"] {
-            Value::Bool(ready) => Ok(*ready),
-            Value::String(ready) => Ok(ready == "true"),
-            _ => Err(unexpected(status, "no `ready` in /status", &answer)),
-        }
+        ready(self.read_call("GET", "/status", None, self.timeouts.status).await?)
+    }
+
+    /// [`U2Client::status`] asked of the agent's own target, whatever the read target: what a
+    /// health check needs, since inputs go there. A link to the agent that stopped carrying
+    /// anything isn't hidden by reads that go elsewhere. Not retried.
+    pub async fn status_on_agent(&self) -> Result<bool, U2Error> {
+        ready(success(self.exchange(&self.target, "GET", "/status", None, self.timeouts.status).await?)?)
     }
 
     /// Open a session, keep its id for the calls that follow, and apply the session settings
@@ -452,6 +454,15 @@ pub async fn open_mjpeg(adb: &Adb, target: &AdbTarget) -> Result<AdbStream, AdbE
     stream.write_all(MJPEG_GET).await?;
     stream.flush().await?;
     Ok(stream)
+}
+
+/// What `/status` says of `ready`.
+fn ready((status, answer): (u16, Value)) -> Result<bool, U2Error> {
+    match &answer["value"]["ready"] {
+        Value::Bool(ready) => Ok(*ready),
+        Value::String(ready) => Ok(ready == "true"),
+        _ => Err(unexpected(status, "no `ready` in /status", &answer)),
+    }
 }
 
 /// The answer when its status is a success; any other is [`U2Error::Agent`].

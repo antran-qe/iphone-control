@@ -713,6 +713,33 @@ async fn a_read_refused_by_the_agent_is_not_retried() {
     fake.finish().await;
 }
 
+/// The health check asks `/status` of the agent's own connection (where inputs go), the tree over
+/// the read target: a dead Wi-Fi link isn't called working because USB reads still answer.
+#[tokio::test]
+async fn the_health_check_asks_status_of_the_agent_target() {
+    let fake = FakeU2::routed(|_, seen| match seen.path.as_str() {
+        "/status" => Answer::Json(200, STATUS.into()),
+        _ => Answer::Json(200, SOURCE.into()),
+    })
+    .await;
+    assert!(crate::agent::alive(&reading_over_usb(&fake)).await);
+    assert_eq!(fake.routes(), [AGENT_ROUTE, USB_ROUTE]);
+    let paths: Vec<_> = fake.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, ["/status".to_owned(), format!("/session/{SESSION_ID}/source")]);
+    fake.finish().await;
+
+    // the agent's connection doesn't answer: not alive, however USB does
+    let fake = FakeU2::routed(|route, seen| match (route, seen.path.as_str()) {
+        (AGENT_ROUTE, _) => Answer::Cut,
+        (_, "/status") => Answer::Json(200, STATUS.into()),
+        _ => Answer::Json(200, SOURCE.into()),
+    })
+    .await;
+    assert!(!crate::agent::alive(&reading_over_usb(&fake)).await);
+    assert_eq!(fake.routes(), [AGENT_ROUTE], "not retried, not asked over USB");
+    fake.finish().await;
+}
+
 #[tokio::test]
 async fn inputs_always_go_to_the_agent_target() {
     let fake = FakeU2::routed(|_, _| ok_null()).await;
