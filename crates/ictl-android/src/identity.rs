@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn ids_round_trip_through_text() {
-        for id in [DeviceId::Real("0A1B2C3D4E5F".into()), DeviceId::Emulator("Pixel_9a-automation".into())] {
+        for id in [DeviceId::Real("0A1B2C3D4E5F".into()), DeviceId::Emulator("ictl-ci".into())] {
             assert_eq!(DeviceId::parse(&id.to_string()), Some(id));
         }
         assert_eq!(DeviceId::parse(""), None);

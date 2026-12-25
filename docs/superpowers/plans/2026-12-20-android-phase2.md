@@ -94,7 +94,7 @@
   - `shell_v2_splits_streams_and_exit_code`: gói stdout `"a\n"`, stderr `"b"`, exit 3. Kỳ vọng `stdout == b"a\n"`, `stderr == b"b"`, `code == 3`.
   - `shell_times_out`: server không gửi exit. `timeout = 100ms` (dùng `tokio::time::pause`); lỗi là `Io` với kind `TimedOut`.
   - `exec_reads_binary_to_eof`: 3 byte `0x89 0x50 0x4e` rồi đóng stream.
-  - `getprops_parses_brackets`: fixture `getprop.txt` lấy từ emulator thật (Step 2), có `[ro.boot.qemu.avd_name]: [Pixel_9a-automation]`.
+  - `getprops_parses_brackets`: fixture `getprop.txt` lấy từ emulator thật (Step 2), có `[ro.boot.qemu.avd_name]: [ictl-ci]`.
 - [ ] **Step 2: Lấy fixture** `crates/ictl-android/tests/fixtures/adb/getprop-emulator.txt` bằng `adb -s emulator-5554 shell getprop`. Xóa các dòng có `wifi`, `ssid`, `account`, hay giá trị trông giống email.
 - [ ] **Step 3: Cài**, chạy test và các lệnh bắt buộc. Kỳ vọng PASS.
 - [ ] **Step 4: Commit** `feat(android): shell v2, exec and getprop over the adb server`.
