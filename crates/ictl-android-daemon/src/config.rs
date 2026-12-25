@@ -192,6 +192,11 @@ impl Config {
         self.root.join("android-devices")
     }
 
+    /// The phones Wi-Fi control is turned on for, one record each, shared by every instance
+    pub fn wifi_dir(&self) -> PathBuf {
+        self.devices_dir().join("wifi")
+    }
+
     /// This instance's logs
     pub fn logs_dir(&self) -> PathBuf {
         self.data_dir.join("logs")

@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use ictl_android::adb::{Adb, AdbError, Endpoint, EndpointState};
 use ictl_android::identity::{self, Device, DeviceId};
+use ictl_android::wifi::is_network_serial;
 use ictl_protocol::{DeviceInfo, Link, ListedDevice};
+
+use crate::wifi::records::WifiRecord;
 
 /// The longest one adb request may take here (the device list, one device's properties, starting to watch)
 pub const ADB_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,6 +80,9 @@ pub struct Found {
     pub unusable: Vec<Endpoint>,
     /// What could not be told apart or read ([`identity::group`])
     pub warnings: Vec<String>,
+    /// The network connections [`admit_network`] dropped, by serial, for `devices` to mention. Never in `warnings`
+    /// or a state's reason, so no alert carries an address
+    pub ignored_wifi: Vec<String>,
 }
 
 impl Found {
@@ -143,7 +149,7 @@ pub(crate) async fn discover_within(adb: &Adb, cache: &mut PropsCache, limit: Du
     *cache = fresh;
     let (devices, warnings) = identity::group(usable);
     props.retain(|id, _| devices.iter().any(|d| &d.id == id));
-    Ok(Found { devices, props, unusable, warnings })
+    Ok(Found { devices, props, unusable, warnings, ignored_wifi: Vec::new() })
 }
 
 fn prop(props: &BTreeMap<String, String>, key: &str) -> String {
@@ -204,6 +210,53 @@ pub fn wire_links(device: &Device) -> Vec<Link> {
             _ => None,
         })
         .collect()
+}
+
+/// Keep of what adb lists on the network only what was turned on here: a phone's `ip:port` endpoint counts when a
+/// record names that phone and that address (a phone left in `tcpip` mode, or connected by hand, doesn't). Paired
+/// wireless debugging services (`_adb-tls-`) are the user's own doing and stay. A phone left with no endpoint is
+/// gone; emulators are never touched. What is dropped is in [`Found::ignored_wifi`]
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into the supervision round by the next task"))]
+pub(crate) fn admit_network(found: &mut Found, records: &[WifiRecord]) {
+    let mut ignored = Vec::new();
+    for device in &mut found.devices {
+        let DeviceId::Real(_) = device.id else { continue };
+        let id = device.id.to_string();
+        device.endpoints.retain(|e| {
+            let admitted = !is_network_serial(&e.serial) || records.iter().any(|r| r.id == id && r.address == e.serial);
+            if !admitted {
+                ignored.push(e.serial.clone());
+            }
+            admitted
+        });
+    }
+    let gone: Vec<DeviceId> = found.devices.iter().filter(|d| d.endpoints.is_empty()).map(|d| d.id.clone()).collect();
+    found.devices.retain(|d| !d.endpoints.is_empty());
+    for id in gone {
+        found.props.remove(&id);
+    }
+    found.ignored_wifi.extend(ignored);
+}
+
+/// The endpoint the agent runs on: `keep` (serial and adb's transport id) while that connection is still listed, so
+/// it isn't moved for nothing; else the Wi-Fi one `wifi` names; else the first, a cable
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into the supervision round by the next task"))]
+pub(crate) fn agent_endpoint<'a>(
+    device: &'a Device,
+    wifi: Option<&WifiRecord>,
+    keep: Option<(&str, Option<u64>)>,
+) -> &'a Endpoint {
+    keep.and_then(|(serial, transport)| {
+        device.endpoints.iter().find(|e| e.serial == serial && (transport.is_none() || e.transport_id == transport))
+    })
+    .or_else(|| wifi.and_then(|w| device.endpoints.iter().find(|e| e.serial == w.address)))
+    .unwrap_or(&device.endpoints[0])
+}
+
+/// Where reads go: the cable, when there is one
+#[cfg_attr(not(test), allow(dead_code, reason = "wired into the supervision round by the next task"))]
+pub(crate) fn read_endpoint(device: &Device) -> Option<&Endpoint> {
+    device.endpoints.iter().find(|e| e.usb)
 }
 
 /// The device as `ListDevices` lists it
@@ -399,6 +452,113 @@ mod tests {
         assert_eq!(links(&paired), ["wifi"]);
         // a serial that isn't a network address is a cable, whatever adb printed
         assert_eq!(links(&real("0A1B2C3D4E5F", &[("0A1B2C3D4E5F", false)])), ["usb"]);
+    }
+
+    fn found_of(devices: Vec<Device>) -> Found {
+        let props = devices.iter().map(|d| (d.id.clone(), BTreeMap::new())).collect();
+        Found { devices, props, ..Found::default() }
+    }
+
+    fn record(address: &str) -> WifiRecord {
+        WifiRecord { id: "0A1B2C3D4E5F".into(), address: address.into(), enabled_at: 1_800_000_000 }
+    }
+
+    fn serials(device: &Device) -> Vec<&str> {
+        device.endpoints.iter().map(|e| e.serial.as_str()).collect()
+    }
+
+    const USB: (&str, bool) = ("0A1B2C3D4E5F", true);
+    const WIFI: (&str, bool) = ("192.0.2.10:5555", false);
+
+    #[test]
+    fn network_endpoint_without_a_record_is_ignored() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        admit_network(&mut found, &[]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F"]);
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+        assert!(found.warnings.is_empty());
+    }
+
+    #[test]
+    fn network_endpoint_with_its_record_counts() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F", "192.0.2.10:5555"]);
+        assert!(found.ignored_wifi.is_empty());
+    }
+
+    #[test]
+    fn a_record_for_another_address_does_not_admit_this_one() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        admit_network(&mut found, &[record("192.0.2.11:5555")]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F"]);
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+    }
+
+    #[test]
+    fn a_record_of_another_phone_does_not_admit_this_one() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[USB, WIFI])]);
+        let other = WifiRecord { id: "FFFFFFFFFFFF".into(), ..record("192.0.2.10:5555") };
+        admit_network(&mut found, &[other]);
+        assert_eq!(serials(&found.devices[0]), ["0A1B2C3D4E5F"]);
+    }
+
+    #[test]
+    fn a_phone_only_on_unadmitted_wifi_disappears() {
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[WIFI]), emulator("Pixel_9a", "emulator-5554")]);
+        admit_network(&mut found, &[]);
+        assert_eq!(found.devices.iter().map(|d| d.id.to_string()).collect::<Vec<_>>(), ["emulator:Pixel_9a"]);
+        assert!(!found.props.contains_key(&id("0A1B2C3D4E5F")));
+        assert!(found.props.contains_key(&id("emulator:Pixel_9a")));
+        assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+    }
+
+    #[test]
+    fn paired_tls_endpoints_stay_without_a_record() {
+        let tls = "adb-0A1B2C3D4E5F-abc._adb-tls-connect._tcp";
+        let mut found = found_of(vec![real("0A1B2C3D4E5F", &[(tls, false)])]);
+        admit_network(&mut found, &[]);
+        assert_eq!(serials(&found.devices[0]), [tls]);
+        assert!(found.ignored_wifi.is_empty());
+    }
+
+    #[test]
+    fn agent_endpoint_keeps_the_one_it_runs_on() {
+        let phone = real("0A1B2C3D4E5F", &[USB, WIFI]);
+        let wifi = record("192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, Some(&wifi), Some(("0A1B2C3D4E5F", None))).serial, "0A1B2C3D4E5F");
+    }
+
+    #[test]
+    fn agent_endpoint_prefers_wifi_when_turned_on() {
+        let phone = real("0A1B2C3D4E5F", &[USB, WIFI]);
+        let wifi = record("192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, Some(&wifi), None).serial, "192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, None, None).serial, "0A1B2C3D4E5F");
+        // turned on for an address that isn't listed: the cable
+        assert_eq!(agent_endpoint(&phone, Some(&record("192.0.2.11:5555")), None).serial, "0A1B2C3D4E5F");
+    }
+
+    #[test]
+    fn agent_endpoint_falls_back_when_the_kept_one_is_gone() {
+        let phone = real("0A1B2C3D4E5F", &[USB]);
+        let wifi = record("192.0.2.10:5555");
+        assert_eq!(agent_endpoint(&phone, Some(&wifi), Some(("192.0.2.10:5555", None))).serial, "0A1B2C3D4E5F");
+    }
+
+    #[test]
+    fn agent_endpoint_does_not_keep_a_reconnected_transport() {
+        let mut phone = real("0A1B2C3D4E5F", &[USB, WIFI]);
+        phone.endpoints[1].transport_id = Some(4);
+        // the Wi-Fi connection it ran on (transport 3) is a new one now: not "the one it runs on"
+        assert_eq!(agent_endpoint(&phone, None, Some(("192.0.2.10:5555", Some(3)))).serial, "0A1B2C3D4E5F");
+        assert_eq!(agent_endpoint(&phone, None, Some(("192.0.2.10:5555", Some(4)))).serial, "192.0.2.10:5555");
+    }
+
+    #[test]
+    fn read_endpoint_is_the_cable() {
+        assert_eq!(read_endpoint(&real("0A1B2C3D4E5F", &[WIFI, USB])).map(|e| e.serial.as_str()), Some("0A1B2C3D4E5F"));
+        assert!(read_endpoint(&real("0A1B2C3D4E5F", &[WIFI])).is_none());
     }
 
     fn emulator_endpoint(serial: &str, avd: &str, transport: u64) -> FakeEndpoint {

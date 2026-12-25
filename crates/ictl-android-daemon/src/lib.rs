@@ -25,6 +25,7 @@ pub mod state;
 pub mod supervise;
 mod tools;
 mod unlock;
+mod wifi;
 
 pub use config::Config;
 pub use core::{CallCtx, Daemon};
