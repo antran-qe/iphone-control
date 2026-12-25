@@ -20,6 +20,7 @@ use crate::apps::Installed;
 use crate::devices::{self, Found, Pick, PropsCache};
 use crate::lease::{self, Claim, Holder, Lease};
 use crate::mjpeg::MjpegRoute;
+use crate::notify::{Alerts, Sends};
 use crate::secrets::Secrets;
 use crate::select::Apart;
 use crate::state::{self, Saved};
@@ -105,6 +106,8 @@ pub(crate) struct Inner {
     pub(crate) secrets: Secrets,
     /// The packages installed ([`crate::tools::apps::installed`]); forgotten with the device
     pub(crate) apps: Installed,
+    /// The alerts found and not yet told, and what was told ([`crate::notify`])
+    pub(crate) alerts: Alerts,
 }
 
 pub struct Daemon {
@@ -138,6 +141,11 @@ pub struct Daemon {
     /// Where the control page's picture comes from now ([`Inner::mjpeg_route`]), set by [`Self::publish`]: a stream
     /// on the route before ends when it changes ([`crate::mjpeg`])
     pub(crate) mjpeg_route: watch::Sender<Option<MjpegRoute>>,
+    /// The alerts being sent ([`Self::flush_alerts`]), waited for a moment on shutdown
+    pub(crate) sends: Sends,
+    /// The words of every alert told, (title, body): what this crate's tests check
+    #[cfg(test)]
+    pub(crate) told: std::sync::Mutex<Vec<(String, String)>>,
     /// What install and uninstall reach in this crate's tests ([`crate::tools::apps::Remote`])
     #[cfg(test)]
     pub(crate) fake_remote: Arc<crate::tools::apps::FakeRemote>,
@@ -172,6 +180,7 @@ impl Daemon {
             state: DeviceState::Absent,
             pinned: cfg.device.clone().or_else(|| saved.selected.clone()),
             pinned_by_env: cfg.device.is_some(),
+            notify_configured: cfg.notify.any(),
             ..Default::default()
         };
         let secrets = Secrets::new(&cfg.root);
@@ -192,6 +201,7 @@ impl Daemon {
                 unlock: Unlock::default(),
                 secrets,
                 apps: Installed::default(),
+                alerts: Alerts::new(Instant::now()),
             }),
             snap: watch::channel(first).0,
             task_opening: AtomicUsize::new(0),
@@ -206,6 +216,9 @@ impl Daemon {
             installing: Arc::new(Mutex::new(())),
             apart: Arc::default(),
             mjpeg_route: watch::channel(None).0,
+            sends: Sends::default(),
+            #[cfg(test)]
+            told: std::sync::Mutex::default(),
             #[cfg(test)]
             fake_remote: Arc::default(),
         })
@@ -265,6 +278,7 @@ impl Daemon {
             // a task on this device (back after a while away, too) looks again; one on another ends ([`Self::publish`])
             if let Some(next) = &next {
                 self.tasks.connection_changed(&next.info.udid);
+                g.alerts.controlling(&next.id);
             }
         }
         g.current = next;
@@ -293,7 +307,9 @@ impl Daemon {
         let Ok(mut g) = self.inner.try_lock() else { return false };
         self.round(&mut g).await;
         self.supervise(&mut g).await;
+        self.watch(&mut g);
         self.publish(&g);
+        self.flush_alerts(&mut g);
         true
     }
 

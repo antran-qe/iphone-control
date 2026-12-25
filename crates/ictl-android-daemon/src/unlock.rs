@@ -16,12 +16,15 @@ use ictl_unlock::DeviceFlag;
 
 use crate::core::Inner;
 use crate::dispatch::agent_unavailable;
+use crate::notify::Event;
 use crate::secrets::Secrets;
 use crate::tools::keys::read_screen_dark;
 
 use pin::{Keyguard, PinKey, PinOutcome, PinTiming, enter_pin};
 
 mod pin;
+#[cfg(test)]
+mod tests;
 
 /// How long the phone seen unlocked counts as unlocked without asking again (the iOS daemon's `UNLOCK_CACHE_TTL`)
 pub(crate) const UNLOCK_CACHE_TTL: Duration = Duration::from_millis(1500);
@@ -233,7 +236,9 @@ fn saved(secrets: &Secrets, id: Option<&DeviceId>) -> Saved {
 }
 
 /// How the PIN's unlock ended, for the request: unlocked, it goes on as a dismiss that worked; anything else is
-/// refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] the phone isn't tried nor woken again
+/// refused before anything of the tool is sent, and for [`PASSCODE_RECHECK`] the phone isn't tried nor woken again.
+/// Auto-unlock turned off by it (a wrong PIN, or a doubt after the record was written) is an alert
+/// ([`Event::UnlockDisabled`])
 fn after_pin(g: &mut Inner, out: PinOutcome, flag: &DeviceFlag, t0: Instant) -> Result<Option<Duration>, Failure> {
     // what was read was the lock screen, which the attempt changed
     g.cache.elements = None;
@@ -242,6 +247,7 @@ fn after_pin(g: &mut Inner, out: PinOutcome, flag: &DeviceFlag, t0: Instant) -> 
         PinOutcome::Unlocked => return Ok(Some(unlocked(g, t0))),
         PinOutcome::NotTried(why) | PinOutcome::NotSubmitted(why) => why,
         PinOutcome::Wrong => {
+            g.alerts.push(Event::UnlockDisabled);
             tracing::warn!(
                 "{}",
                 ictl_l10n::log_tr!(
@@ -257,11 +263,14 @@ fn after_pin(g: &mut Inner, out: PinOutcome, flag: &DeviceFlag, t0: Instant) -> 
             .to_owned()
         }
         // the record says whether auto-unlock is off now: one written before the doubt stays
-        PinOutcome::Unsure(why) if flag.is_disabled() => ictl_l10n::trf!(
-            "{why}。这台手机的自动解锁已停用：请手动解锁，用 iphone-control passcode set 核对密码，再运行 iphone-control unlock-reset",
-            "{why}. Auto-unlock is now off for this phone: unlock it by hand, check the passcode with iphone-control \
-             passcode set, then run iphone-control unlock-reset"
-        ),
+        PinOutcome::Unsure(why) if flag.is_disabled() => {
+            g.alerts.push(Event::UnlockDisabled);
+            ictl_l10n::trf!(
+                "{why}。这台手机的自动解锁已停用：请手动解锁，用 iphone-control passcode set 核对密码，再运行 iphone-control unlock-reset",
+                "{why}. Auto-unlock is now off for this phone: unlock it by hand, check the passcode with iphone-control \
+                 passcode set, then run iphone-control unlock-reset"
+            )
+        }
         PinOutcome::Unsure(why) => {
             ictl_l10n::trf!("{why}。请手动解锁", "{why}. Unlock it by hand")
         }

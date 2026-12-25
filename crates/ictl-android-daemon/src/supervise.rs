@@ -363,6 +363,7 @@ impl Daemon {
             tracing::warn!("{}", ictl_l10n::log_trf!("{}，重新启动", "{}, starting it again", stopped_answering()));
             // gone with it: nothing is sent to an agent that doesn't answer
             g.agent.running = None;
+            g.agent_failed(&stopped_answering(), &[]);
             g.state = DeviceState::WdaStarting { last_error: Some(stopped_answering()) };
         }
         match action {
@@ -370,7 +371,12 @@ impl Daemon {
             AgentAction::Start | AgentAction::Restart => self.spawn_start(g, conn),
         }
         match health {
-            Health::Ready => g.state = DeviceState::Ready,
+            Health::Ready => {
+                g.state = DeviceState::Ready;
+                if let Some(e) = g.alerts.agent.ready() {
+                    g.alerts.push(e);
+                }
+            }
             Health::Missed => tracing::debug!("the agent's health check failed"),
             Health::NotRunning => {}
         }
@@ -387,15 +393,20 @@ impl Daemon {
             tracing::debug!("dropped the agent started on {}: the device is reached another way now", s.conn.serial);
             return false;
         }
+        // the other device's id, when another one is on the serial: an alert names neither
+        let mut others = Vec::new();
         let started = outcome.and_then(|started| {
             // the device on the serial when the surface was opened: the one controlled, or nothing is sent to it
             match identity::device_id(started.surface.device_props(), &conn.serial) {
                 Ok(id) if id == conn.id => Ok(started),
-                Ok(id) => Err(ictl_l10n::trf!(
-                    "{} 上现在是另一台设备（{id}）",
-                    "{} is another device now ({id})",
-                    conn.serial
-                )),
+                Ok(id) => {
+                    others.push(id.to_string());
+                    Err(ictl_l10n::trf!(
+                        "{} 上现在是另一台设备（{id}）",
+                        "{} is another device now ({id})",
+                        conn.serial
+                    ))
+                }
                 Err(e) => Err(e),
             }
         });
@@ -430,6 +441,7 @@ impl Daemon {
                     )
                 );
                 g.agent.machine.start_failed(ended);
+                g.agent_failed(&e, &others);
                 g.state = DeviceState::WdaStarting { last_error: Some(e) };
                 false
             }

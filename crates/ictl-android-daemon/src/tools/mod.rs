@@ -288,12 +288,12 @@ fn encode(jpeg: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod apps;
     mod gesture;
     mod keys;
     mod logs;
     mod observe;
     mod text;
-    mod unlock;
+    pub(crate) mod unlock;
 }

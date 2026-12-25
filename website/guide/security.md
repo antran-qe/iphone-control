@@ -12,7 +12,7 @@ iphone-control 本质上是一个手机遥控器：能访问它的人，就能�
 
 - **数据目录**里有开发签名私钥和 Apple ID 会话（只有用 WDA 时），开启自动解锁时还有**明文**的锁屏密码，要像密码一样保管和备份。Apple ID 密码本身不保存。配对记录不在数据目录：由系统的 `usbmuxd` 保存在 `/var/lib/lockdown`（Linux）或 `/var/db/lockdown`（macOS）。
 - **控制接口**是权限 0600 的 Unix socket，能连上它就能操控手机：主机 root 和运行守护进程的那个用户。
-- **通知密钥**在设置文件 `~/.config/iphone-control/env` 里，权限 0600。
+- **通知密钥**（Bark key、Telegram token、Slack webhook 地址）在设置文件 `~/.config/iphone-control/env` 里，权限 0600。Slack 的 webhook 地址是秘密：谁拿到它，谁就能往你的频道发消息。它不会被打印出来（`status`、`doctor`、日志和报错里都没有），控制台的 AI agent 也看不到。万一泄露，到 Slack 应用的 Incoming Webhooks 里撤销，再新建一个。
 
 ## 默认的保护
 

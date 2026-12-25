@@ -37,7 +37,7 @@ features:
     details: 随时暂停、接管或运行中发话纠偏；付款、删除、发消息前强制人工确认。
   - icon: 🔁
     title: 无人值守与自检
-    details: 拔插、Wi-Fi 断连、重启后后台自愈，内置分层自检 doctor 与 Bark / Telegram 告警。
+    details: 拔插、Wi-Fi 断连、重启后后台自愈，内置分层自检 doctor 与 Bark / Telegram / Slack 告警。
   - icon: 🖥️
     title: 可选 60 fps 控制台与远程
     details: 浏览器看原生实时画面、直接操作并派发 AI 任务，按需开启带令牌登录的 HTTPS 与 HTTP MCP。

@@ -112,7 +112,7 @@ A phone on iOS 27 or later is controlled natively, so the guide skips the Apple 
 | Waiting for the phone to get ready (iOS 27 and later) | Keep it unlocked; usually a few seconds to half a minute |
 | Waiting for WDA (iOS 26 and earlier) | On the phone: *Settings → General → VPN & Device Management* → trust your Apple ID (needs internet); if asked to *enter the iPhone passcode for "XCTest"*, enter it |
 | Auto-unlock (optional) | Enter the passcode if you want it; see [Auto-unlock](./auto-unlock) |
-| Notifications (optional) | Pick Bark or Telegram and enter the key or token; a test message is sent. See [Notifications](./notifications) |
+| Notifications (optional) | Pick Bark, Telegram or Slack and enter the key, token or webhook URL; a test message is sent. See [Notifications](./notifications) |
 | MCP registration | If Claude Code or Codex is found, press Enter to register with it |
 | Wi-Fi control (optional) | Once paired and ready over USB, the guide asks whether to enable Wi-Fi control; you can also run `iphone-control wifi on` anytime later |
 

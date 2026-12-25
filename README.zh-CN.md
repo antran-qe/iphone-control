@@ -46,7 +46,7 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 - **USB 或 Wi-Fi**：插线时运行一次 `wifi on`，拔线后几秒内同一个 MCP 会话就切到 Wi-Fi 继续。
 - **为 agent 设计**：18 个 MCP 工具。可以按文字点元素，输入的文字会读回核对，每个操作都能顺带返回稳定后的屏幕，`iphone_batch` 一次最多执行 20 步。
 - **人始终说了算**：运行中的任务可以随时暂停、接管或插话改方向。付款、删除、发消息前必须等你确认，agent 也不能批准自己的任务。
-- **无人值守**：拔插、重启、断连、USB 和 Wi-Fi 互切后都能自动恢复。可以经 Telegram 或 Bark 告警，`doctor` 逐层体检。
+- **无人值守**：拔插、重启、断连、USB 和 Wi-Fi 互切后都能自动恢复。可以经 Telegram、Bark 或 Slack 告警，`doctor` 逐层体检。
 - **横向扩展**：可以在多台设备间切换，也可以给每台设备建一个独立的命名实例，让多个 agent 同时干活。
 - **可选的控制台**：在浏览器里看实时画面，iOS 27+ 直接用手机的硬件视频，约 60 fps。可以在画面上点按，把任务交给本机的 Claude Code 或 Codex，也可以经 HTTPS 向别的机器提供 MCP。
 

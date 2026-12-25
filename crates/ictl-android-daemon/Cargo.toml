@@ -17,6 +17,7 @@ ictl-behavior.workspace = true
 ictl-fs.workspace = true
 ictl-imaging.workspace = true
 ictl-l10n.workspace = true
+ictl-notify.workspace = true
 ictl-protocol.workspace = true
 ictl-tasks.workspace = true
 ictl-types.workspace = true
@@ -35,6 +36,8 @@ uuid.workspace = true
 ictl-android = { workspace = true, features = ["fake"] }
 # solid pictures for the screenshot's tests
 ictl-imaging = { workspace = true, features = ["test-hooks"] }
+# a TLS provider for the alerts' sends, which the program installs at startup (`rustls-no-provider`)
+rustls.workspace = true
 tempfile.workspace = true
 # a paused clock for the gestures' waits against the scripted device (no sockets)
 tokio = { workspace = true, features = ["test-util"] }

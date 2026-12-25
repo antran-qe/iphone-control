@@ -200,9 +200,10 @@ impl Drop for TokenFile {
 
 /// Variables of this program's settings that the agent has no use for and shouldn't see: notification keys, the
 /// viewer's login (the agent's MCP server reads the settings file itself, so nothing it needs is lost)
-const HIDDEN_FROM_AGENT: [&str; 8] = [
+const HIDDEN_FROM_AGENT: [&str; 9] = [
     ictl_protocol::env::TG_BOT_TOKEN,
     ictl_protocol::env::BARK_KEY,
+    ictl_protocol::env::SLACK_WEBHOOK_URL,
     ictl_protocol::env::VIEWER_TOKEN,
     ictl_protocol::env::TASK_TOKEN,
     // the agent works on this machine's phone: its MCP server mustn't be sent to another viewer (with the token file

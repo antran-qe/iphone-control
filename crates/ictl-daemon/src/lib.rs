@@ -45,6 +45,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::bail;
+use ictl_notify::run_state::{AbnormalRestart, RestartAlert, RunState};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -215,7 +216,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     })?;
     daemon.log.log(ictl_l10n::log_tr!("守护进程启动", "Daemon started"));
     log_removed_env_notices(&daemon.log, &protocol::env::active_removed());
-    let run_state = Arc::new(watchdog::RunState::new(daemon.cfg.run_state_file()));
+    let run_state = Arc::new(RunState::new(daemon.cfg.run_state_file()));
     if let Some(incident) = run_state.on_startup(daemon.cfg.notify.any()) {
         report_abnormal_restart(&daemon, incident).await;
     }
@@ -338,7 +339,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     Ok(())
 }
 
-async fn report_abnormal_restart(daemon: &Daemon, incident: watchdog::AbnormalRestart) {
+async fn report_abnormal_restart(daemon: &Daemon, incident: AbnormalRestart) {
     let pid = incident.previous_pid;
     let recent = incident.recent;
     let note = match incident.suppressed_by_cooldown {
@@ -359,7 +360,8 @@ async fn report_abnormal_restart(daemon: &Daemon, incident: watchdog::AbnormalRe
         ),
     };
     daemon.log.log(&line);
-    if let Some(event) = incident.notify {
+    if let Some(RestartAlert { reason, recent, suppressed }) = incident.alert {
+        let event = notify::Event::DaemonRestarted { reason, recent, suppressed };
         let mut g = daemon.inner.lock().await;
         daemon.notify(&mut g, event);
     }
@@ -1181,37 +1183,37 @@ mod tests {
         let base = 1_000_000u64;
 
         // First start is clean and writes the live marker.
-        let rs1 = watchdog::RunState::new(state_file.clone());
+        let rs1 = RunState::new(state_file.clone());
         assert!(rs1.on_startup_at(base, 1001, true).is_none());
 
         // Daemon 1 vanishes without clean shutdown -> Daemon 2 starts and reports + notifies once.
-        let rs2 = watchdog::RunState::new(state_file.clone());
+        let rs2 = RunState::new(state_file.clone());
         let inc1 = rs2.on_startup_at(base + 10, 1002, true).expect("unexpected exit detected");
         report_abnormal_restart(&d1, inc1).await;
         assert!(d1.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         // Daemon 2 also crashes 5 s later -> Daemon 3 logs suppression and does not emit a second notification.
         let d2 = make_daemon();
-        let rs3 = watchdog::RunState::new(state_file.clone());
+        let rs3 = RunState::new(state_file.clone());
         let inc2 = rs3.on_startup_at(base + 15, 1003, true).expect("storm crash detected");
         assert_eq!(inc2.suppressed_by_cooldown, Some(1));
-        assert!(inc2.notify.is_none());
+        assert!(inc2.alert.is_none());
         report_abnormal_restart(&d2, inc2).await;
         assert!(!d2.inner.lock().await.upkeep.dedup.was_sent("daemon"));
 
         // Watchdog triggers after cooldown expires -> Daemon 4 logs watchdog cause and dispatches summary alert.
-        let after_cd = base + 10 + watchdog::ALERT_COOLDOWN.as_secs();
+        let after_cd = base + 10 + ictl_notify::run_state::ALERT_COOLDOWN.as_secs();
         assert!(rs3.mark_watchdog_exit_at(1003, 605, after_cd - 2));
         let d3 = make_daemon();
-        let rs4 = watchdog::RunState::new(state_file);
+        let rs4 = RunState::new(state_file);
         let inc3 = rs4.on_startup_at(after_cd, 1004, true).expect("watchdog exit detected");
         assert_eq!(inc3.reason, notify::RestartReason::Watchdog { silent_secs: 605 });
         assert_eq!(
-            inc3.notify,
-            Some(notify::Event::DaemonRestarted {
+            inc3.alert,
+            Some(RestartAlert {
                 reason: notify::RestartReason::Watchdog { silent_secs: 605 },
                 recent: 3,
-                suppressed: 1,
+                suppressed: 1
             })
         );
         report_abnormal_restart(&d3, inc3).await;

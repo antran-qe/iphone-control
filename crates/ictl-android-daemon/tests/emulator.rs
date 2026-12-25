@@ -161,6 +161,7 @@ fn config(dir: &Path, adb: Adb, device: String) -> Config {
         agent_apks: (PathBuf::from(var("ICTL_U2_SERVER_APK")), PathBuf::from(var("ICTL_U2_TEST_APK"))),
         agent_source: ictl_android_daemon::config::ApkSource::Env,
         offline_alert: Duration::from_secs(600),
+        notify: ictl_notify::NotifyConfig::default(),
         maintenance_dir: Some(dir.join("maintenance")),
         adb,
     }

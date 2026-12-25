@@ -279,6 +279,8 @@ impl Daemon {
             t.observed();
         }
         self.publish(g);
+        // what the request found (auto-unlock turned off): told, sent once the lock goes
+        self.flush_alerts(g);
         response
     }
 

@@ -14,6 +14,7 @@ libc.workspace = true
 ictl-fs.workspace = true
 ictl-imaging.workspace = true
 ictl-l10n.workspace = true
+ictl-notify.workspace = true
 ictl-webinspector.workspace = true
 ictl-ax.workspace = true
 ictl-ui.workspace = true

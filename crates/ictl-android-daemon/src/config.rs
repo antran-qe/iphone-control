@@ -40,6 +40,8 @@ pub struct Config {
     pub agent_source: ApkSource,
     /// How long the device may be offline before it is told (`OFFLINE_ALERT_MIN`)
     pub offline_alert: Duration,
+    /// Where the alerts go (Telegram, Bark, Slack), read from the same variables as the iOS daemon's
+    pub notify: ictl_notify::NotifyConfig,
     /// Where the maintenance lease is taken: `None` for the host's ([`maintenance::shared`]), a directory of its own
     /// for tests ([`maintenance::shared_in`])
     pub maintenance_dir: Option<PathBuf>,
@@ -174,6 +176,7 @@ impl Config {
             agent_apks,
             agent_source,
             offline_alert: offline_alert(env::get(env::OFFLINE_ALERT_MIN)),
+            notify: ictl_notify::NotifyConfig::from_env(env::get),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::default(),
         })
@@ -197,6 +200,12 @@ impl Config {
     /// This instance's saved state (the selected device)
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("android-state.json")
+    }
+
+    /// Whether the last run ended cleanly, and the abnormal restarts lately ([`ictl_notify::run_state::RunState`]):
+    /// a name of its own, as the iOS daemon may keep its `run-state.json` in the same directory
+    pub fn run_state_file(&self) -> PathBuf {
+        self.data_dir.join("android-run-state.json")
     }
 
     /// Written by an update while it prepares (the iOS daemon's `Config::update_intent`): no new task is opened
@@ -392,9 +401,9 @@ mod tests {
         assert_eq!(source, ApkSource::Missing);
     }
 
-    #[test]
-    fn devices_and_state_beside_the_ios_ones() {
-        let cfg = Config {
+    /// The instance `a` of the data root `/r`
+    fn instance_a() -> Config {
+        Config {
             data_dir: "/r/instances/a".into(),
             root: "/r".into(),
             instance: Some("a".into()),
@@ -406,12 +415,26 @@ mod tests {
             agent_apks: data_agent_apks(Path::new("/r")),
             agent_source: ApkSource::DataDir,
             offline_alert: Duration::ZERO,
+            notify: ictl_notify::NotifyConfig::default(),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::new(([127, 0, 0, 1], 9).into()),
-        };
+        }
+    }
+
+    #[test]
+    fn devices_and_state_beside_the_ios_ones() {
+        let cfg = instance_a();
         assert_eq!(cfg.devices_dir(), Path::new("/r/android-devices"));
         assert_eq!(cfg.state_file(), Path::new("/r/instances/a/android-state.json"));
         assert_eq!(cfg.instance_name(), "a");
+    }
+
+    /// Not the iOS daemon's: both may run for the same data directory, and each tells its own restarts
+    #[test]
+    fn android_run_state_is_its_own_file() {
+        let cfg = instance_a();
+        assert_eq!(cfg.run_state_file(), Path::new("/r/instances/a/android-run-state.json"));
+        assert_ne!(cfg.run_state_file(), cfg.data_dir.join("run-state.json"));
     }
 
     #[test]
@@ -431,6 +454,7 @@ mod tests {
             agent_apks: data_agent_apks(&root),
             agent_source: ApkSource::DataDir,
             offline_alert: Duration::ZERO,
+            notify: ictl_notify::NotifyConfig::default(),
             maintenance_dir: None,
             adb: ictl_android::adb::Adb::new(([127, 0, 0, 1], 9).into()),
         };

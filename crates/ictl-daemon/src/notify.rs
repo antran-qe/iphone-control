@@ -1,18 +1,13 @@
-//! 通知：Bark、Telegram。同一事件去重（[`Dedup`]），恢复时推送一次。
+//! 通知：Bark、Telegram、Slack（发送在 `ictl-notify`）。同一事件去重（[`Dedup`]），恢复时推送一次。
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+pub use ictl_notify::run_state::RestartReason;
 
 use crate::config::NotifyConfig;
 
-/// Why the previous daemon exited abnormally before this one started
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RestartReason {
-    /// The watchdog found no heartbeat progress for `silent_secs` and exited so the service manager restarts it
-    Watchdog { silent_secs: u64 },
-    /// The previous daemon disappeared without a clean shutdown (crash, OOM, SIGKILL, power loss)
-    Unexpected,
-}
+/// What Bark collects the iOS daemon's alerts under
+const GROUP: &str = "iPhone";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Event {
@@ -131,7 +126,10 @@ impl Event {
         let (name, kind) = (&t.name, t.kind);
         match self {
             Self::WifiIdentity(udid) => (ictl_l10n::tr!("Wi-Fi 连接已停用", "Wi-Fi connection blocked").into(), format!("{udid}: {}", crate::wifi::identity_message())),
-            Self::WifiOffline { minutes } => (ictl_l10n::trf!("{name} Wi-Fi 离线", "{name} offline on Wi-Fi"), ictl_l10n::trf!("已离线 {minutes} 分钟。可能锁屏休眠了，请唤醒或插线。", "Unreachable for {minutes} minutes. Wake the phone or reconnect USB.")),
+            Self::WifiOffline { minutes } => {
+                let m = ictl_notify::minutes(*minutes);
+                (ictl_l10n::trf!("{name} Wi-Fi 离线", "{name} offline on Wi-Fi"), ictl_l10n::trf!("已离线 {m}。可能锁屏休眠了，请唤醒或插线。", "Unreachable for {m}. Wake the phone or reconnect USB."))
+            }
             Self::ResignFailed(why) => (
                 ictl_l10n::trf!("{name} WDA 重签失败", "{name}: re-signing WDA failed"),
                 ictl_l10n::trf!("{why}\n描述文件过期后 WDA 将无法启动(截图/点击的 HID 路线不受影响)。\n排查: iphone-control doctor", "{why}\nOnce the provisioning profile expires WDA can't start (the HID path for screenshots/taps is not affected).\nTroubleshoot: iphone-control doctor"),
@@ -150,10 +148,16 @@ impl Event {
                 ictl_l10n::tr!("整串密码输完手机仍锁着(可能密码配置不对),或输入途中出错、无法确认密码是否已提交。为免累计输错,自动解锁已停用。\n请人工解锁手机、核对密码(iphone-control passcode set),再运行 iphone-control unlock-reset。", "The phone stayed locked after entering the whole passcode (the configured passcode may be wrong), or an error happened while entering it so it's unclear whether it was submitted. Auto-unlock is now disabled so wrong attempts don't pile up.\nUnlock the phone by hand, check the passcode (iphone-control passcode set), then run iphone-control unlock-reset.").into(),
             ),
             Self::DeviceOffline { minutes } => (
-                ictl_l10n::trf!("{name} 已离线 {minutes} 分钟", "{name} offline for {minutes} minutes"),
+                {
+                    let m = ictl_notify::minutes(*minutes);
+                    ictl_l10n::trf!("{name} 已离线 {m}", "{name} offline for {m}")
+                },
                 ictl_l10n::tr!("连不上手机:检查 USB 线、手机是否没电关机。重新连上后会自动恢复。", "Can't reach the phone: check the USB cable and whether the phone ran out of battery. It recovers automatically once reconnected.").into(),
             ),
-            Self::DeviceOnline { minutes } => (ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"), ictl_l10n::trf!("离线约 {minutes} 分钟,正在自动恢复。", "Offline for about {minutes} minutes, recovering automatically.")),
+            Self::DeviceOnline { minutes } => {
+                let m = ictl_notify::minutes(*minutes);
+                (ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"), ictl_l10n::trf!("离线约 {m},正在自动恢复。", "Offline for about {m}, recovering automatically."))
+            }
             Self::CertificateChanged { revoked: true } => (
                 ictl_l10n::tr!("签名证书换了,旧证书已被吊销", "Signing certificate replaced, an old one was revoked").into(),
                 ictl_l10n::tr!("这次签名新建了证书;免费 Apple ID 最多两张,满了就吊销了一张旧的。用旧证书签的 WDA(可能在别的设备,或用同一个 Apple ID 的其他机器、其他侧载工具上)起不来了:这里控制的设备切过去时会自动重签,也可以运行 iphone-control sign。", "This signing created a new certificate; a free Apple ID holds at most two, so an old one was revoked. WDA signed with it (maybe on other devices, or on other machines or sideloading tools using the same Apple ID) won't start any more: devices controlled here are re-signed automatically when you switch to them, or run iphone-control sign.").into(),
@@ -224,15 +228,13 @@ fn short(s: &str, max: usize) -> String {
 
 /// 事件去重：同一键在冷却期内只放行一次；`clear` 后可以再次放行
 #[derive(Debug, Default)]
-pub struct Dedup {
-    sent: HashMap<&'static str, Instant>,
-}
+pub struct Dedup(ictl_notify::Dedup);
 
 /// 冷却：重签失败、会话失效 20 小时内不重复推；异常重启 30 分钟冷却（持久化防风暴）；其余等恢复事件清除
 fn cooldown(e: &Event) -> Option<Duration> {
     match e {
         Event::ResignFailed(_) | Event::SessionExpired(_) => Some(Duration::from_secs(20 * 3600)),
-        Event::DaemonRestarted { .. } => Some(crate::watchdog::ALERT_COOLDOWN),
+        Event::DaemonRestarted { .. } => Some(ictl_notify::run_state::ALERT_COOLDOWN),
         // 证书每换一次都要知道
         Event::WifiIdentity(_)
         | Event::WdaRecovered
@@ -249,73 +251,22 @@ fn cooldown(e: &Event) -> Option<Duration> {
 
 impl Dedup {
     pub fn should_send(&mut self, e: &Event, now: Instant) -> bool {
-        let key = e.key();
-        let ok = match (self.sent.get(key), cooldown(e)) {
-            (None, _) => true,
-            (Some(_), Some(cd)) if cd.is_zero() => true,
-            (Some(t), Some(cd)) => now.duration_since(*t) >= cd,
-            (Some(_), None) => false,
-        };
-        if ok {
-            self.sent.insert(key, now);
-        }
-        ok
+        self.0.should_send(e.key(), cooldown(e), now)
     }
 
     pub fn clear(&mut self, key: &'static str) {
-        self.sent.remove(key);
+        self.0.clear(key);
     }
 
     /// 之前是否推过（用来决定恢复时要不要推「已恢复」）
     pub fn was_sent(&self, key: &'static str) -> bool {
-        self.sent.contains_key(key)
+        self.0.was_sent(key)
     }
 }
 
 /// 实际发送，返回成功的渠道数。失败只记日志，不影响守护进程
 pub async fn send(cfg: &NotifyConfig, title: &str, body: &str) -> usize {
-    let client = match reqwest::Client::builder().timeout(Duration::from_secs(20)).build() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!("通知客户端创建失败：{e}", "Creating the notification client failed: {e}")
-            );
-            return 0;
-        }
-    };
-    let mut ok = 0;
-    if let (Some(token), Some(chat)) = (&cfg.tg_bot_token, &cfg.tg_chat_id) {
-        let r = client
-            .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
-            .form(&[("chat_id", chat.as_str()), ("text", &format!("{title}\n{body}"))])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status());
-        match r {
-            Ok(_) => ok += 1,
-            Err(e) => tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!("Telegram 发送失败：{}", "Sending via Telegram failed: {}", e.without_url())
-            ),
-        }
-    }
-    if let Some(key) = &cfg.bark_key {
-        let r = client
-            .post(format!("{}/{key}", cfg.bark_server.trim_end_matches('/')))
-            .form(&[("title", title), ("body", body), ("group", "iPhone")])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status());
-        match r {
-            Ok(_) => ok += 1,
-            Err(e) => tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!("Bark 发送失败：{}", "Sending via Bark failed: {}", e.without_url())
-            ),
-        }
-    }
-    ok
+    ictl_notify::send(cfg, GROUP, title, body).await
 }
 
 #[cfg(test)]
@@ -406,6 +357,13 @@ mod tests {
     }
 
     #[test]
+    fn one_minute_offline_is_singular() {
+        let t = Target::sample();
+        let title = ictl_l10n::with_lang(ictl_l10n::Lang::En, || Event::DeviceOffline { minutes: 1 }.title_body(&t).0);
+        assert_eq!(title, "iPhone offline for 1 minute");
+    }
+
+    #[test]
     fn daemon_restarted_messages_render_both_reasons_and_storm_counts() {
         let t = Target::sample();
         let (title, body) = ictl_l10n::with_lang(ictl_l10n::Lang::Zh, || {
@@ -432,6 +390,6 @@ mod tests {
         let ev = Event::DaemonRestarted { reason: RestartReason::Unexpected, recent: 1, suppressed: 0 };
         assert!(d.should_send(&ev, now));
         assert!(!d.should_send(&ev, now + Duration::from_secs(10 * 60)));
-        assert!(d.should_send(&ev, now + crate::watchdog::ALERT_COOLDOWN));
+        assert!(d.should_send(&ev, now + ictl_notify::run_state::ALERT_COOLDOWN));
     }
 }

@@ -133,6 +133,7 @@ async fn wrong_pin_refuses_then_cools_down() {
     assert_eq!(keyevents(&ops).len(), 5, "four digits and Enter, once: {ops:?}");
     assert!(flag(&r).is_disabled(), "the record kept");
     assert!(r.d.inner.lock().await.unlock.passcode_at.is_some());
+    assert_eq!(r.d.told.lock().unwrap().len(), 1, "auto-unlock off told once the request was answered");
     // a moment later: refused at once, nothing sent at all
     let (_, failure) = error(call(&r, tap()).await);
     assert_eq!(failure, PREFLIGHT);
@@ -187,7 +188,7 @@ impl tracing::Subscriber for Capture {
 }
 
 /// What is logged on this thread from now on (the test's runtime is this thread alone)
-fn capture() -> Arc<Mutex<String>> {
+pub(crate) fn capture() -> Arc<Mutex<String>> {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| tracing::subscriber::set_global_default(Capture).expect("no other global subscriber"));
     let buf = Arc::new(Mutex::new(String::new()));

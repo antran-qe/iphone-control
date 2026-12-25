@@ -37,7 +37,7 @@ features:
     details: Pause, take over or steer tasks mid-run. Payments, deletes and sends wait for your OK.
   - icon: 🔁
     title: Unattended & resilient
-    details: Recovers from replugs, Wi-Fi drops and reboots in the background, with doctor and Bark/Telegram alerts.
+    details: Recovers from replugs, Wi-Fi drops and reboots in the background, with doctor and Bark/Telegram/Slack alerts.
   - icon: 🖥️
     title: Optional 60 fps viewer & remote
     details: Watch native live video, tap or run AI tasks in the browser, and expose HTTPS / HTTP MCP with login tokens.
