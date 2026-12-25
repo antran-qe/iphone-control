@@ -106,20 +106,23 @@ pub fn slack_text(title: &str, body: &str) -> String {
 }
 
 /// `s` with the home directory `home` written as `~`, so an alert never carries the user name in a path. Only where
-/// `home` ends a path name: the next character is `/`, the end, or not one of a path name's (ASCII alphanumeric, `.`,
-/// `_`, `-`), so `/Users/an` leaves `/Users/anna/x` alone. A `home` that is `None`, empty or `/` changes nothing
+/// `home` is a whole path: the character before it is not one of a path name's (ASCII alphanumeric, `.`, `_`, `-`),
+/// and the one after is `/`, the end, or not one of them either. So `/Users/an` leaves `/Users/anna/x` and
+/// `/mnt/Users/an/x` alone (and `/Users/an.` at a sentence end stays: not airtight). A `home` that is `None`, empty
+/// or `/` changes nothing
 pub fn hide_home(s: &str, home: Option<&str>) -> String {
     let home = home.map_or("", |h| h.trim_end_matches('/'));
     if home.is_empty() {
         return s.to_owned();
     }
+    let in_a_name = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
     let mut out = String::with_capacity(s.len());
     let mut done = 0;
     for (at, _) in s.match_indices(home) {
         let end = at + home.len();
-        let ends_a_name =
-            s[end..].chars().next().is_none_or(|c| c == '/' || !(c.is_ascii_alphanumeric() || "._-".contains(c)));
-        if ends_a_name {
+        let starts_a_path = s[..at].chars().next_back().is_none_or(|c| !in_a_name(c));
+        let ends_a_path = s[end..].chars().next().is_none_or(|c| c == '/' || !in_a_name(c));
+        if starts_a_path && ends_a_path {
             out.push_str(&s[done..at]);
             out.push('~');
             done = end;
@@ -239,6 +242,15 @@ mod tests {
     }
 
     #[test]
+    fn hide_home_leaves_a_home_inside_another_path_alone() {
+        assert_eq!(hide_home("/var/root/x", Some("/root")), "/var/root/x");
+        assert_eq!(hide_home("/mnt/Users/u/x", Some("/Users/u")), "/mnt/Users/u/x");
+        assert_eq!(hide_home("/var/root/a and /root/b", Some("/root")), "/var/root/a and ~/b");
+        assert_eq!(hide_home("/Users/an/a /Users/anna /Users/an", Some("/Users/an")), "~/a /Users/anna ~");
+        assert_eq!(hide_home("at /Users/u/x, (/Users/u)", Some("/Users/u")), "at ~/x, (~)");
+    }
+
+    #[test]
     fn hide_home_without_a_usable_home_changes_nothing() {
         for home in [None, Some(""), Some("/")] {
             assert_eq!(hide_home("at /Users/u/x and /", home), "at /Users/u/x and /");
@@ -249,9 +261,12 @@ mod tests {
     fn minutes_is_singular_for_one() {
         use ictl_l10n::{Lang, with_lang};
         let en = |n| with_lang(Lang::En, || minutes(n));
-        assert_eq!((en(1), en(0), en(10)), ("1 minute".to_owned(), "0 minutes".to_owned(), "10 minutes".to_owned()));
+        assert_eq!(en(1), "1 minute");
+        assert_eq!(en(0), "0 minutes");
+        assert_eq!(en(10), "10 minutes");
         let zh = |n| with_lang(Lang::Zh, || minutes(n));
-        assert_eq!((zh(1), zh(10)), ("1 分钟".to_owned(), "10 分钟".to_owned()));
+        assert_eq!(zh(1), "1 分钟");
+        assert_eq!(zh(10), "10 分钟");
     }
 
     #[test]
