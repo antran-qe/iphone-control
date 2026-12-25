@@ -86,7 +86,7 @@ pub struct Found {
     pub unusable: Vec<Endpoint>,
     /// What could not be told apart or read ([`identity::group`])
     pub warnings: Vec<String>,
-    /// The network connections [`admit_network`] dropped, by serial, for `devices` to mention. Never in `warnings`
+    /// The network connections `admit_network` dropped, by serial, for `devices` to mention. Never in `warnings`
     /// or a state's reason, so no alert carries an address
     pub ignored_wifi: Vec<String>,
 }

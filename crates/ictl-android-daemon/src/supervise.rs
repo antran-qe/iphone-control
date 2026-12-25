@@ -1,8 +1,8 @@
 //! The UiAutomator2 agent on the device controlled: started, checked every round, and started again when it stops
 //! working, as the iOS daemon keeps WDA running (`ictl-daemon/src/supervise/wda.rs`, `machine.rs`).
 //!
-//! The agent runs on one connection ([`Current::serial`]) and stays there while it is listed: a cable plugged in or
-//! pulled out moves only where reads go ([`Inner::route_reads`]). A shell that ends is an agent lost, started again at
+//! The agent runs on one connection (`Current::serial`) and stays there while it is listed: a cable plugged in or
+//! pulled out moves only where reads go (`Inner::route_reads`). A shell that ends is an agent lost, started again at
 //! once.
 //!
 //! A start (install the agent when the device doesn't hold these APKs, start it, wait until it answers, open the
