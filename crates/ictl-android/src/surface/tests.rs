@@ -1,7 +1,7 @@
 //! The surface against a fake adb server that plays both the device's shell and the agent.
 
 use super::*;
-use crate::adb::tests::{FakeAdb, FakeConn, accept_service, packet};
+use crate::adb::tests::{FakeAdb, FakeConn, accept_service_on, packet};
 use crate::http::HttpError;
 use crate::ops::{AndroidOps, BACK, FocusedField, HOME};
 use crate::u2::tests::{Answer, SESSION_ID, SOURCE, STATUS, Seen, in_session, ok_null, read_http, respond};
@@ -35,11 +35,14 @@ fn geometry(dumpsys_display: &str) -> String {
 }
 
 /// A fake device: each shell command is answered by `shell` (its stdout, exit code 0), each
-/// request to the agent by `agent`. Every command and request is recorded.
+/// request to the agent by `agent`. Every command and request is recorded, and the connection
+/// each went over.
 struct FakeDevice {
     server: FakeAdb,
     shells: Arc<Mutex<Vec<String>>>,
     requests: Arc<Mutex<Vec<Seen>>>,
+    /// Each stream: the request that chose the device, and the service asked of it.
+    routes: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl FakeDevice {
@@ -56,13 +59,16 @@ impl FakeDevice {
         agent: impl Fn(&Seen) -> Answer + Send + Sync + 'static,
     ) -> Self {
         let (shells, requests) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let routes = Arc::new(Mutex::new(Vec::new()));
         let (shell, agent) = (Arc::new(shell), Arc::new(agent));
         let server = FakeAdb::start({
-            let (shells, requests) = (shells.clone(), requests.clone());
+            let (shells, requests, routes) = (shells.clone(), requests.clone(), routes.clone());
             move |mut conn: FakeConn| {
                 let (shells, requests, shell, agent) = (shells.clone(), requests.clone(), shell.clone(), agent.clone());
+                let routes = routes.clone();
                 async move {
-                    let service = accept_service(&mut conn).await;
+                    let (route, service) = accept_service_on(&mut conn).await;
+                    routes.lock().unwrap().push((route, service.clone()));
                     if let Some(cmd) = service.strip_prefix("shell,v2,raw:") {
                         shells.lock().unwrap().push(cmd.to_string());
                         let (stdout, code) = shell(cmd);
@@ -79,7 +85,7 @@ impl FakeDevice {
             }
         })
         .await;
-        Self { server, shells, requests }
+        Self { server, shells, requests, routes }
     }
 
     /// A surface on the emulator's portrait display, in the session of `session.json`, with
@@ -90,6 +96,18 @@ impl FakeDevice {
 
     fn shells(&self) -> Vec<String> {
         self.shells.lock().unwrap().clone()
+    }
+
+    /// The connection each stream went over, by what it asked for: the shell command, or
+    /// `tcp:6790` for the agent.
+    fn routes(&self) -> Vec<(String, String)> {
+        let routes = self.routes.lock().unwrap();
+        routes
+            .iter()
+            .map(|(route, service)| {
+                (route.clone(), service.strip_prefix("shell,v2,raw:").unwrap_or(service).to_string())
+            })
+            .collect()
     }
 
     /// The requests to the agent's `/actions`: the inputs it was sent.
@@ -114,6 +132,7 @@ fn surface_on(adb: Adb, target: AdbTarget) -> AndroidSurface {
         client: in_session(adb.clone(), &target),
         adb,
         target,
+        read_target: None,
         display: Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap(),
         view_rotation: None,
         ime: Some("com.google.android.inputmethod.latin".into()),
@@ -980,4 +999,74 @@ async fn stale_transport_id_is_refused_not_sent_to_the_reused_serial() {
     let sent: Vec<_> = seen.iter().filter_map(|(_, service)| service.as_deref()).collect();
     assert_eq!(sent, ["shell,v2,raw:input keyevent 4", "tcp:6790"], "only before the restart: {seen:?}");
     assert_eq!(seen.len(), 4, "{seen:?}");
+}
+
+/// The agent's connection (Wi-Fi) and the USB one of the same phone, as adb lists them.
+const AGENT_ROUTE: &str = "host:transport-id:2";
+const USB_ROUTE: &str = "host:transport-id:1";
+
+/// A surface whose agent runs over Wi-Fi and whose reads go over USB.
+fn reading_over_usb(dev: &FakeDevice) -> AndroidSurface {
+    let mut s = surface_on(dev.server.adb(), AdbTarget::new("192.0.2.10:5555", Some(2)));
+    s.set_read_target(Some(AdbTarget::new("0A1B2C3D4E5F", Some(1))));
+    s
+}
+
+#[tokio::test]
+async fn shell_reads_follow_the_read_target() {
+    let dev = FakeDevice::start(upright, settings_agent).await;
+    let mut s = reading_over_usb(&dev);
+    assert_eq!(s.read_target(), AdbTarget::new("0A1B2C3D4E5F", Some(1)));
+    s.tree().await.unwrap();
+    let mut routes = dev.routes();
+    routes.sort();
+    assert_eq!(
+        routes,
+        [(USB_ROUTE.to_string(), GEOMETRY_CMD.to_string()), (USB_ROUTE.to_string(), "tcp:6790".to_string())]
+    );
+    dev.finish().await;
+}
+
+#[tokio::test]
+async fn typing_goes_to_the_agent_target() {
+    let dev = FakeDevice::start(|_| String::new(), |_| ok_null()).await;
+    let mut s = reading_over_usb(&dev);
+    s.input_text_ascii("abc").await.unwrap();
+    assert_eq!(dev.routes(), [(AGENT_ROUTE.to_string(), "input text 'abc'".to_string())]);
+    dev.finish().await;
+}
+
+/// adb refusing the USB connection (the cable just pulled) sends the read to the agent's
+/// connection, once.
+#[tokio::test]
+async fn a_shell_read_refused_on_the_read_target_runs_on_the_agent_target() {
+    let routes = Arc::new(Mutex::new(Vec::new()));
+    let server = FakeAdb::start({
+        let routes = routes.clone();
+        move |mut conn: FakeConn| {
+            let routes = routes.clone();
+            async move {
+                let route = conn.read_request().await;
+                routes.lock().unwrap().push(route.clone());
+                if route == USB_ROUTE {
+                    conn.fail("device offline").await;
+                    return;
+                }
+                conn.okay().await;
+                assert_eq!(conn.read_request().await, format!("shell,v2,raw:{WINDOW_CMD}"));
+                conn.okay().await;
+                let mut close = [0u8; 5];
+                tokio::io::AsyncReadExt::read_exact(&mut conn.stream, &mut close).await.unwrap();
+                let mut wire = packet(1, EMU_WINDOW.as_bytes());
+                wire.extend(packet(3, &[0]));
+                conn.stream.write_all(&wire).await.unwrap();
+            }
+        }
+    })
+    .await;
+    let mut s = surface_on(server.adb(), AdbTarget::new("192.0.2.10:5555", Some(2)));
+    s.set_read_target(Some(AdbTarget::new("0A1B2C3D4E5F", Some(1))));
+    assert_eq!(s.lock_state().await.unwrap(), LockCheck { locked: false, uncertain: false });
+    assert_eq!(*routes.lock().unwrap(), [USB_ROUTE, AGENT_ROUTE]);
+    server.finish().await;
 }

@@ -22,12 +22,13 @@ pub(crate) struct Seen {
     pub(crate) body: Option<Value>,
 }
 
-/// What the fake agent does with a request: answer with a status and a body, say nothing, or
-/// hang up at once.
+/// What the fake agent does with a request: answer with a status and a body, say nothing, hang
+/// up at once, or hang up halfway through an answer (a cable pulled mid-read).
 pub(crate) enum Answer {
     Json(u16, String),
     Silent,
     Close,
+    Cut,
 }
 
 /// Read one HTTP request off the socket: the head, then a `Content-Length` body.
@@ -70,6 +71,11 @@ pub(crate) async fn respond(stream: &mut TcpStream, answer: Answer) {
         }
         // The request was read whole; dropping the stream closes it with nothing written.
         Answer::Close => {}
+        // A head that announces more body than comes, then the stream closes.
+        Answer::Cut => {
+            let head = "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"val";
+            stream.write_all(head.as_bytes()).await.unwrap();
+        }
     }
 }
 
@@ -86,29 +92,47 @@ pub(crate) fn in_session(adb: Adb, target: impl Into<AdbTarget>) -> U2Client {
 pub(crate) struct FakeU2 {
     server: FakeAdb,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// The request that chose the device of each stream to the agent, in the order they opened.
+    routes: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeU2 {
     pub(crate) async fn start(answer: impl Fn(&Seen) -> Answer + Send + Sync + 'static) -> Self {
-        let seen = Arc::new(Mutex::new(Vec::new()));
+        Self::routed(move |route, seen| {
+            assert_eq!(route, format!("host:transport:{SERIAL}"));
+            answer(seen)
+        })
+        .await
+    }
+
+    /// [`FakeU2::start`] on any device: `answer` is also given the request that chose the device
+    /// of the stream (`host:transport-id:<id>`, ...), and [`FakeU2::routes`] records it.
+    pub(crate) async fn routed(answer: impl Fn(&str, &Seen) -> Answer + Send + Sync + 'static) -> Self {
+        let (seen, routes) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let answer = Arc::new(answer);
         let server = FakeAdb::start({
-            let seen = seen.clone();
+            let (seen, routes) = (seen.clone(), routes.clone());
             move |mut conn: FakeConn| {
-                let (seen, answer) = (seen.clone(), answer.clone());
+                let (seen, routes, answer) = (seen.clone(), routes.clone(), answer.clone());
                 async move {
-                    assert_eq!(conn.read_request().await, format!("host:transport:{SERIAL}"));
+                    let route = conn.read_request().await;
                     conn.okay().await;
                     assert_eq!(conn.read_request().await, "tcp:6790");
                     conn.okay().await;
+                    routes.lock().unwrap().push(route.clone());
                     let request = read_http(&mut conn.stream).await;
                     seen.lock().unwrap().push(request.clone());
-                    respond(&mut conn.stream, answer(&request)).await;
+                    respond(&mut conn.stream, answer(&route, &request)).await;
                 }
             }
         })
         .await;
-        Self { server, seen }
+        Self { server, seen, routes }
+    }
+
+    /// The request that chose the device of each stream opened so far.
+    pub(crate) fn routes(&self) -> Vec<String> {
+        self.routes.lock().unwrap().clone()
     }
 
     pub(crate) fn client(&self) -> U2Client {
@@ -122,6 +146,10 @@ impl FakeU2 {
 
     pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
+    }
+
+    pub(crate) fn adb(&self) -> Adb {
+        self.server.adb()
     }
 
     pub(crate) async fn finish(self) {
@@ -627,4 +655,78 @@ async fn open_mjpeg_sends_one_get_to_port_7810() {
     assert_eq!(&head, b"HTTP/1.0 200 OK\r\n");
     drop(stream);
     server.finish().await;
+}
+
+/// The agent's connection (Wi-Fi) and the USB one of the same phone, as adb lists them.
+const AGENT_ROUTE: &str = "host:transport-id:2";
+const USB_ROUTE: &str = "host:transport-id:1";
+
+fn agent_target() -> AdbTarget {
+    AdbTarget::new("192.0.2.10:5555", Some(2))
+}
+
+fn usb_target() -> AdbTarget {
+    AdbTarget::new("0A1B2C3D4E5F", Some(1))
+}
+
+/// A client of the agent on [`agent_target`] whose reads go over [`usb_target`].
+fn reading_over_usb(fake: &FakeU2) -> U2Client {
+    let client = in_session(fake.adb(), agent_target());
+    client.set_read_target(Some(usb_target()));
+    client
+}
+
+#[tokio::test]
+async fn reads_go_to_the_read_target_when_set() {
+    let encoded = "iVBORw0KGgoAAAANSUhEUg==";
+    let fake = FakeU2::routed(move |_, _| Answer::Json(200, format!(r#"{{"value":"{encoded}"}}"#))).await;
+    reading_over_usb(&fake).screenshot().await.unwrap();
+    assert_eq!(fake.routes(), [USB_ROUTE]);
+    fake.finish().await;
+}
+
+/// A read whose stream broke on USB (a cable pulled mid-answer) is asked once more of the agent's
+/// own connection: a read changes nothing, so asking twice is safe.
+#[tokio::test]
+async fn a_read_whose_stream_breaks_is_retried_once_on_the_agent_target() {
+    let fake = FakeU2::routed(|route, _| match route {
+        USB_ROUTE => Answer::Cut,
+        _ => Answer::Json(200, SOURCE.into()),
+    })
+    .await;
+    let xml = reading_over_usb(&fake).source(Duration::from_secs(5)).await.unwrap();
+    assert!(xml.contains("<hierarchy"), "{}", &xml[..200]);
+    assert_eq!(fake.routes(), [USB_ROUTE, AGENT_ROUTE]);
+    let paths: Vec<_> = fake.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(paths, [format!("/session/{SESSION_ID}/source"), format!("/session/{SESSION_ID}/source")]);
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn a_read_refused_by_the_agent_is_not_retried() {
+    let fake =
+        FakeU2::routed(|_, _| Answer::Json(500, r#"{"value":{"error":"unknown error","message":"boom"}}"#.into()))
+            .await;
+    let err = reading_over_usb(&fake).source(Duration::from_secs(5)).await.unwrap_err();
+    assert!(matches!(&err, U2Error::Agent { status: 500, message } if message.contains("boom")), "{err:?}");
+    assert_eq!(fake.routes(), [USB_ROUTE]);
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn inputs_always_go_to_the_agent_target() {
+    let fake = FakeU2::routed(|_, _| ok_null()).await;
+    reading_over_usb(&fake).tap(10, 20).await.unwrap();
+    assert_eq!(fake.routes(), [AGENT_ROUTE]);
+    assert_eq!(fake.seen()[0].path, format!("/session/{SESSION_ID}/actions"));
+    fake.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_input_is_never_retried() {
+    let fake = FakeU2::routed(|_, _| Answer::Cut).await;
+    let err = reading_over_usb(&fake).tap(10, 20).await.unwrap_err();
+    assert_eq!(err.delivery(), Delivery::Sent, "{err:?}");
+    assert_eq!(fake.routes(), [AGENT_ROUTE]);
+    fake.finish().await;
 }
