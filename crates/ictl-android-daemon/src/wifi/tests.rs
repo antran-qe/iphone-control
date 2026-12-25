@@ -161,8 +161,8 @@ async fn wifi_on_turns_on_tcpip_connects_and_saves_the_record() {
     let text = s.wifi(Some(PHONE), true).await.unwrap();
     assert_eq!(
         text,
-        "Enabled Wi-Fi control for Pixel 8a (Pixel 8a Android 16, 0A1B2C3D4E5F) (192.0.2.10:5555). You can unplug the \
-         cable.\n\
+        "Enabled Wi-Fi control for Pixel 8a (Pixel 8a Android 16, 0A1B2C3D4E5F), at 192.0.2.10:5555. You can unplug \
+         the cable.\n\
          adb tcpip opens port 5555 on the LAN, unencrypted (the RSA key you allowed is still needed). Use it on a \
          trusted network only; turn it off with iphone-control wifi off.\n\
          If the phone restarts or changes network, plug it in by USB once and the daemon turns it back on."
@@ -172,6 +172,20 @@ async fn wifi_on_turns_on_tcpip_connects_and_saves_the_record() {
     let record = s.record().expect("remembered");
     assert_eq!((record.id.as_str(), record.address.as_str()), (PHONE, WIFI));
     assert!(record.enabled_at > 1_700_000_000, "when: {}", record.enabled_at);
+    s.finish().await;
+}
+
+/// One group in brackets, the phone's: the address follows it in words
+#[tokio::test]
+async fn wifi_on_in_chinese_gives_the_address_after_the_phone() {
+    let s = setup(vec![phone_on_usb(1)]).await;
+    let req = Request::Wifi { udid: Some(PHONE.into()), on: true };
+    let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, s.d.handle(req, Instant::now(), CallCtx::default())).await;
+    let Response::Text { text, .. } = r else { panic!("{r:?}") };
+    let first = text.lines().next().unwrap();
+    assert!(first.starts_with("已打开 Pixel 8a"), "{first}");
+    assert!(first.ends_with(" 的 Wi-Fi 控制，地址 192.0.2.10:5555，可以拔线了。"), "{first}");
+    assert_eq!(first.matches(['(', '（']).count(), 1, "{first}");
     s.finish().await;
 }
 

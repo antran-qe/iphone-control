@@ -27,7 +27,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Upgrade notes
 
-- Android: the daemon now ignores a network connection that `iphone-control wifi on` didn't make, such as one from a manual `adb connect <ip>:5555`, until you run `iphone-control wifi on` once with the cable in; `iphone-control devices` says which address it ignored. Connections paired with Wireless debugging are used as before.
+- Android: the daemon now ignores a network connection that `iphone-control wifi on` didn't make, such as one from a manual `adb connect <ip>:5555`, until you run `iphone-control wifi on` once with the cable in; `iphone-control devices` says which address it ignored. Connections paired with Wireless debugging, and connections to this computer itself (`127.0.0.1`, `[::1]`, `localhost`: Windows Subsystem for Android, Genymotion, redroid), are used as before.
 
 ## [0.5.1] - 2026-12-12
 

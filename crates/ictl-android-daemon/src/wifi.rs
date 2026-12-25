@@ -106,8 +106,8 @@ impl Daemon {
         self.wake.notify_one();
         Ok([
             ictl_l10n::trf!(
-                "已打开 {label} 的 Wi-Fi 控制（{addr}），可以拔线了。",
-                "Enabled Wi-Fi control for {label} ({addr}). You can unplug the cable."
+                "已打开 {label} 的 Wi-Fi 控制，地址 {addr}，可以拔线了。",
+                "Enabled Wi-Fi control for {label}, at {addr}. You can unplug the cable."
             ),
             ictl_l10n::tr!(
                 "adb tcpip 在局域网上打开了 5555 端口，不加密（仍要已允许的 RSA 密钥）。只在可信的网络里用；用 iphone-control wifi off 关闭。",

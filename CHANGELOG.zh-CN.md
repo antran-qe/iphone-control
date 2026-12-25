@@ -27,7 +27,7 @@
 
 ### 升级注意事项
 
-- Android：守护进程现在会忽略不是 `iphone-control wifi on` 建立的网络连接，例如手动 `adb connect <ip>:5555` 的那种，直到接着数据线运行一次 `iphone-control wifi on`；`iphone-control devices` 会说忽略了哪个地址。用无线调试配对的连接照旧可用。
+- Android：守护进程现在会忽略不是 `iphone-control wifi on` 建立的网络连接，例如手动 `adb connect <ip>:5555` 的那种，直到接着数据线运行一次 `iphone-control wifi on`；`iphone-control devices` 会说忽略了哪个地址。用无线调试配对的连接，以及连到这台电脑本身的连接（`127.0.0.1`、`[::1]`、`localhost`：Windows 安卓子系统、Genymotion、redroid），照旧可用。
 
 ## [0.5.1] - 2026-12-12
 
