@@ -423,8 +423,9 @@ impl Daemon {
                 }
             }
         };
-        if health == Health::NotRunning && g.keeper.reenabling() {
-            // Wi-Fi is being turned back on: adbd restarts, the agent is started where the device is after that
+        // Wi-Fi is being turned back on for this device: adbd restarts, the agent is started where it is after that
+        let reenabling = g.keeper.reenabling_for(&conn.id);
+        if health == Health::NotRunning && reenabling {
             return;
         }
         let action = g.agent.machine.on_tick(Instant::now(), health);
@@ -437,7 +438,7 @@ impl Daemon {
         }
         match action {
             AgentAction::None => {}
-            AgentAction::Start | AgentAction::Restart if !g.keeper.reenabling() => self.spawn_start(g, conn),
+            AgentAction::Start | AgentAction::Restart if !reenabling => self.spawn_start(g, conn),
             AgentAction::Start | AgentAction::Restart => {}
         }
         match health {

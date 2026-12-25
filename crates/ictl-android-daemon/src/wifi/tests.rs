@@ -98,9 +98,18 @@ struct Setup {
 /// A fake adb server listing `endpoints` (connecting to [`WIFI`] reaches [`PHONE`] on transport 2), and a daemon of
 /// the config `edit` leaves after one round
 async fn setup_with(endpoints: Vec<FakeEndpoint>, edit: impl FnOnce(&mut Config)) -> Setup {
+    setup_reaching(endpoints, Ok(phone_on_wifi(PHONE, WIFI, 2)), edit).await
+}
+
+/// [`setup_with`], connecting to [`WIFI`] giving `wifi`
+async fn setup_reaching(
+    endpoints: Vec<FakeEndpoint>,
+    wifi: Result<FakeEndpoint, String>,
+    edit: impl FnOnce(&mut Config),
+) -> Setup {
     let tmp = tempfile::tempdir().unwrap();
     let adb = FakeAdb::start(endpoints).await;
-    adb.on_connect(WIFI, Ok(phone_on_wifi(PHONE, WIFI, 2)));
+    adb.on_connect(WIFI, wifi);
     let mut cfg = config(tmp.path(), adb.adb());
     edit(&mut cfg);
     let (launch, targets) = recording();
@@ -358,7 +367,9 @@ async fn wifi_off_over_wifi_alone_says_the_phone_is_offline_now() {
 
 #[tokio::test]
 async fn wifi_off_of_an_offline_phone_returns_at_once() {
-    let s = setup_with(Vec::new(), |cfg| remember(cfg, PHONE, WIFI)).await;
+    // not reachable at its address either: the round's reconnection fails
+    let refused = Err(format!("failed to connect to '{WIFI}': Connection refused"));
+    let s = setup_reaching(Vec::new(), refused, |cfg| remember(cfg, PHONE, WIFI)).await;
     let started = Instant::now();
     let text = s.wifi(Some(PHONE), false).await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
@@ -378,6 +389,7 @@ async fn wifi_list_shows_each_record_and_its_state() {
     assert_eq!(s.call(Request::WifiList).await.unwrap(), "Wi-Fi control is off for all devices");
     remember(&s.d.cfg, PHONE, WIFI);
     remember(&s.d.cfg, OTHER, OTHER_WIFI);
+    s.adb.on_connect(OTHER_WIFI, Err(format!("failed to connect to '{OTHER_WIFI}': Connection refused")));
     s.adb.set(vec![phone_on_usb(1), phone_on_wifi(PHONE, WIFI, 2)]);
     s.round().await;
     let text = s.call(Request::WifiList).await.unwrap();

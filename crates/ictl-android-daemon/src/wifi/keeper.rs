@@ -22,6 +22,11 @@ use crate::supervise::Conn;
 /// The waits after a connection that failed, in a row: 10, 20, 40 s, then 60 s each time
 const BACKOFF: [Duration; 4] =
     [Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(40), Duration::from_secs(60)];
+/// Off the cable this long or less is the same plug-in: adbd restarting (`tcpip:`, `usb:`) drops the cable for a few
+/// seconds and comes back on another adb transport
+const RESTART_WINDOW: Duration = Duration::from_secs(15);
+/// How often a phone found off Wi-Fi is looked at again, while no task is open
+const OFF_WIFI_RETRY: Duration = Duration::from_secs(60);
 
 /// How connecting to a remembered address went
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,11 +55,6 @@ struct Watch {
     stopped_until_usb: bool,
     /// The last connection didn't reach this phone
     last_connect_failed: bool,
-    /// The cable's adb transport Wi-Fi was turned back on through, or tried and failed on: not again on it
-    reenabled_on: Option<u64>,
-    /// The cable's adb transport the phone was found off Wi-Fi on: tried again there only once the agent started and
-    /// no task is open
-    off_wifi_on: Option<u64>,
 }
 
 impl Watch {
@@ -63,10 +63,30 @@ impl Watch {
     }
 }
 
-/// A re-enable under way: the phone, the cable's transport it goes through, and what it gives (the address)
+/// One plug-in of a remembered phone: from when it is seen on the cable until it has been off it longer than
+/// [`RESTART_WINDOW`] (the restarts of adbd the daemon causes stay inside it)
+#[derive(Debug)]
+struct Plug {
+    /// When the cable was last seen
+    last_on_usb: Instant,
+    /// Wi-Fi was turned back on, or tried, in this plug-in: once only (a phone that doesn't take it isn't restarted
+    /// again and again), but for [`Self::off_wifi_retry`]
+    reenable_tried: bool,
+    /// An agent ran, or was being started, on the phone in this plug-in: turning Wi-Fi back on would end it now
+    agent_started: bool,
+    /// Found off Wi-Fi: looked at again from then on, while no task is open
+    off_wifi_retry: Option<Instant>,
+}
+
+impl Plug {
+    fn new(now: Instant) -> Self {
+        Self { last_on_usb: now, reenable_tried: false, agent_started: false, off_wifi_retry: None }
+    }
+}
+
+/// A re-enable under way: the phone, and what it gives (the address)
 struct Reenabling {
     id: DeviceId,
-    usb_transport: Option<u64>,
     task: JoinHandle<Result<String, EnableError>>,
 }
 
@@ -78,6 +98,10 @@ pub(crate) struct Keeper {
     /// The connections under way, by address
     connecting: Vec<(String, JoinHandle<ConnectOutcome>)>,
     reenabling: Option<Reenabling>,
+    /// The plug-ins of the remembered phones, by id
+    plugs: HashMap<String, Plug>,
+    /// The device controlled now
+    controlled: Option<DeviceId>,
     /// The device controlled last, and when it was last found ([`Self::recent`])
     seen: Option<(DeviceId, Instant)>,
 }
@@ -106,8 +130,9 @@ fn listed(found: &Found, address: &str) -> bool {
 
 impl Keeper {
     /// The addresses to connect at `now`: each record whose phone is this instance's to keep (`mine`), adb doesn't
-    /// list, isn't left alone until it is plugged in, is not being connected or turned back on now, and whose wait
-    /// since the last failure is over. Each one returned counts as tried at `now`
+    /// list, isn't left alone until it is plugged in, is not being connected or turned back on now (nor about to be:
+    /// the phone controlled, just plugged in, [`Self::awaits_reenable`]), and whose wait since the last failure is
+    /// over. Each one returned counts as tried at `now`
     pub(crate) fn due(
         &mut self,
         now: Instant,
@@ -119,15 +144,17 @@ impl Keeper {
         let mut due = Vec::new();
         for record in records {
             let Some(id) = DeviceId::parse(&record.id) else { continue };
+            let held = self.awaits_reenable(&id, found);
             let w = self.watches.entry(record.id.clone()).or_insert_with(|| Watch::new(&record.address));
             if w.address != record.address {
                 // another address (turned back on elsewhere): what was known of the old one goes
-                *w = Watch { reenabled_on: w.reenabled_on, off_wifi_on: w.off_wifi_on, ..Watch::new(&record.address) };
+                *w = Watch::new(&record.address);
             }
             if w.stopped_until_usb && on_usb(found, &id) {
                 w.stopped_until_usb = false;
             }
-            let busy = self.connecting.iter().any(|(a, _)| a == &record.address)
+            let busy = held
+                || self.connecting.iter().any(|(a, _)| a == &record.address)
                 || self.reenabling.as_ref().is_some_and(|r| r.id == id);
             if busy || w.stopped_until_usb || w.next.is_some_and(|at| now < at) || listed(found, &record.address) {
                 continue;
@@ -182,36 +209,81 @@ impl Keeper {
         }
     }
 
-    /// Whether to turn Wi-Fi back on for the phone `id`, on the cable now on adb's transport `usb_transport`: it is
-    /// remembered, its address isn't listed (`wifi_listed`), the last connection to it failed, it wasn't turned back
-    /// on (or tried) on this cable connection already, and either no agent was started on it yet
-    /// (`agent_started_on_this_usb`: turning it on restarts adbd, which ends the agent) or no AI task is open
-    /// (`task_open`). Found off Wi-Fi on this connection, it waits for the agent to start first. Never while a
-    /// connection to it or another re-enable is under way
-    pub(crate) fn should_reenable(
-        &self,
-        id: &DeviceId,
-        usb_transport: Option<u64>,
-        wifi_listed: bool,
-        agent_started_on_this_usb: bool,
-        task_open: bool,
-    ) -> bool {
-        let Some(w) = self.watches.get(&id.to_string()) else { return false };
-        if self.reenabling.is_some() || self.connecting.iter().any(|(a, _)| a == &w.address) {
-            return false;
+    /// The plug-ins at `now`: each remembered phone `found` on its cable is in the plug-in it was in when it was last
+    /// seen there at most [`RESTART_WINDOW`] ago, else in a new one. The device controlled is noted (`controlled`)
+    pub(crate) fn plugged(
+        &mut self,
+        now: Instant,
+        records: &[WifiRecord],
+        found: &Found,
+        controlled: Option<&DeviceId>,
+    ) {
+        self.controlled = controlled.cloned();
+        self.plugs.retain(|id, _| records.iter().any(|r| &r.id == id));
+        for record in records {
+            let Some(id) = DeviceId::parse(&record.id) else { continue };
+            if !on_usb(found, &id) {
+                continue;
+            }
+            let plug = self.plugs.entry(record.id.clone()).or_insert_with(|| Plug::new(now));
+            if now.saturating_duration_since(plug.last_on_usb) > RESTART_WINDOW {
+                *plug = Plug::new(now);
+            }
+            plug.last_on_usb = now;
         }
-        if w.off_wifi_on == usb_transport && !agent_started_on_this_usb {
-            return false;
-        }
-        !wifi_listed
-            && w.last_connect_failed
-            && w.reenabled_on != usb_transport
-            && (!agent_started_on_this_usb || !task_open)
     }
 
-    /// A re-enable is under way: the agent isn't started on the cable meanwhile (adbd is about to restart)
-    pub(crate) fn reenabling(&self) -> bool {
-        self.reenabling.is_some()
+    /// An agent runs, or is being started, on the phone `id`: in its plug-in, turning Wi-Fi back on would end it
+    pub(crate) fn agent_ran(&mut self, id: &DeviceId) {
+        if let Some(plug) = self.plugs.get_mut(&id.to_string()) {
+            plug.agent_started = true;
+        }
+    }
+
+    /// The phone `id` is the one controlled, on its cable, just plugged in: no agent yet and Wi-Fi not tried. It is
+    /// turned back on before anything else (which connects at once a phone still on port 5555), not connected plainly
+    fn awaits_reenable(&self, id: &DeviceId, found: &Found) -> bool {
+        self.controlled.as_ref() == Some(id)
+            && on_usb(found, id)
+            && self.plugs.get(&id.to_string()).is_some_and(|p| !p.reenable_tried && !p.agent_started)
+    }
+
+    /// Whether to turn Wi-Fi back on at `now` for the phone `id`, controlled and on its cable, whose address isn't
+    /// listed (`wifi_listed`). Once per plug-in: at once while no agent ran in it; else when the last connection failed
+    /// and no AI task is open (`task_open`: turning it on restarts adbd, which ends the agent). A phone found off Wi-Fi
+    /// is looked at again every [`OFF_WIFI_RETRY`] while no task is open. Never while another re-enable is under way
+    pub(crate) fn should_reenable(&self, now: Instant, id: &DeviceId, wifi_listed: bool, task_open: bool) -> bool {
+        let Some(plug) = self.plugs.get(&id.to_string()) else { return false };
+        if wifi_listed || self.reenabling.is_some() {
+            return false;
+        }
+        if !plug.reenable_tried {
+            let failed = self.watches.get(&id.to_string()).is_some_and(|w| w.last_connect_failed);
+            return !plug.agent_started || (failed && !task_open);
+        }
+        plug.off_wifi_retry.is_some_and(|at| now >= at) && !task_open
+    }
+
+    /// Wi-Fi is being turned back on for `id`: tried in this plug-in
+    fn tried_reenable(&mut self, id: &DeviceId) {
+        if let Some(plug) = self.plugs.get_mut(&id.to_string()) {
+            plug.reenable_tried = true;
+            plug.off_wifi_retry = None;
+        }
+    }
+
+    /// The phone `id` was found off Wi-Fi at `now`: looked at again [`OFF_WIFI_RETRY`] later. Whether it is the first
+    /// time in this plug-in (no agent ran yet)
+    fn found_off_wifi(&mut self, id: &DeviceId, now: Instant) -> bool {
+        let Some(plug) = self.plugs.get_mut(&id.to_string()) else { return false };
+        plug.off_wifi_retry = Some(now + OFF_WIFI_RETRY);
+        !plug.agent_started
+    }
+
+    /// A re-enable for the phone `id` is under way: its agent isn't started meanwhile (adbd is about to restart).
+    /// Another device's doesn't hold this one back
+    pub(crate) fn reenabling_for(&self, id: &DeviceId) -> bool {
+        self.reenabling.as_ref().is_some_and(|r| &r.id == id)
     }
 
     /// The device `id` is controlled, found at `now`
@@ -258,22 +330,26 @@ impl Keeper {
     }
 
     /// The re-enable that ended, if one did
-    async fn take_reenabled(&mut self) -> Option<(DeviceId, Option<u64>, Result<String, EnableError>)> {
+    async fn take_reenabled(&mut self) -> Option<(DeviceId, Result<String, EnableError>)> {
         if !self.reenabling.as_ref()?.task.is_finished() {
             return None;
         }
-        let Reenabling { id, usb_transport, task } = self.reenabling.take()?;
+        let Reenabling { id, task } = self.reenabling.take()?;
         let outcome = task.await.unwrap_or_else(|e| {
             Err(EnableError::Failed(ictl_l10n::trf!("重新打开的任务异常：{e}", "The re-enable task failed: {e}")))
         });
-        Some((id, usb_transport, outcome))
+        Some((id, outcome))
     }
 
-    /// For tests: the waits after failures are over, as if their time had passed
+    /// For tests: the waits after failures and the wait to look at a phone off Wi-Fi again are over, as if their time
+    /// had passed
     #[cfg(test)]
     pub(crate) fn hurry(&mut self) {
         for w in self.watches.values_mut() {
             w.next = None;
+        }
+        for plug in self.plugs.values_mut() {
+            plug.off_wifi_retry = plug.off_wifi_retry.map(|_| Instant::now());
         }
     }
 
@@ -301,14 +377,19 @@ impl Daemon {
         }
         let reloaded;
         let mut records = records;
-        if let Some((id, usb_transport, outcome)) = g.keeper.take_reenabled().await {
-            self.reenabled(g, &id, usb_transport, outcome).await;
+        if let Some((id, outcome)) = g.keeper.take_reenabled().await {
+            self.reenabled(g, &id, outcome).await;
             // its address may have changed since the round read the records: the old one isn't connected
             reloaded = self.wifi.load_all();
             records = &reloaded;
         }
+        let controlled = g.current.as_ref().map(|c| c.id.clone());
+        g.keeper.plugged(now, records, &g.found, controlled.as_ref());
         if let Some(c) = &g.current {
             g.keeper.controlling(&c.id, now);
+            if g.agent.on(&Conn::of(c)) {
+                g.keeper.agent_ran(&c.id);
+            }
         }
         for addr in g.keeper.due(now, records, &g.found, mine) {
             let Some(id) = records.iter().find(|r| r.address == addr).and_then(|r| DeviceId::parse(&r.id)) else {
@@ -322,47 +403,46 @@ impl Daemon {
             });
             g.keeper.connecting.push((addr, task));
         }
-        self.maybe_reenable(g, records);
+        self.maybe_reenable(g, records, now);
     }
 
-    /// Spawns turning Wi-Fi back on for the device controlled, when it is on its cable and should be
-    fn maybe_reenable(&self, g: &mut Inner, records: &[WifiRecord]) {
+    /// Spawns turning Wi-Fi back on for the device controlled, when it is on its cable and should be. The round is
+    /// woken when it ends, so an agent held back for it starts at once; a phone looked at again and still off Wi-Fi
+    /// doesn't wake it
+    fn maybe_reenable(&self, g: &mut Inner, records: &[WifiRecord], now: Instant) {
         let Some(c) = &g.current else { return };
         let Some((usb_serial, usb_transport)) = &c.read else { return };
         let Some(record) = records.iter().find(|r| r.id == c.id.to_string()) else { return };
         let wifi_listed = g.found.device(&c.id).is_some_and(|d| d.endpoints.iter().any(|e| e.serial == record.address));
-        let agent_started = g.agent.on(&Conn::of(c));
         let task_open = self.tasks.active().is_some();
-        if !g.keeper.should_reenable(&c.id, *usb_transport, wifi_listed, agent_started, task_open) {
+        if !g.keeper.should_reenable(now, &c.id, wifi_listed, task_open) {
             return;
         }
+        let held_back = g.keeper.awaits_reenable(&c.id, &g.found);
+        g.keeper.tried_reenable(&c.id);
         let usb = AdbTarget::new(usb_serial.clone(), *usb_transport);
         let (adb, wake, id) = (self.cfg.adb.clone(), self.wake.clone(), c.id.clone());
         let (records, record) = (WifiRecords::new(self.cfg.wifi_dir()), record.clone());
         let task = tokio::spawn(async move {
             let outcome = reenable(&adb, &usb, &id, &records, record).await;
-            wake.notify_one();
+            if held_back || !matches!(outcome, Err(EnableError::NotOnWifi(_))) {
+                wake.notify_one();
+            }
             outcome
         });
-        g.keeper.reenabling = Some(Reenabling { id: c.id.clone(), usb_transport: *usb_transport, task });
+        g.keeper.reenabling = Some(Reenabling { id: c.id.clone(), task });
     }
 
-    /// Turning Wi-Fi back on for `id`, through the cable on adb's transport `usb_transport`, ended with `outcome`. Done:
-    /// logged (no alert: whoever plugged the phone in is there), and the agent of a device controlled moves to Wi-Fi.
-    /// Off Wi-Fi: logged once for this cable connection, tried again later. Anything else: not again on this connection
-    async fn reenabled(
-        &self,
-        g: &mut Inner,
-        id: &DeviceId,
-        usb_transport: Option<u64>,
-        outcome: Result<String, EnableError>,
-    ) {
+    /// Turning Wi-Fi back on for `id` ended with `outcome`. Done: logged (no alert: whoever plugged the phone in is
+    /// there), and the agent of a device controlled moves to Wi-Fi. Off Wi-Fi: logged the first time in this plug-in,
+    /// looked at again later. Anything else: logged, not tried again in this plug-in
+    async fn reenabled(&self, g: &mut Inner, id: &DeviceId, outcome: Result<String, EnableError>) {
         let label = ictl_l10n::in_own_lang(|| device_label(&g.found.info(id)));
-        let Some(w) = g.keeper.watches.get_mut(&id.to_string()) else { return };
         let addr = match outcome {
             Ok(addr) => {
-                w.reenabled_on = usb_transport;
-                (w.failures, w.next, w.last_connect_failed, w.off_wifi_on) = (0, None, false, None);
+                if let Some(w) = g.keeper.watches.get_mut(&id.to_string()) {
+                    (w.failures, w.next, w.last_connect_failed) = (0, None, false);
+                }
                 tracing::info!(
                     "{}",
                     ictl_l10n::log_trf!("已重新打开 {label} 的 Wi-Fi 控制", "Re-enabled Wi-Fi for {label}")
@@ -370,8 +450,7 @@ impl Daemon {
                 addr
             }
             Err(EnableError::NotOnWifi(_)) => {
-                if w.off_wifi_on != usb_transport {
-                    w.off_wifi_on = usb_transport;
+                if g.keeper.found_off_wifi(id, Instant::now()) {
                     tracing::info!(
                         "{}",
                         ictl_l10n::log_trf!(
@@ -383,7 +462,6 @@ impl Daemon {
                 return;
             }
             Err(EnableError::Failed(e)) => {
-                w.reenabled_on = usb_transport;
                 tracing::warn!(
                     "{}",
                     ictl_l10n::log_trf!(
@@ -526,47 +604,84 @@ mod tests {
         assert_eq!(k.due(late, &records, &on_cable(PHONE), &all), [WIFI]);
     }
 
-    /// The keeper after a connection to [`WIFI`] failed
-    fn failed_once() -> Keeper {
+    /// The keeper with [`PHONE`] controlled and plugged in at `t0`, after a connection to [`WIFI`] failed
+    fn plugged_in(t0: Instant) -> Keeper {
         let mut k = Keeper::default();
-        k.due(Instant::now(), &[record(PHONE, WIFI)], &Found::default(), &all);
+        let records = [record(PHONE, WIFI)];
+        k.due(t0, &records, &Found::default(), &all);
         k.connected(WIFI, ConnectOutcome::Failed);
+        k.plugged(t0, &records, &on_cable(PHONE), Some(&id(PHONE)));
         k
     }
 
     #[test]
-    fn reenable_once_per_usb_connection() {
-        let mut k = failed_once();
+    fn reenable_once_per_plug_session() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let records = [record(PHONE, WIFI)];
+        let mut k = plugged_in(t0);
         let phone = id(PHONE);
-        assert!(k.should_reenable(&phone, Some(1), false, false, false));
-        k.watches.get_mut(PHONE).unwrap().reenabled_on = Some(1);
-        assert!(!k.should_reenable(&phone, Some(1), false, false, false));
-        assert!(k.should_reenable(&phone, Some(3), false, false, false));
-        // its address listed, or never failed, or not remembered: no
-        assert!(!k.should_reenable(&phone, Some(3), true, false, false));
-        assert!(!Keeper::default().should_reenable(&phone, Some(3), false, false, false));
-        assert!(!k.should_reenable(&id(OTHER), Some(3), false, false, false));
+        assert!(k.should_reenable(t0, &phone, false, false));
+        k.tried_reenable(&phone);
+        assert!(!k.should_reenable(t0, &phone, false, false), "once");
+        // adbd restarted by it: off the cable a few seconds, back on another transport, the same plug-in
+        k.plugged(t0 + s(5), &records, &Found::default(), Some(&phone));
+        k.plugged(t0 + s(8), &records, &on_cable(PHONE), Some(&phone));
+        assert!(!k.should_reenable(t0 + s(8), &phone, false, false), "the same plug-in");
+        // unplugged longer than the restart window, then plugged in: a new one
+        k.plugged(t0 + s(30), &records, &on_cable(PHONE), Some(&phone));
+        assert!(k.should_reenable(t0 + s(30), &phone, false, false));
+        // its address listed, or not remembered (no plug-in): no
+        assert!(!k.should_reenable(t0 + s(30), &phone, true, false));
+        assert!(!Keeper::default().should_reenable(t0, &phone, false, false));
+        assert!(!k.should_reenable(t0, &id(OTHER), false, false));
+    }
+
+    #[test]
+    fn a_phone_just_plugged_in_is_reenabled_rather_than_connected() {
+        let t0 = Instant::now();
+        let records = [record(PHONE, WIFI)];
+        let mut k = Keeper::default();
+        k.plugged(t0, &records, &on_cable(PHONE), Some(&id(PHONE)));
+        // never connected yet: turned back on at once, its address not connected plainly meanwhile
+        assert!(k.should_reenable(t0, &id(PHONE), false, true), "no agent to lose, a task or not");
+        assert!(k.due(t0, &records, &on_cable(PHONE), &all).is_empty());
+        // not the device controlled: connected as any other
+        k.plugged(t0, &records, &on_cable(PHONE), None);
+        assert_eq!(k.due(t0, &records, &on_cable(PHONE), &all), [WIFI]);
     }
 
     #[test]
     fn reenable_waits_for_no_task_once_the_agent_started() {
-        let k = failed_once();
+        let t0 = Instant::now();
+        let mut k = plugged_in(t0);
         let phone = id(PHONE);
-        assert!(!k.should_reenable(&phone, Some(1), false, true, true));
-        assert!(k.should_reenable(&phone, Some(1), false, true, false));
-        assert!(k.should_reenable(&phone, Some(1), false, false, true));
+        k.agent_ran(&phone);
+        assert!(!k.should_reenable(t0, &phone, false, true));
+        assert!(k.should_reenable(t0, &phone, false, false));
+        // the agent started, then failed: still started in this plug-in
+        assert!(!k.should_reenable(t0, &phone, false, true));
+        // and the address is connected plainly
+        assert_eq!(k.due(t0 + BACKOFF[0], &[record(PHONE, WIFI)], &on_cable(PHONE), &all), [WIFI]);
     }
 
     #[test]
-    fn off_wifi_is_tried_again_only_once_the_agent_started() {
-        let mut k = failed_once();
+    fn off_wifi_is_looked_at_again_every_minute_without_a_task() {
+        let t0 = Instant::now();
+        let mut k = plugged_in(t0);
         let phone = id(PHONE);
-        k.watches.get_mut(PHONE).unwrap().off_wifi_on = Some(1);
-        assert!(!k.should_reenable(&phone, Some(1), false, false, false), "the agent starts first");
-        assert!(k.should_reenable(&phone, Some(1), false, true, false));
-        assert!(!k.should_reenable(&phone, Some(1), false, true, true));
-        // plugged in again
-        assert!(k.should_reenable(&phone, Some(2), false, false, false));
+        k.tried_reenable(&phone);
+        assert!(k.found_off_wifi(&phone, t0), "the first time: logged");
+        k.agent_ran(&phone);
+        assert!(!k.should_reenable(t0, &phone, false, false));
+        let later = t0 + OFF_WIFI_RETRY;
+        assert!(!k.should_reenable(later - Duration::from_millis(1), &phone, false, false));
+        assert!(k.should_reenable(later, &phone, false, false));
+        assert!(!k.should_reenable(later, &phone, false, true), "not while a task is open");
+        k.tried_reenable(&phone);
+        assert!(!k.found_off_wifi(&phone, later), "again: not logged");
+        assert!(!k.should_reenable(later, &phone, false, false));
+        assert!(k.should_reenable(later + OFF_WIFI_RETRY, &phone, false, false));
     }
 
     #[test]
