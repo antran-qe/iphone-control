@@ -13,7 +13,8 @@
 //! recorded ([`FakeAdb::hosts`]). The device services `tcpip:<port>` and `usb:` answer as adbd does
 //! (`restarting in TCP mode port: <port>`, `restarting in USB mode`) and close, or are refused where the endpoint
 //! says so ([`FakeEndpoint::refuses`]); they are recorded either way ([`FakeAdb::services`]), and the listing doesn't
-//! change. Any other service (`sync:`, `tcp:`) is refused.
+//! change, unless the endpoint cuts that service ([`FakeEndpoint::cut`]). Any other service (`sync:`, `tcp:`) is
+//! refused.
 //! Every connection reads all the client sends before it ends (macOS turns unread bytes into a reset).
 
 use std::net::SocketAddr;
@@ -39,6 +40,9 @@ pub(crate) struct FakeEndpoint {
     shells: Vec<(String, String)>,
     /// The restart services (`tcpip:<port>`, `usb:`) adbd refuses here
     refused: Vec<String>,
+    /// A restart service whose stream is cut before adbd says it restarts, and what the endpoint is after it
+    /// ([`FakeEndpoint::cut`])
+    cut: Option<(String, Option<Box<FakeEndpoint>>)>,
 }
 
 impl FakeEndpoint {
@@ -53,6 +57,7 @@ impl FakeEndpoint {
             props_fail: false,
             shells: Vec::new(),
             refused: Vec::new(),
+            cut: None,
         }
     }
 
@@ -81,6 +86,13 @@ impl FakeEndpoint {
     /// adbd refuses the restart service `service` (`usb:`, `tcpip:5555`): it is still recorded
     pub(crate) fn refuses(mut self, service: &str) -> Self {
         self.refused.push(service.into());
+        self
+    }
+
+    /// adbd restarts on the restart service `service` but its stream ends before it says so (cut as adbd restarted):
+    /// still recorded, and the endpoint is `then` from there on (no longer listed when `None`)
+    pub(crate) fn cut(mut self, service: &str, then: Option<FakeEndpoint>) -> Self {
+        self.cut = Some((service.into(), then.map(Box::new)));
         self
     }
 
@@ -421,6 +433,23 @@ async fn serve(
                     shared.lock().unwrap().services.push(service.clone());
                     if endpoint.refused.contains(&service) {
                         s.write_all(&[b"FAIL".to_vec(), block("closed")].concat()).await.unwrap();
+                        return drain(s).await;
+                    }
+                    if let Some((_, then)) = endpoint.cut.as_ref().filter(|(cut, _)| *cut == service) {
+                        {
+                            let mut shared = shared.lock().unwrap();
+                            let at = shared.endpoints.iter().position(|e| wanted.is(e));
+                            match (at, then) {
+                                (Some(i), Some(then)) => shared.endpoints[i] = (**then).clone(),
+                                (Some(i), None) => {
+                                    shared.endpoints.remove(i);
+                                }
+                                (None, _) => {}
+                            }
+                        }
+                        notify.send_modify(|n| *n += 1);
+                        s.write_all(b"OKAY").await.unwrap();
+                        let _ = s.shutdown().await;
                         return drain(s).await;
                     }
                     s.write_all(&[b"OKAY".to_vec(), words.into_bytes()].concat()).await.unwrap();

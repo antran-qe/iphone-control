@@ -242,6 +242,62 @@ async fn a_port_that_cant_be_closed_is_said_to_stay_open() {
     s.finish().await;
 }
 
+/// [`phone_on_usb`] whose `tcpip:5555` stream is cut as adbd restarts, the phone back on the cable on transport 3 as
+/// `then` makes it
+fn cut_by_tcpip(then: impl FnOnce(FakeEndpoint) -> FakeEndpoint) -> FakeEndpoint {
+    phone_on_usb(1).cut("tcpip:5555", Some(then(phone_on_usb(3))))
+}
+
+/// `tcpip:` failed but adbd did restart on port 5555: carried on as a port opened here, so Wi-Fi is turned on
+#[tokio::test]
+async fn a_tcpip_error_after_adbd_restarted_on_5555_carries_on() {
+    let s = setup(vec![cut_by_tcpip(|p| p.prop("service.adb.tcp.port", "5555"))]).await;
+    let text = s.wifi(Some(PHONE), true).await.unwrap();
+    assert!(text.starts_with("Enabled Wi-Fi control for"), "{text}");
+    assert_eq!(s.adb.services(), ["tcpip:5555"]);
+    assert_eq!(s.record().map(|r| r.address), Some(WIFI.into()));
+    s.finish().await;
+}
+
+/// ... and a step that fails after it closes the port again, as for any port opened here
+#[tokio::test]
+async fn a_tcpip_error_after_adbd_restarted_on_5555_closes_the_port_when_what_follows_fails() {
+    let s = setup(vec![cut_by_tcpip(|p| p.prop("service.adb.tcp.port", "5555"))]).await;
+    s.adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let e = s.wifi(Some(PHONE), true).await.unwrap_err();
+    assert_eq!(e, MISMATCH);
+    assert_eq!(s.adb.services(), ["tcpip:5555", "usb:"]);
+    assert_eq!(s.record(), None);
+    s.finish().await;
+}
+
+/// `tcpip:` failed and the phone's port can't be read after it: said that port 5555 may stay open
+#[tokio::test]
+async fn a_tcpip_error_with_the_port_unreadable_says_it_may_stay_open() {
+    let s = setup(vec![cut_by_tcpip(FakeEndpoint::props_fail)]).await;
+    let e = s.wifi(Some(PHONE), true).await.unwrap_err();
+    assert_eq!(
+        e,
+        "Couldn't have the phone accept adb on port 5555: adb: \nPort 5555 on the phone may stay open until iphone-control \
+         wifi off or its next reboot."
+    );
+    assert_eq!(s.adb.services(), ["tcpip:5555"]);
+    assert!(s.adb.hosts().is_empty(), "{:?}", s.adb.hosts());
+    assert_eq!(s.record(), None);
+    s.finish().await;
+}
+
+/// `tcpip:` refused and the phone still on USB only: the error alone, nothing said of a port that isn't open
+#[tokio::test]
+async fn a_refused_tcpip_on_a_phone_still_on_usb_is_the_error_alone() {
+    let s = setup(vec![phone_on_usb(1).refuses("tcpip:5555")]).await;
+    let e = s.wifi(Some(PHONE), true).await.unwrap_err();
+    assert_eq!(e, "Couldn't have the phone accept adb on port 5555: adb: closed");
+    assert_eq!(s.adb.services(), ["tcpip:5555"]);
+    assert_eq!(s.record(), None);
+    s.finish().await;
+}
+
 #[tokio::test]
 async fn wifi_on_refuses_an_emulator() {
     let s = setup(vec![emulator("emulator-5554", "ictl-ci", 1)]).await;

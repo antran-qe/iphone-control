@@ -208,16 +208,25 @@ impl Adb {
 
     /// Open `service` on `target` and read adbd's words to the end of the stream (adbd closes it
     /// as it restarts): `Ok` when they contain `expect`, else [`AdbError::Failed`] with them.
+    /// Words that said `expect` before the stream broke or the wait ran out are `Ok` too: adbd
+    /// said it restarts, and its restart is what cuts the stream.
     async fn restart_service(&self, target: AdbTarget, service: &str, expect: &str) -> Result<(), AdbError> {
-        let text = tokio::time::timeout(RESTART_WAIT, async {
+        let mut out = Vec::new();
+        let read = tokio::time::timeout(RESTART_WAIT, async {
             let mut stream = self.open(&target, service).await?;
-            let mut out = Vec::new();
             stream.read_to_end(&mut out).await?;
-            Ok::<_, AdbError>(String::from_utf8_lossy(&out).into_owned())
+            Ok::<_, AdbError>(())
         })
-        .await
-        .map_err(|_| AdbError::Io(io::ErrorKind::TimedOut.into()))??;
-        if text.contains(expect) { Ok(()) } else { Err(AdbError::Failed(text.trim().to_string())) }
+        .await;
+        let text = String::from_utf8_lossy(&out);
+        if text.contains(expect) {
+            return Ok(());
+        }
+        match read {
+            Err(_) => Err(AdbError::Io(io::ErrorKind::TimedOut.into())),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(())) => Err(AdbError::Failed(text.trim().to_string())),
+        }
     }
 
     /// Connect, send `cmd`, and read the status: what every request starts with.

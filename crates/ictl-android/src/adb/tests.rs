@@ -1400,3 +1400,32 @@ async fn usb_opens_the_service() {
     assert!(server.adb().usb(AdbTarget::new("0A1B2C3D4E5F", Some(7))).await.is_ok());
     server.finish().await;
 }
+
+/// A server that takes `tcpip:5555` on transport 7, writes `text`, and then resets the connection
+/// (adbd restarting cuts it): an I/O error at the client once what was written has been read.
+async fn cut_restart_server(text: &'static str) -> FakeAdb {
+    FakeAdb::start(move |mut conn| async move {
+        let (_, got) = accept_service_on(&mut conn).await;
+        assert_eq!(got, "tcpip:5555");
+        conn.stream.write_all(text.as_bytes()).await.unwrap();
+        conn.stream.flush().await.unwrap();
+        // what was written is read before the reset comes
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        conn.stream.set_zero_linger().unwrap();
+    })
+    .await
+}
+
+/// adbd said it restarts, then the stream broke: it did restart, so that is success. A stream
+/// that broke before it said so is the error it was.
+#[tokio::test]
+async fn a_restart_said_before_the_stream_broke_is_success() {
+    let server = cut_restart_server("restarting in TCP mode port: 5555\n").await;
+    assert!(server.adb().tcpip(AdbTarget::new("0A1B2C3D4E5F", Some(7)), 5555).await.is_ok());
+    server.finish().await;
+
+    let server = cut_restart_server("").await;
+    let err = server.adb().tcpip(AdbTarget::new("0A1B2C3D4E5F", Some(7)), 5555).await.unwrap_err();
+    assert!(matches!(&err, AdbError::Io(_)), "{err:?}");
+    server.finish().await;
+}

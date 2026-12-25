@@ -363,7 +363,9 @@ impl From<EnableError> for String {
 /// Turn adb over Wi-Fi on for the phone `id`, reached on the cable at `usb`: its Wi-Fi address read, adbd restarted on
 /// port 5555 unless it listens there already (then waited for on the cable again), the address connected and waited
 /// for, and checked to be this phone (another one there is disconnected). A step after the port was opened here that
-/// fails closes it again ([`close_port`]): never left open without saying so
+/// fails closes it again ([`close_port`]): never left open without saying so. A `tcpip:` that errors may still have
+/// restarted adbd on the port: once the phone is back on the cable, a port of 5555 carries on as opened here, and a
+/// port that can't be read is said to be maybe open
 pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Result<Opened, EnableError> {
     let unread = |e: AdbError| {
         EnableError::Failed(ictl_l10n::trf!("经 USB 读手机失败：{e}", "Reading the phone over USB failed: {e}"))
@@ -388,16 +390,42 @@ pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Resu
             .map(|()| Opened { address, fresh })
             .map_err(EnableError::Failed);
     }
-    adb.tcpip(usb, WIFI_PORT).await.map_err(|e| {
-        EnableError::Failed(ictl_l10n::trf!(
+    if let Err(e) = adb.tcpip(usb, WIFI_PORT).await {
+        let error = ictl_l10n::trf!(
             "没能让手机在 {WIFI_PORT} 端口上接受 adb：{e}",
             "Couldn't have the phone accept adb on port {WIFI_PORT}: {e}"
-        ))
-    })?;
+        );
+        // adbd may have restarted on the port all the same: what it says once it is back on the cable decides
+        match port_after_failed_tcpip(adb, usb).await {
+            Some(port) if port == WIFI_PORT.to_string() => {}
+            Some(_) => return Err(EnableError::Failed(error)),
+            None => {
+                let open = ictl_l10n::tr!(
+                    "手机上的 5555 端口可能仍开着，直到运行 iphone-control wifi off 或手机下次重启。",
+                    "Port 5555 on the phone may stay open until iphone-control wifi off or its next reboot."
+                );
+                return Err(EnableError::Failed(format!("{error}\n{open}")));
+            }
+        }
+    }
     match connect_checked(adb, usb, id, &address, true).await {
         Ok(()) => Ok(Opened { address, fresh }),
         Err(e) => Err(EnableError::Failed(close_port(adb, usb, e).await)),
     }
+}
+
+/// The port adbd listens on (`TCP_PORT_PROP`, trimmed) after `tcpip:` failed on the cable `usb`: read once the phone
+/// is listed usable on the cable again (by its serial, adbd may be on another transport), waited for up to
+/// [`LISTED_WAIT`]. `None` when it isn't back or can't be read
+async fn port_after_failed_tcpip(adb: &Adb, usb: &AdbTarget) -> Option<String> {
+    let cable = wait_listed(adb, |l| {
+        l.iter().find(|e| e.serial == usb.serial() && e.state == EndpointState::Device).map(AdbTarget::from)
+    })
+    .await?;
+    let port = within(ADB_TIMEOUT, adb.getprop(&cable, TCP_PORT_PROP)).await;
+    port.inspect_err(|e| tracing::info!("reading {TCP_PORT_PROP} after tcpip failed: {e}"))
+        .ok()
+        .map(|p| p.trim().to_owned())
 }
 
 /// The phone at `usb` reached at `addr` and checked to be `id`. `restarted`: adbd was just restarted on the port,
