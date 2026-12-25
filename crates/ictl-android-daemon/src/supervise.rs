@@ -451,7 +451,7 @@ impl Daemon {
             Health::NotRunning
         } else {
             match &g.agent.running {
-                // its shell ended: gone, started again without waiting for missed checks ([`AgentMachine::shell_ended`])
+                // its shell ended: gone, started again without missed checks ([`AgentMachine::shell_ended`])
                 Some(a) if a.conn == conn && a.ended.load(Ordering::SeqCst) => {
                     g.agent.running = None;
                     ended = true;

@@ -9,10 +9,11 @@
 //! second one would be a double tap. [`U2Error::delivery`] tells the caller what it may assume.
 //!
 //! A read (`/status`, the tree, a screenshot, an element's attributes, the device info) goes to
-//! the read target when one is set (but the health check's `/status`, [`U2Client::status_on_agent`]) ([`U2Client::set_read_target`]: USB while the agent runs over
+//! the read target when one is set ([`U2Client::set_read_target`]: USB while the agent runs over
 //! Wi-Fi). A read whose stream failed there is asked once more of the agent's own target; a read
 //! changes nothing on the device, so asking twice is safe. A read the agent itself refused is not
-//! asked again.
+//! asked again. The health check's `/status` goes to the agent's own target
+//! ([`U2Client::status_on_agent`]), where inputs go.
 
 use crate::adb::{Adb, AdbError, AdbStream, AdbTarget};
 use crate::http::{self, HttpError};

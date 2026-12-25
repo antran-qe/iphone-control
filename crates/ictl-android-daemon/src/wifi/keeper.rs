@@ -135,9 +135,9 @@ fn listed(found: &Found, address: &str) -> bool {
 
 impl Keeper {
     /// The addresses to connect at `now`: each record whose phone is this instance's to keep (`mine`), adb doesn't
-    /// list, isn't left alone since another phone answered there, is not being connected or turned back on now (nor about to be:
-    /// the phone controlled, just plugged in, [`Self::awaits_reenable`]), and whose wait since the last failure is
-    /// over. Each one returned counts as tried at `now`
+    /// list, isn't left alone since another phone answered there, is not being connected or turned back on now (nor
+    /// about to be: the phone controlled, just plugged in, [`Self::awaits_reenable`]), and whose wait since the last
+    /// failure is over. Each one returned counts as tried at `now`
     pub(crate) fn due(
         &mut self,
         now: Instant,
@@ -220,8 +220,9 @@ impl Keeper {
     }
 
     /// adb lists `addr`, remembered for a phone of this instance's (`mine`), as another phone's (adb connects a lost
-    /// address again by itself, to whoever has it now): whether it is to be disconnected now, as [`ConnectOutcome::OtherPhone`].
-    /// Not when the record's phone is already left alone, or a connection or disconnection to `addr` is under way
+    /// address again by itself, to whoever has it now): whether it is to be disconnected now, as
+    /// [`ConnectOutcome::OtherPhone`]. Not when the record's phone is already left alone, or a connection or
+    /// disconnection to `addr` is under way
     pub(crate) fn taken(&self, addr: &str, records: &[WifiRecord], mine: &dyn Fn(&DeviceId) -> bool) -> bool {
         let Some(id) = records.iter().find(|r| r.address == addr).and_then(|r| DeviceId::parse(&r.id)) else {
             return false;
@@ -230,8 +231,8 @@ impl Keeper {
         !stopped && !self.connecting.iter().any(|(a, _)| a == addr) && mine(&id)
     }
 
-    /// Stops the connections under way to `addr`: Wi-Fi is being turned back on there, and a reconnection waiting for it
-    /// to be listed would disconnect the new link when adbd's restart outlasts its wait
+    /// Stops the connections under way to `addr`: Wi-Fi is being turned back on there, and a reconnection waiting for
+    /// it to be listed would disconnect the new link when adbd's restart outlasts its wait
     fn stop_connecting(&mut self, addr: &str) {
         self.connecting.retain(|(a, task)| {
             let gone = a == addr;
