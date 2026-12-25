@@ -78,15 +78,17 @@ impl Daemon {
         // held across the whole change: nothing else starts on the phone meanwhile
         let _lease = self.wifi_lease(g, &id, &info, &label).await?;
         let usb = usb_target(g, &id)?;
-        let addr = enable_on(&self.cfg.adb, &usb, &id).await?;
+        let opened = enable_on(&self.cfg.adb, &usb, &id).await?;
+        let addr = opened.address;
         let record = WifiRecord { id: id.to_string(), address: addr.clone(), enabled_at: unix_now() };
         if let Err(e) = self.wifi.save(&record) {
-            // not remembered, it would be ignored: not left connected either
+            // not remembered, it would be ignored: not left connected, nor the port left open by this call
             let _ = within(ADB_TIMEOUT, self.cfg.adb.disconnect(&addr)).await;
-            return Err(ictl_l10n::trf!(
+            let error = ictl_l10n::trf!(
                 "Wi-Fi 记录没能写下（{e}），没有打开 Wi-Fi 控制",
                 "The Wi-Fi record couldn't be written ({e}); Wi-Fi control isn't on"
-            ));
+            );
+            return Err(if opened.fresh { close_port(&self.cfg.adb, &usb, error).await } else { error });
         }
         let log_label = ictl_l10n::in_own_lang(|| device_label(&info));
         tracing::info!(
@@ -152,6 +154,12 @@ impl Daemon {
             && let Err(e) = within(ADB_TIMEOUT, adb.disconnect(&r.address)).await
         {
             tracing::info!("disconnecting {} failed: {e}", r.address);
+        }
+        if only_wifi {
+            // a deliberate cut, as the iOS daemon's `offline`: the device let go of now (the state published says so at
+            // once), its going away never told
+            g.alerts.offline.let_go(&id);
+            self.round(g).await;
         }
         let log_label = ictl_l10n::in_own_lang(|| device_label(&info));
         tracing::info!(
@@ -323,10 +331,19 @@ impl Daemon {
     }
 }
 
+/// What [`enable_on`] gave
+pub(crate) struct Opened {
+    /// Where adb reaches the phone now: `<ip>:5555`
+    pub(crate) address: String,
+    /// Port 5555 was opened by this call (`tcpip:` sent): to be closed again when what follows fails ([`close_port`])
+    pub(crate) fresh: bool,
+}
+
 /// Turn adb over Wi-Fi on for the phone `id`, reached on the cable at `usb`: its Wi-Fi address read, adbd restarted on
 /// port 5555 unless it listens there already (then waited for on the cable again), the address connected and waited
-/// for, and checked to be this phone (another one there is disconnected). The address (`<ip>:5555`)
-pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Result<String, String> {
+/// for, and checked to be this phone (another one there is disconnected). A step after the port was opened here that
+/// fails closes it again ([`close_port`]): never left open without saying so
+pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Result<Opened, String> {
     let unread = |e: AdbError| ictl_l10n::trf!("经 USB 读手机失败：{e}", "Reading the phone over USB failed: {e}");
     // `ip` exits non-zero without a wlan0: no address either way
     let out = adb.shell(usb, IP_CMD, ADB_TIMEOUT).await.map_err(unread)?;
@@ -337,16 +354,28 @@ pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Resu
         )
         .into());
     };
-    let addr = address(ip);
+    let address = address(ip);
     let port = within(ADB_TIMEOUT, adb.getprop(usb, TCP_PORT_PROP)).await.map_err(unread)?;
-    let restarted = port.trim() != WIFI_PORT.to_string();
+    let fresh = port.trim() != WIFI_PORT.to_string();
+    if !fresh {
+        return connect_checked(adb, usb, id, &address, false).await.map(|()| Opened { address, fresh });
+    }
+    adb.tcpip(usb, WIFI_PORT).await.map_err(|e| {
+        ictl_l10n::trf!(
+            "没能让手机在 {WIFI_PORT} 端口上接受 adb：{e}",
+            "Couldn't have the phone accept adb on port {WIFI_PORT}: {e}"
+        )
+    })?;
+    match connect_checked(adb, usb, id, &address, true).await {
+        Ok(()) => Ok(Opened { address, fresh }),
+        Err(e) => Err(close_port(adb, usb, e).await),
+    }
+}
+
+/// The phone at `usb` reached at `addr` and checked to be `id`. `restarted`: adbd was just restarted on the port,
+/// waited for on the cable, and the connection tried again while it starts to listen
+async fn connect_checked(adb: &Adb, usb: &AdbTarget, id: &DeviceId, addr: &str, restarted: bool) -> Result<(), String> {
     if restarted {
-        adb.tcpip(usb, WIFI_PORT).await.map_err(|e| {
-            ictl_l10n::trf!(
-                "没能让手机在 {WIFI_PORT} 端口上接受 adb：{e}",
-                "Couldn't have the phone accept adb on port {WIFI_PORT}: {e}"
-            )
-        })?;
         let usable = |l: &[Endpoint]| l.iter().any(|e| e.serial == usb.serial() && e.state == EndpointState::Device);
         if wait_listed(adb, |l| usable(l).then_some(())).await.is_none() {
             return Err(ictl_l10n::tr!(
@@ -356,10 +385,9 @@ pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Resu
             .into());
         }
     }
-    // adbd may still be starting to listen on the port after a restart: tried again until it answers, then only
     let deadline = Instant::now() + LISTED_WAIT;
     loop {
-        match within(ADB_TIMEOUT, adb.connect(&addr)).await {
+        match within(ADB_TIMEOUT, adb.connect(addr)).await {
             Ok(()) => break,
             Err(_) if restarted && Instant::now() < deadline => tokio::time::sleep(POLL).await,
             Err(e) => return Err(ictl_l10n::trf!("连不上 {addr}：{e}", "Couldn't connect to {addr}: {e}")),
@@ -369,7 +397,7 @@ pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Resu
         l.iter().find(|e| e.serial == addr && e.state == EndpointState::Device).map(AdbTarget::from)
     });
     let Some(target) = listed.await else {
-        let _ = within(ADB_TIMEOUT, adb.disconnect(&addr)).await;
+        let _ = within(ADB_TIMEOUT, adb.disconnect(addr)).await;
         return Err(ictl_l10n::trf!(
             "{addr} 10 秒内没有变成可用，已断开：确认手机和这台电脑在同一网络后重试",
             "{addr} wasn't usable within 10 s and was disconnected: check that the phone and this computer are on the same network, then retry"
@@ -377,9 +405,9 @@ pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Resu
     };
     let serial = within(ADB_TIMEOUT, adb.getprop(&target, "ro.serialno")).await.map(|s| s.trim().to_owned());
     match serial {
-        Ok(s) if DeviceId::Real(s.clone()) == *id => Ok(addr),
+        Ok(s) if DeviceId::Real(s.clone()) == *id => Ok(()),
         other => {
-            let _ = within(ADB_TIMEOUT, adb.disconnect(&addr)).await;
+            let _ = within(ADB_TIMEOUT, adb.disconnect(addr)).await;
             Err(match other {
                 Ok(s) => ictl_l10n::trf!(
                     "{addr} 上是另一台设备（{s}，不是 {id}），已断开：检查手机的 Wi-Fi 后重试",
@@ -392,6 +420,28 @@ pub(crate) async fn enable_on(adb: &Adb, usb: &AdbTarget, id: &DeviceId) -> Resu
             })
         }
     }
+}
+
+/// Turning Wi-Fi on failed (`error`) after port 5555 was opened: closed again with `usb:` on the phone's cable (found
+/// again by its serial, adbd may be on another transport), once and bounded. `error`, with what stays open when it
+/// couldn't be
+pub(crate) async fn close_port(adb: &Adb, usb: &AdbTarget, error: String) -> String {
+    let closed = async {
+        let listed = within(ADB_TIMEOUT, adb.devices()).await.ok()?;
+        let cable = listed.iter().find(|e| e.serial == usb.serial() && e.state == EndpointState::Device)?;
+        within(ADB_TIMEOUT, adb.usb(AdbTarget::from(cable)))
+            .await
+            .inspect_err(|e| tracing::info!("closing port {WIFI_PORT} failed: {e}"))
+            .ok()
+    };
+    if closed.await.is_some() {
+        return error;
+    }
+    let open = ictl_l10n::tr!(
+        "手机上的 5555 端口仍开着，直到运行 iphone-control wifi off 或手机下次重启。",
+        "Port 5555 on the phone stays open until iphone-control wifi off or its next reboot."
+    );
+    format!("{error}\n{open}")
 }
 
 /// What `found` gives once adb lists it, read every [`POLL`] for up to [`LISTED_WAIT`]; `None` past that

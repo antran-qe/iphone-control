@@ -201,6 +201,34 @@ async fn wifi_on_refuses_another_phone_at_that_address() {
     let listed = s.adb.adb().devices().await.unwrap();
     assert!(listed.iter().all(|e| e.serial != WIFI), "no longer connected: {listed:?}");
     assert_eq!(s.record(), None);
+    assert!(s.adb.services().is_empty(), "the port was open before: left so");
+    s.finish().await;
+}
+
+const MISMATCH: &str = "Another device answers at 192.0.2.10:5555 (0F0F0F0F0F0F, not 0A1B2C3D4E5F) and was \
+                        disconnected: check the phone's Wi-Fi and retry";
+
+#[tokio::test]
+async fn a_failed_wifi_on_closes_the_port_it_opened() {
+    let s = setup(vec![phone_on_usb(1)]).await;
+    s.adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let e = s.wifi(Some(PHONE), true).await.unwrap_err();
+    assert_eq!(e, MISMATCH);
+    assert_eq!(s.adb.services(), ["tcpip:5555", "usb:"]);
+    assert_eq!(s.record(), None);
+    s.finish().await;
+}
+
+#[tokio::test]
+async fn a_port_that_cant_be_closed_is_said_to_stay_open() {
+    let s = setup(vec![phone_on_usb(1).refuses("usb:")]).await;
+    s.adb.on_connect(WIFI, Ok(phone_on_wifi("0F0F0F0F0F0F", WIFI, 2)));
+    let e = s.wifi(Some(PHONE), true).await.unwrap_err();
+    assert_eq!(
+        e,
+        format!("{MISMATCH}\nPort 5555 on the phone stays open until iphone-control wifi off or its next reboot.")
+    );
+    assert_eq!(s.adb.services(), ["tcpip:5555", "usb:"]);
     s.finish().await;
 }
 
@@ -293,7 +321,7 @@ async fn wifi_off_removes_the_record_disconnects_and_closes_the_port() {
     assert!(s.record().is_some());
     let text = s.wifi(None, false).await.unwrap();
     assert_eq!(text, "Disabled Wi-Fi control for Pixel 8a (Pixel 8a Android 16, 0A1B2C3D4E5F)");
-    assert_eq!(s.adb.services().last().map(String::as_str), Some("usb:"));
+    assert_eq!(s.adb.services(), ["usb:"]);
     assert_eq!(s.adb.hosts(), [format!("host:disconnect:{WIFI}")]);
     assert_eq!(s.record(), None);
     s.finish().await;
@@ -301,7 +329,12 @@ async fn wifi_off_removes_the_record_disconnects_and_closes_the_port() {
 
 #[tokio::test]
 async fn wifi_off_over_wifi_alone_says_the_phone_is_offline_now() {
-    let s = setup_with(vec![phone_on_wifi(PHONE, WIFI, 2)], |cfg| remember(cfg, PHONE, WIFI)).await;
+    let s = setup_with(vec![phone_on_wifi(PHONE, WIFI, 2)], |cfg| {
+        remember(cfg, PHONE, WIFI);
+        cfg.offline_alert = Duration::from_millis(1);
+    })
+    .await;
+    assert_eq!(s.d.snapshot().device.map(|d| d.udid), Some(PHONE.into()));
     let text = s.wifi(Some(PHONE), false).await.unwrap();
     assert_eq!(
         text,
@@ -310,6 +343,15 @@ async fn wifi_off_over_wifi_alone_says_the_phone_is_offline_now() {
     );
     assert_eq!(s.adb.services(), ["usb:"], "closed over Wi-Fi, before the address went");
     assert_eq!(s.adb.hosts(), [format!("host:disconnect:{WIFI}")]);
+    // let go of at once, as the iOS daemon does
+    assert_eq!(s.d.snapshot().device, None);
+    assert!(s.d.inner.lock().await.current.is_none());
+    // a cut the user made: no "offline" alert follows, however long it stays away
+    s.round().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.round().await;
+    let told = s.d.told.lock().unwrap().clone();
+    assert!(told.is_empty(), "{told:?}");
     s.finish().await;
 }
 

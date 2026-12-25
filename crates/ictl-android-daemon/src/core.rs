@@ -336,7 +336,7 @@ impl Daemon {
     }
 
     /// Finds the devices, picks the one to control and takes its lease
-    async fn round(&self, g: &mut Inner) {
+    pub(crate) async fn round(&self, g: &mut Inner) {
         let mut found = match devices::discover(&self.cfg.adb, &mut g.props_cache).await {
             Ok(found) => {
                 g.list_errors = 0;

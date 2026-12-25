@@ -166,6 +166,31 @@ fn a_device_the_user_chose_replaces_the_one_under_test() {
     );
 }
 
+/// `wifi off` of the phone reached over Wi-Fi alone: its going away is the user's doing, never told; controlled
+/// again, it is watched again
+#[test]
+fn a_device_let_go_of_on_purpose_is_not_told_offline() {
+    let mut r = Rounds::new(LIMIT);
+    r.watch.let_go(&emu());
+    assert_eq!(r.gone(MIN), None);
+    assert!(
+        matches!(r.gone(MIN * 11 + MIN / 2), Some(Event::DeviceOffline { .. })),
+        "another one let go of: still told"
+    );
+    let mut r = Rounds::new(LIMIT);
+    r.watch.let_go(&pixel());
+    for m in [1, 11, 30, 60] {
+        assert_eq!(r.gone(MIN * m), None, "gone {m} min");
+    }
+    assert_eq!(r.back(MIN * 61), None, "nor its coming back");
+    assert_eq!(r.gone(MIN * 62), None);
+    assert_eq!(
+        r.gone(MIN * 72 + MIN / 2),
+        Some(Event::DeviceOffline { minutes: 10, name: Some(PIXEL.into()), now_using: None }),
+        "watched again once controlled again"
+    );
+}
+
 #[test]
 fn no_device_since_start_alerts_once() {
     let t0 = Instant::now();

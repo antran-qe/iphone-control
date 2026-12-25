@@ -11,8 +11,9 @@
 //! then on (and pushed to whoever tracks devices), a scripted failure is adb's words, an address with no script
 //! is refused. `host:disconnect:<addr>` stops listing that address (`no such device` when it wasn't). Both are
 //! recorded ([`FakeAdb::hosts`]). The device services `tcpip:<port>` and `usb:` answer as adbd does
-//! (`restarting in TCP mode port: <port>`, `restarting in USB mode`) and close; they are recorded
-//! ([`FakeAdb::services`]), and the listing doesn't change. Any other service (`sync:`, `tcp:`) is refused.
+//! (`restarting in TCP mode port: <port>`, `restarting in USB mode`) and close, or are refused where the endpoint
+//! says so ([`FakeEndpoint::refuses`]); they are recorded either way ([`FakeAdb::services`]), and the listing doesn't
+//! change. Any other service (`sync:`, `tcp:`) is refused.
 //! Every connection reads all the client sends before it ends (macOS turns unread bytes into a reset).
 
 use std::net::SocketAddr;
@@ -36,6 +37,8 @@ pub(crate) struct FakeEndpoint {
     props_fail: bool,
     /// The shell commands with an answer, and what each prints
     shells: Vec<(String, String)>,
+    /// The restart services (`tcpip:<port>`, `usb:`) adbd refuses here
+    refused: Vec<String>,
 }
 
 impl FakeEndpoint {
@@ -49,6 +52,7 @@ impl FakeEndpoint {
             props: Vec::new(),
             props_fail: false,
             shells: Vec::new(),
+            refused: Vec::new(),
         }
     }
 
@@ -71,6 +75,12 @@ impl FakeEndpoint {
     /// The shell command `cmd` prints `stdout` and exits 0
     pub(crate) fn shell(mut self, cmd: &str, stdout: &str) -> Self {
         self.shells.push((cmd.into(), stdout.into()));
+        self
+    }
+
+    /// adbd refuses the restart service `service` (`usb:`, `tcpip:5555`): it is still recorded
+    pub(crate) fn refuses(mut self, service: &str) -> Self {
+        self.refused.push(service.into());
         self
     }
 
@@ -409,6 +419,10 @@ async fn serve(
                 let service = read_request(&mut s).await.unwrap_or_default();
                 if let Some(words) = restart_words(&service) {
                     shared.lock().unwrap().services.push(service.clone());
+                    if endpoint.refused.contains(&service) {
+                        s.write_all(&[b"FAIL".to_vec(), block("closed")].concat()).await.unwrap();
+                        return drain(s).await;
+                    }
                     s.write_all(&[b"OKAY".to_vec(), words.into_bytes()].concat()).await.unwrap();
                     // adbd closes the stream as it restarts
                     let _ = s.shutdown().await;

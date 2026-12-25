@@ -168,6 +168,17 @@ impl OfflineWatch {
     }
 }
 
+impl OfflineWatch {
+    /// The user cut the device `id` off on purpose (`wifi off` of a phone reached over Wi-Fi alone): its going away
+    /// isn't told, nor its coming back. As when the user moves on, nothing is watched until a device is controlled
+    /// again; the device under test is another one, nothing changes
+    pub(crate) fn let_go(&mut self, id: &DeviceId) {
+        if matches!(&self.under, UnderTest::Device { id: under, .. } if under == id) {
+            self.under = UnderTest::MovedOn;
+        }
+    }
+}
+
 /// The agent's starts on the device controlled that didn't bring it to work, in a row ([`Event::AgentDown`],
 /// [`Event::AgentBack`]): a start that failed, and an agent lost (a zombie that never passed a check too). Kept apart
 /// from the agent's supervision, which starts over when the device is connected again
