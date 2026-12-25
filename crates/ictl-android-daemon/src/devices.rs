@@ -200,6 +200,15 @@ pub fn links(device: &Device) -> Vec<String> {
     out
 }
 
+/// How the snapshot says the device `id` is reached through `endpoint` ([`link_name`]); `None` for an emulator
+pub(crate) fn wire_link(id: &DeviceId, endpoint: &Endpoint) -> Option<Link> {
+    match link_name(id, endpoint) {
+        "usb" => Some(Link::Usb),
+        "wifi" => Some(Link::Wifi),
+        _ => None,
+    }
+}
+
 /// The links the snapshot can carry ([`Link`] has no emulator: an emulator has none)
 pub fn wire_links(device: &Device) -> Vec<Link> {
     links(device)
@@ -215,8 +224,9 @@ pub fn wire_links(device: &Device) -> Vec<Link> {
 /// Keep of what adb lists on the network only what was turned on here: a phone's `ip:port` endpoint counts when a
 /// record names that phone and that address (a phone left in `tcpip` mode, or connected by hand, doesn't). Paired
 /// wireless debugging services (`_adb-tls-`) are the user's own doing and stay. A phone left with no endpoint is
-/// gone; emulators are never touched. What is dropped is in [`Found::ignored_wifi`]
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into the supervision round by the next task"))]
+/// gone; emulators are never touched. What adb lists on the network that can't be used (offline, not authorized)
+/// counts only when a record names its address: a stale connection no one turned on drives no state, reason or
+/// alert. What is dropped is in [`Found::ignored_wifi`]
 pub(crate) fn admit_network(found: &mut Found, records: &[WifiRecord]) {
     let mut ignored = Vec::new();
     for device in &mut found.devices {
@@ -235,12 +245,19 @@ pub(crate) fn admit_network(found: &mut Found, records: &[WifiRecord]) {
     for id in gone {
         found.props.remove(&id);
     }
+    // whose it is can't be read on an endpoint that can't be used: the address alone says it was turned on
+    found.unusable.retain(|e| {
+        let admitted = !is_network_serial(&e.serial) || records.iter().any(|r| r.address == e.serial);
+        if !admitted {
+            ignored.push(e.serial.clone());
+        }
+        admitted
+    });
     found.ignored_wifi.extend(ignored);
 }
 
 /// The endpoint the agent runs on: `keep` (serial and adb's transport id) while that connection is still listed, so
 /// it isn't moved for nothing; else the Wi-Fi one `wifi` names; else the first, a cable
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into the supervision round by the next task"))]
 pub(crate) fn agent_endpoint<'a>(
     device: &'a Device,
     wifi: Option<&WifiRecord>,
@@ -254,7 +271,6 @@ pub(crate) fn agent_endpoint<'a>(
 }
 
 /// Where reads go: the cable, when there is one
-#[cfg_attr(not(test), allow(dead_code, reason = "wired into the supervision round by the next task"))]
 pub(crate) fn read_endpoint(device: &Device) -> Option<&Endpoint> {
     device.endpoints.iter().find(|e| e.usb)
 }
@@ -511,6 +527,35 @@ mod tests {
         assert!(!found.props.contains_key(&id("0A1B2C3D4E5F")));
         assert!(found.props.contains_key(&id("emulator:Pixel_9a")));
         assert_eq!(found.ignored_wifi, ["192.0.2.10:5555"]);
+    }
+
+    #[test]
+    fn unusable_network_endpoint_without_a_record_is_ignored() {
+        let offline = |serial: &str| Endpoint {
+            serial: serial.into(),
+            state: EndpointState::Offline,
+            transport_id: Some(3),
+            model: None,
+            usb: false,
+        };
+        let tls = "adb-0A1B2C3D4E5F-abc._adb-tls-connect._tcp";
+        let mut found = Found {
+            unusable: vec![
+                offline("192.0.2.11:5555"),
+                offline("0A1B2C3D4E5F"),
+                offline(tls),
+                offline("192.0.2.10:5555"),
+            ],
+            ..Found::default()
+        };
+        admit_network(&mut found, &[record("192.0.2.10:5555")]);
+        let left: Vec<&str> = found.unusable.iter().map(|e| e.serial.as_str()).collect();
+        assert_eq!(
+            left,
+            ["0A1B2C3D4E5F", tls, "192.0.2.10:5555"],
+            "a cable, a paired service and the one turned on stay"
+        );
+        assert_eq!(found.ignored_wifi, ["192.0.2.11:5555"]);
     }
 
     #[test]

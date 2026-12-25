@@ -91,7 +91,7 @@ pub(crate) async fn rig_on(adb: Option<ictl_android::adb::Adb>, fake: Option<Fak
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         let info = devices::device_info(&id, &props);
-        let current = Current { id, serial: "emulator-5554".into(), transport_id: Some(1), info, props };
+        let current = Current { id, serial: "emulator-5554".into(), transport_id: Some(1), read: None, info, props };
         if let Some(fake) = fake {
             g.agent.install(Conn::of(&current), Dev::Fake(Box::new(fake)));
         }

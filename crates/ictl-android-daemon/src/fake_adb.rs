@@ -51,6 +51,12 @@ impl FakeEndpoint {
         Self { state: "unauthorized".into(), transport: None, usb: true, ..Self::device(serial, 0) }
     }
 
+    /// Listed on a cable (`usb:` in the list)
+    pub(crate) fn on_usb(mut self) -> Self {
+        self.usb = true;
+        self
+    }
+
     pub(crate) fn prop(mut self, key: &str, value: &str) -> Self {
         self.props.push((key.into(), value.into()));
         self

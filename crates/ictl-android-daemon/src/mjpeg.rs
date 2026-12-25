@@ -405,7 +405,7 @@ mod tests {
                     let id = DeviceId::parse(name).unwrap();
                     let props: BTreeMap<String, String> = BTreeMap::new();
                     let info = devices::device_info(&id, &props);
-                    Current { id, serial: "emulator-5556".into(), transport_id: Some(2), info, props }
+                    Current { id, serial: "emulator-5556".into(), transport_id: Some(2), read: None, info, props }
                 });
                 r.d.set_current(&mut g, next);
                 r.d.publish(&g);

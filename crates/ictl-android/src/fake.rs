@@ -18,7 +18,10 @@
 //! * Every action (`tap`, `swipe`, `long_press`, `tap_count`, `tap_sequence`, `held_swipe`,
 //!   `key`, `set_text`, `input_text_ascii`, `shell`, `install`) is recorded in [`FakeDevice::ops`], in call order,
 //!   failed ones included: the call was made. Reads are not recorded.
+//! * Where reads were last told to go ([`FakeDevice::set_read_target`]) is kept for
+//!   [`FakeDevice::read_target`]; it changes nothing else.
 
+use crate::adb::AdbTarget;
 use crate::keyguard::Bouncer;
 use crate::ops::{AndroidOps, FocusedField, ShellOutput, check_input_text};
 use ictl_behavior::fake::FakeSurface;
@@ -65,6 +68,7 @@ pub struct FakeDevice {
     failures: HashMap<&'static str, VecDeque<Failure>>,
     ops: Vec<String>,
     alive: bool,
+    read_target: Option<AdbTarget>,
 }
 
 impl FakeDevice {
@@ -91,6 +95,7 @@ impl FakeDevice {
             failures: HashMap::new(),
             ops: Vec::new(),
             alive: true,
+            read_target: None,
         }
     }
 
@@ -161,6 +166,16 @@ impl FakeDevice {
     /// What [`Self::with_alive`] set: whether the agent answers. A read, not recorded in [`Self::ops`].
     pub fn alive(&self) -> bool {
         self.alive
+    }
+
+    /// Where reads go from now on, as `AndroidSurface::set_read_target` is told: only kept.
+    pub fn set_read_target(&mut self, read: Option<AdbTarget>) {
+        self.read_target = read;
+    }
+
+    /// What [`Self::set_read_target`] was last told; `None` before it was.
+    pub fn read_target(&self) -> Option<&AdbTarget> {
+        self.read_target.as_ref()
     }
 
     /// Every action so far, in call order, failed ones included: `tap(x,y)`,
