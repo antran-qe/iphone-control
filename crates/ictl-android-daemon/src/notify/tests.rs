@@ -57,19 +57,15 @@ fn words_name_the_device_and_never_a_serial() {
 
 #[test]
 fn offline_says_which_device_the_agent_uses_now() {
-    let e = Event::DeviceOffline {
-        minutes: 10,
-        name: Some("Pixel 8a".into()),
-        now_using: Some("Pixel_9a-automation".into()),
-    };
+    let e = Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: Some("ictl-ci".into()) };
     let (_, body) = e.title_body("x");
-    assert!(body.contains("Pixel_9a-automation"), "{body}");
+    assert!(body.contains("ictl-ci"), "{body}");
     let (title, body) = words(&e, Lang::En);
     assert_eq!(title, "Pixel 8a offline for 10 minutes");
-    assert!(body.contains("now controls another device: Pixel_9a-automation"), "{body}");
+    assert!(body.contains("now controls another device: ictl-ci"), "{body}");
     let (title, body) = words(&e, Lang::Zh);
     assert_eq!(title, "Pixel 8a 已离线 10 分钟");
-    assert!(body.contains("Pixel_9a-automation"), "{body}");
+    assert!(body.contains("ictl-ci"), "{body}");
 }
 
 #[test]

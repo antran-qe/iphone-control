@@ -129,8 +129,8 @@ Words: zh + en in the iOS voice (`ictl_l10n::tr!/trf!`). Required content: `Unlo
 #[test] fn every_event_has_a_sample_and_a_unique_key() { /* samples() covers all 8 variants once, keys unique */ }
 #[test] fn words_name_the_device_and_never_a_serial() { /* title_body("Pixel 8a") contains "Pixel 8a"; no sample contains "0A1B2C3D4E5F" */ }
 #[test] fn offline_says_which_device_the_agent_uses_now() {
-    let (_, body) = Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: Some("Pixel_9a-automation".into()) }.title_body("x");
-    assert!(body.contains("Pixel_9a-automation"));
+    let (_, body) = Event::DeviceOffline { minutes: 10, name: Some("Pixel 8a".into()), now_using: Some("ictl-ci".into()) }.title_body("x");
+    assert!(body.contains("ictl-ci"));
 }
 #[test] fn android_run_state_is_its_own_file() { /* cfg.run_state_file() ends with "android-run-state.json" and != data_dir.join("run-state.json") */ }
 #[tokio::test] async fn a_wrong_pin_pushes_unlock_disabled() { /* fake keyguard path from tools/tests/unlock.rs: Wrong → outbox holds UnlockDisabled; Unsure with record → holds it; Unsure without record, NotTried, NotSubmitted, Unlocked → none */ }
