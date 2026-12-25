@@ -172,7 +172,7 @@ mod tests {
     use super::*;
 
     fn id() -> DeviceId {
-        DeviceId::Emulator("Pixel_9a_automation".into())
+        DeviceId::Emulator("ictl-ci".into())
     }
 
     fn got(c: Claim) -> Lease {

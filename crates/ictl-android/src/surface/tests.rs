@@ -653,7 +653,7 @@ async fn connect_keeps_the_device_properties() {
     )
     .await;
     let s = AndroidSurface::connect(dev.server.adb(), SERIAL.into()).await.unwrap();
-    assert_eq!(s.device_props().get("ro.boot.qemu.avd_name").map(String::as_str), Some("Pixel_9a-automation"));
+    assert_eq!(s.device_props().get("ro.boot.qemu.avd_name").map(String::as_str), Some("ictl-ci"));
     assert_eq!(s.geometry(), Display::parse(EMU_SIZE, EMU_DENSITY, 0).unwrap().geometry());
     dev.finish().await;
 }

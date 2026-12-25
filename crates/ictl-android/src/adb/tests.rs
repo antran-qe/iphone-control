@@ -826,7 +826,7 @@ async fn getprop_failure_carries_the_exit_code_and_stderr() {
 #[test]
 fn getprops_parses_brackets() {
     let props = shell::parse_getprop(GETPROP_EMULATOR);
-    assert_eq!(props["ro.boot.qemu.avd_name"], "Pixel_9a-automation");
+    assert_eq!(props["ro.boot.qemu.avd_name"], "ictl-ci");
     assert_eq!(props["ro.build.version.sdk"], "36");
     // A value that runs over several lines, as it does in the real listing.
     assert_eq!(props["persist.sys.boot.reason.history"].lines().count(), 4);

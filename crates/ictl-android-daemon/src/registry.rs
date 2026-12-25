@@ -176,7 +176,7 @@ mod tests {
             managed: Managed {
                 socket: dir.join(format!("{name}.sock")),
                 data_dir: data_dir.into(),
-                udid: "emulator:Pixel_9a_automation".into(),
+                udid: "emulator:ictl-ci".into(),
                 port: 8801,
                 id: id.into(),
             },
@@ -190,7 +190,7 @@ mod tests {
         cfg.instance = Some(name.into());
         cfg.instance_id = "3f2a".into();
         cfg.data_dir = root.join("data/instances-android").join(name);
-        cfg.device = Some("emulator:Pixel_9a_automation".into());
+        cfg.device = Some("emulator:ictl-ci".into());
         cfg
     }
 
@@ -310,7 +310,7 @@ mod tests {
         std::fs::create_dir_all(&android).unwrap();
         register(&android, "x", "id-x", &tmp.path().join("x"));
         let scan = instance::scan(&android).unwrap();
-        assert_eq!(scan.reserved_by("emulator:Pixel_9a_automation"), Some("x"));
+        assert_eq!(scan.reserved_by("emulator:ictl-ci"), Some("x"));
         assert!(restricted(&cfg));
         // a reservation not yet registered (`instance add` under way) counts as well
         let mut pending = cfg.clone();

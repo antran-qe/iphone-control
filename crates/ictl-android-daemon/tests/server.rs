@@ -249,7 +249,7 @@ fn named(dir: &Path, name: &str) -> Config {
     cfg.instance_id = "3f2a".into();
     cfg.data_dir = cfg.root.join("instances-android").join(name);
     cfg.socket = dir.join("run").join(format!("{name}.sock"));
-    cfg.device = Some("emulator:Pixel_9a_automation".into());
+    cfg.device = Some("emulator:ictl-ci".into());
     cfg
 }
 
