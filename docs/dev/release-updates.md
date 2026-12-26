@@ -10,6 +10,7 @@ Set these GitHub Actions **repository variables** before pushing a release tag.
 | --- | --- |
 | `ICTL_UPDATE_PUBLISHER` | Exact, case-sensitive `owner/repo` of this repository. For upstream releases use `Derrors/iphone-control`. A fork uses its own repository name. |
 | `ICTL_UPDATE_PUBLIC_KEYS` | Comma-separated Ed25519 public keys. Each is the lowercase hex encoding of the raw 32-byte public key. |
+| `ICTL_MACOS_RUNNER` | Optional, this fork only: JSON runner labels for the release's macOS build, e.g. `["self-hosted","macOS","ARM64"]`. Unset, the job waits for GitHub's `macos-latest`. See [below](#the-macos-build-on-the-maintainers-mac). |
 | `ICTL_UPDATE_TAP` | Optional `owner/tap` Homebrew identity. For `owner/tap`, the push target is `owner/homebrew-tap`. Configure the repository-specific write deploy key in the `HOMEBREW_TAP_DEPLOY_KEY` secret. |
 
 Create the GitHub Actions environment `release-signing`, restrict it to release tags and configure the publisher's approval rules. Store the PKCS#8 PEM signing key in its **environment secret** `ICTL_UPDATE_SIGNING_KEY`. The build jobs get only the public keys. Keep access to the private key with the designated release signer.
@@ -23,6 +24,21 @@ openssl pkey -in signing-key.pem -pubout -outform DER | tail -c 32 | od -An -v -
 ```
 
 The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.1`. The workflow checks the uploaded archives against the build output before signing the manifest bytes for each target: `linux-x86_64`, `linux-aarch64`, `macos-arm64` (Apple Silicon), `macos-x86_64` (Intel) and `windows-x86_64`. Linux, macOS and Windows have independent signing jobs. During a partial release, a platform can have an archive before its signed manifest appears.
+
+## The macOS build on the maintainer's Mac
+
+GitHub gives this fork no hosted macOS runner (the jobs stay queued), so the release's `macos-binary` job runs on the maintainer's Mac as a self-hosted runner, picked by the `ICTL_MACOS_RUNNER` variable. It is the only job that does: it runs on tag pushes, which only the maintainer can make, and it builds and packages without seeing the signing key (signing runs on GitHub's Ubuntu runners in `release-signing`). CI's `macos` job keeps asking for `macos-latest`, because pull requests must never reach a self-hosted runner on a public repository.
+
+One-time setup:
+
+1. Create a separate standard macOS user for the runner, so a job can't reach your own files, keychain or the iphone-control service.
+2. As an administrator, install the Xcode Command Line Tools (`xcode-select --install`) and Rosetta (`softwareupdate --install-rosetta --agree-to-license`): the job runs the Intel build under Rosetta and can't use sudo.
+3. As the runner user, install rustup (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none`).
+4. As the runner user, follow *Settings → Actions → Runners → New self-hosted runner* (macOS, ARM64) to download and configure the runner. Keep the default labels and don't install it as a service.
+5. In *Settings → Actions → General*, require approval for workflows from all outside contributors.
+6. Set the repository variable `ICTL_MACOS_RUNNER` to `["self-hosted","macOS","ARM64"]`.
+
+For each release, start the runner (`./run.sh` as the runner user) before pushing the tag and stop it once `macos-binary` has finished.
 
 ## Roll out a release
 

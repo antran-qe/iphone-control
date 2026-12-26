@@ -50,7 +50,7 @@ debug-cmds = ["dep:ictl-wda", "dep:ictl-ax", "ictl-device/debug-cmds"]
 # `cargo deb -p iphone-control` (release workflow): the Debian/Ubuntu package
 [package.metadata.deb]
 name = "iphone-control"
-maintainer = "Derrors <33656531+Derrors@users.noreply.github.com>"
+maintainer = "antran-qe <216514818+antran-qe@users.noreply.github.com>"
 copyright = "Derrors"
 license-file = ["../../LICENSE", "0"]
 extended-description = """\
