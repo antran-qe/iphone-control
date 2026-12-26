@@ -6,10 +6,10 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
 ### 新功能
 
-- AI 任务等你确认、一段时间没人答复时，会经 Bark / Telegram / Slack 推送一条通知，说明是哪个任务、要做什么，不含详情；你暂停或接管了任务时不推（#400）。
-- `iphone_type_text` 新增 `secret: true`，用于密码和验证码：手机照常输入原文，任务记录和控制台（包括只读令牌）里只显示 `••••••`（#400）。
 - iOS 27+：`IPHONE_CONTROL_TAP_KNOWN=1`（默认关闭）时，`iphone_tap_element` 要点的目标在上次读到的界面里、单独问它和点击处最上层的元素都对得上，就不再重读屏幕直接点：每次约 0.1 秒，原来约 0.35 秒。这样点的结果里会注明。
 - iOS 27+：设了 `IPHONE_CONTROL_TAP_KNOWN=1` 时，点 UIKit 自带的列表行和按钮（设置里的行、返回按钮）也不再重读屏幕：手机在那里答的是读取里没有的元素，单独问它，是目标的一部分才算。
 - Android 实例：`iphone-control instance add <名字> --platform android` 给一台 Android 手机或模拟器单独一个守护进程，和 iPhone 的实例并存（`instance list`、`remove`、`check`、`update` 两边都看）；`setup` 会问控制哪个平台，并带你走 Android 手机的步骤。
@@ -24,10 +24,11 @@
 - Android 通知，经 Telegram、Bark 或 Slack 发出，手机用型号称呼（模拟器用 AVD 名），从不带序列号：被测设备离线满 `OFFLINE_ALERT_MIN` 分钟（即使守护进程这期间改去控制另一台，通知里会写明是哪台）以及它回来了；守护进程启动以来一直没有安卓设备；自动解锁被停用（手动解锁，用 `passcode set` 核对 PIN，再 `unlock-reset`）；adb 等着授权（点「允许」，并打开「停用 adb 授权超时功能」）；UiAutomator2 agent 连续 3 次启动都没就绪，以及它恢复了；守护进程异常退出后重启（30 分钟内最多一条）；AI 任务在等你确认（只含标题和动作）。没配渠道时只写进日志。Android 的 `setup` 又有了通知这一步。通知里的家目录显示为 `~`，错误里的路径不会带出用户名。
 - Android 实例上 `iphone-control notify-test [事件]` 发的是 Android 的通知（`offline`、`online`、`unlock`、`trust`、`agent`、`agent-back`、`daemon`、`task-waiting`），标题以「[测试]」开头；`iphone-control status` 在 Android 上也会显示通知是否已配置。
 - Android 经 Wi-Fi 控制：`iphone-control wifi on`（接着数据线时）在真机上打开 `adb tcpip`、连上并记下地址，之后拔线，AI 任务或会话照常继续；`wifi off` 再关掉 5555 端口，`wifi list` 列出每台手机。每台手机可以各有一个实例，不必各占一个 USB 口。拔线后操作不会被发两次，被拔线打断的读取会再试一次；手机重启或换了网络后，插一次线就会自动重新打开，离线通知里也会提示这样做。`adb tcpip` 在局域网上不加密地开着 5555 端口，`wifi on` 会提醒；见[Android 经 Wi-Fi 控制](docs/android-wifi.md)。
-- 在窗口里显示手机画面的程序现在可以通过控制接口新增的 `keys` 请求，把你在键盘上按的键（包括快捷键）逐个传给手机（iOS 27 及以上）（#433）。
+- 在窗口里显示手机画面的程序现在可以通过控制接口新增的 `keys` 请求，把你在键盘上按的键（包括快捷键）逐个传给手机（iOS 27 及以上）（上游 PR 433）。
 
 ### 升级注意事项
 
+- 这是分支 [antran-qe/iphone-control](https://github.com/antran-qe/iphone-control) 的第一个版本：包含上游 0.5.5 的全部内容，另外支持 Android。`iphone-control update` 只安装本分支签名的版本。如果装过上游的 iphone-control（Homebrew 或它的 `install.sh`），先卸载：两者的服务名相同。本分支只发布 macOS 和 Linux 版，不发布 Windows 版。
 - Android：守护进程现在会忽略不是 `iphone-control wifi on` 建立的网络连接，例如手动 `adb connect <ip>:5555` 的那种，直到接着数据线运行一次 `iphone-control wifi on`；`iphone-control devices` 会说忽略了哪个地址。用无线调试配对的连接，以及连到这台电脑本身的连接（`127.0.0.1`、`[::1]`、`localhost`：Windows 安卓子系统、Genymotion、redroid），照旧可用。
 
 ## [0.5.5] - 2026-12-24
@@ -764,7 +765,8 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/antran-qe/iphone-control/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/antran-qe/iphone-control/releases/tag/v0.6.0
 [0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
