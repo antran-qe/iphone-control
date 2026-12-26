@@ -2,6 +2,8 @@ name: Docs
 
 # 把 website/ 下的 VitePress 文档站发布到 GitHub Pages：https://derrors.github.io/iphone-control/
 # 仓库 Settings → Pages 的 Source 要选「GitHub Actions」
+# The fork has no GitHub Pages site: build still runs as a check (dead links), and deploy runs only when the
+# repository variable ICTL_PAGES_DEPLOY is "true" (Settings → Pages → Source "GitHub Actions" must be set first).
 on:
   push:
     branches: [main]
@@ -65,12 +67,12 @@ jobs:
           test -f "$DIST/en/index.html"
           echo "Landing overlay (zh + en) applied to $DIST"
       - uses: actions/upload-pages-artifact@v5
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && vars.ICTL_PAGES_DEPLOY == 'true'
         with:
           path: website/.vitepress/dist
 
   deploy:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && vars.ICTL_PAGES_DEPLOY == 'true'
     needs: build
     runs-on: ubuntu-latest
     permissions:
