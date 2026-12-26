@@ -24,10 +24,70 @@
 - Android 通知，经 Telegram、Bark 或 Slack 发出，手机用型号称呼（模拟器用 AVD 名），从不带序列号：被测设备离线满 `OFFLINE_ALERT_MIN` 分钟（即使守护进程这期间改去控制另一台，通知里会写明是哪台）以及它回来了；守护进程启动以来一直没有安卓设备；自动解锁被停用（手动解锁，用 `passcode set` 核对 PIN，再 `unlock-reset`）；adb 等着授权（点「允许」，并打开「停用 adb 授权超时功能」）；UiAutomator2 agent 连续 3 次启动都没就绪，以及它恢复了；守护进程异常退出后重启（30 分钟内最多一条）；AI 任务在等你确认（只含标题和动作）。没配渠道时只写进日志。Android 的 `setup` 又有了通知这一步。通知里的家目录显示为 `~`，错误里的路径不会带出用户名。
 - Android 实例上 `iphone-control notify-test [事件]` 发的是 Android 的通知（`offline`、`online`、`unlock`、`trust`、`agent`、`agent-back`、`daemon`、`task-waiting`），标题以「[测试]」开头；`iphone-control status` 在 Android 上也会显示通知是否已配置。
 - Android 经 Wi-Fi 控制：`iphone-control wifi on`（接着数据线时）在真机上打开 `adb tcpip`、连上并记下地址，之后拔线，AI 任务或会话照常继续；`wifi off` 再关掉 5555 端口，`wifi list` 列出每台手机。每台手机可以各有一个实例，不必各占一个 USB 口。拔线后操作不会被发两次，被拔线打断的读取会再试一次；手机重启或换了网络后，插一次线就会自动重新打开，离线通知里也会提示这样做。`adb tcpip` 在局域网上不加密地开着 5555 端口，`wifi on` 会提醒；见[Android 经 Wi-Fi 控制](docs/android-wifi.md)。
+- 在窗口里显示手机画面的程序现在可以通过控制接口新增的 `keys` 请求，把你在键盘上按的键（包括快捷键）逐个传给手机（iOS 27 及以上）（#433）。
 
 ### 升级注意事项
 
 - Android：守护进程现在会忽略不是 `iphone-control wifi on` 建立的网络连接，例如手动 `adb connect <ip>:5555` 的那种，直到接着数据线运行一次 `iphone-control wifi on`；`iphone-control devices` 会说忽略了哪个地址。用无线调试配对的连接，以及连到这台电脑本身的连接（`127.0.0.1`、`[::1]`、`localhost`：Windows 安卓子系统、Genymotion、redroid），照旧可用。
+
+## [0.5.5] - 2026-12-24
+
+### 新功能
+
+- Windows 11（仍为实验性）：一行命令安装、后台服务、命名实例和 `iphone-control update` 都和别的系统一样可用，见 [Windows](https://derrors.github.io/iphone-control/deploy/windows)。
+- AI 任务中在执行点击、长按、连点或滑动/拖拽起点前，会实时核对是否命中支付、删除、还原/抹掉或发送/发布等高风险按钮并挂起等待人工确认；默认开启，可通过 `IPHONE_CONTROL_GUARD_SENSITIVE` 开关控制（#430）。
+
+### 改进
+
+- 设置引导询问拔线后是否也用 Wi-Fi 控制手机时，默认选「是」。
+- `iphone-control doctor` 默认脱敏 UDID、非回环 IP 地址、URL 凭据/查询参数/片段、邮箱和用户主目录路径（含 Windows 用户目录）；需要原始输出时可加 `--raw`（#430）。
+- `iphone_launch_app` 与 `iphone_terminate_app` 支持常见 Apple 系统 App 的英/简/繁别名解析（如 `Photos`/`相册`、`Settings`/`设置`）（#430）。
+- `iphone_launch_app` 目标 App 已在前台且无阻挡弹窗时直接返回，不再重复启动（#430）。
+
+### 修复
+
+- 修复 `iphone-control login` 在 anisette 身份使用被拒的 `macOS` 拼写或过旧 Mac OS X 版本时，被 `gsa.apple.com` 以 HTTP 503 / SRP `-29004` / 403 拒绝的问题：被拒身份统一替换为一套一致的当前 Mac client-info 与 User-Agent（#432）。
+
+## [0.5.4] - 2026-12-23
+
+新增实验性 Windows 11 源码编译运行支持，修复 `install.sh` 安装版升级 404、iOS 27+ 前台 App 短暂卡顿误重启及控制台任务控制失败状态错乱。
+
+### 新功能
+
+- 实验性支持在 Windows 11 上从源码编译运行（MSYS2 UCRT64）：守护进程、CLI、MCP 服务（stdio 与 HTTP）、浏览器控制台和 AI 任务可通过苹果设备服务（「Apple 设备」应用或 iTunes）经 USB 控制手机。目前暂不提供 Windows 预编译包、安装脚本、后台服务、自更新（`update` 仅支持 `check`）和命名实例；Windows 上的 Wi-Fi、iPad 以及 iOS 26 及更早版本（WDA 与签名）尚未实测（#428）。
+
+### 修复
+
+- 用 `install.sh` 安装的 `iphone-control update` 恢复可用：0.2.3 到 0.5.3 请求的签名清单文件名在发布里不存在，升级以 404 失败。以后的发布同时带上这个文件名，这些版本也能升级（#424）。
+- iOS 27+：前台 App 主线程短暂卡顿几秒（例如冷启动渲染较重时），原生界面读取不再在 2 秒超时后直接杀掉手机上的 `axauditd`。无障碍单次请求默认超时提高到 4 秒（可通过 `IPHONE_CONTROL_AX_TIMEOUT_MS` 调整，范围 1000–60000 毫秒，遍历与握手预算会同步放宽），请求超时后会先重建会话确认重试一次，仍超时才重启 `axauditd`，同时保留真卡死时的自动恢复（#416）。
+- 控制台在操作请求失败后仍会跟踪 AI 任务，收到任务状态后才显示已暂停、已接管或已停止。刚启动任务就点停止也能生效（#414）。
+
+## [0.5.3] - 2026-12-20
+
+全新机械蟹品牌形象。
+
+### 变更
+
+- 浏览器控制台与登录页改用机械蟹标识，标签页图标（favicon）同步更新（#410）。
+
+## [0.5.2] - 2026-12-19
+
+支持折叠屏 iPhone 与 iPhone 横拿锁屏自动解锁，新增 iOS 27+ 可选快速点击与按键输入、AI 任务确认超时提醒与脱敏输入，并修复 iOS 26 开发者镜像挂载兼容性。
+
+### 新功能
+
+- AI 任务等你确认、一段时间没人答复时，会经 Bark / Telegram 推送一条通知，说明是哪个任务、要做什么，不含详情；你暂停或接管了任务时不推（#400）。
+- `iphone_type_text` 新增 `secret: true`，用于密码和验证码：手机照常输入原文，任务记录和控制台（包括只读令牌）里只显示 `••••••`（#400）。
+- iOS 27+：`IPHONE_CONTROL_TAP_KNOWN=1`（默认关闭）时，`iphone_tap_element` 要点的目标在上次读到的界面里、单独问它和点击处最上层的元素都对得上，就不再重读屏幕直接点：每次约 0.1 秒，原来约 0.35 秒。这样点的结果里会注明（#397）。
+- iOS 27+：设了 `IPHONE_CONTROL_TAP_KNOWN=1` 时，点 UIKit 自带的列表行和按钮（设置里的行、返回按钮）也不再重读屏幕：手机在那里答的是读取里没有的元素，单独问它，是目标的一部分才算（#402）。
+- iOS 27+：`IPHONE_CONTROL_TYPE_KEYS=us` 或 `de`（默认不设：全部粘贴）时，每个字符在当前启用键盘的硬件布局里都有按键的文字（不含直引号，避免被智能标点改写）改走按键输入并读回核对：约 0.2～0.5 秒，粘贴约 3～5 秒。拼音等组字输入法自动退回粘贴；读回对不上或仍是组字态时逐个撤回按键（不删原有文字）再改为粘贴（#395）。
+
+### 修复
+
+- 折叠屏 iPhone 展开使用时，截图是内屏画面而不再全黑，点击也能点到内屏；连着时折叠或展开会自动切换（#392）。
+- 折叠屏 iPhone 内屏横拿或倒拿时，iOS 27 原生控制像 iPad 一样按屏幕坐标读主屏幕：`iphone_tap_element` 能点中主屏幕图标，屏幕尺寸也随之转（#405）。
+- iPhone 横拿时锁屏也能自动解锁；以前一位都不输，手机一直锁着（#393）。
+- iOS 26：不认 cryptex 开发者镜像的手机上 WDA 一直起不来（iPhone 13，iOS 26.2：`HTTP/2 connection closed by peer`）。iOS 26 现在和 iOS 17–18 一样挂经典个性化镜像，挂不上才装 cryptex 镜像；已经挂着任一种镜像就直接用（#406）。
 
 ## [0.5.1] - 2026-12-12
 
@@ -704,7 +764,11 @@ Linux 上也能经 Wi-Fi 控制；iOS 17–26 的 iPhone 和 iPad 也能经 Wi-F
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.5...HEAD
+[0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
+[0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
+[0.5.2]: https://github.com/Derrors/iphone-control/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/Derrors/iphone-control/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/Derrors/iphone-control/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/Derrors/iphone-control/compare/v0.4.0...v0.4.1

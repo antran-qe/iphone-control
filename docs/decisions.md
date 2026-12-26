@@ -409,3 +409,17 @@
   - 模拟器 CI 测不了：它的网络地址从主机够不着，靠假 adb 的单测和真机。
 - **测试**：单测见回归清单 #420～#436（用假 adb，`ictl-android` 和 `ictl-android-daemon` 的 `wifi`、`core`、`devices`、`notify` 模块）；真机上的检查步骤（`wifi on`、拔线、重新插线、用 `host:disconnect` 模拟 Wi-Fi 掉线、`wifi off`）见规格第 10 节。
 - **重新评估**：做无线调试配对（不用线、换 IP 后靠 mDNS 找回）的时候；真机上量到的拔线中断或读取重试不够用的时候；想让 agent 在 Wi-Fi 恢复后自己挪回去的时候；B（脱离 adb 的 agent）验证过不会变成僵尸的时候。
+## D34：实验性支持 Windows，平台差异收在 `ictl-fs` 和 `ictl-protocol::ipc` 两处（2026-12-20）
+
+- **决定**：Windows 11 经 USB 使用，安装、后台服务和升级与 Linux、macOS 一致；发布 `windows-x86_64` 包，标为实验性。手机连接走苹果自己的设备服务（「Apple 设备」应用或 iTunes 带的 usbmuxd，`127.0.0.1:27015`），不内置 USB 协议栈（D5 不变）。
+- **做法**：
+  - 文件：`ictl_fs::unixfs` 在 Unix 上就是 `std::os::unix::fs`，在 Windows 上提供同名接口。权限位在 Windows 上没有意义，改为给私有目录设受保护的 ACL（只有本用户、SYSTEM、管理员，`ictl_fs::win_acl`），里面的文件继承它；属于别的用户的目录照样拒绝。
+  - 控制接口：`ictl_protocol::ipc` 在 Unix 上就是 Unix socket，在 Windows 上是命名管道（名字是路径的 SHA-256），ACL 同上；客户端连上后核对管道的所有者，因为任何用户都能先建一个同名的管道。
+  - 文件锁：Unix 上仍是 `flock`；Windows 上用 `LockFileEx` 锁文件末尾之外的一个字节，因为那里的锁是强制的，锁住内容别人就读不到是谁占着设备。
+  - 进程组：Windows 没有，停止任务时按父进程用 `taskkill /T` 结束整棵进程树。父进程已退出的孙进程找不到，会留下来。
+  - 后台服务：任务计划程序里每个服务一个登录时启动的任务（`ictl_update::task_win`），不用 Windows 服务，因为那要管理员权限，也进不了用户会话。任务计划程序不管重启、结束和日志，所以任务运行隐藏的 `service run`，由它启动程序、出错 10 秒后重启、用 Ctrl-C 结束、写日志；它自己被强行结束时，程序也跟着结束（Job Object）。
+  - 升级：清单、签名、事务和回退与别的系统是同一套代码。正在运行的程序删不掉但能改名，所以替换时把它移到更新目录，下次再删。在两次改名之间被中断时程序文件不在原处，`recovery.exe update recover` 先把旧版放回去。
+  - 安装：`install.ps1` 不能像 `install.sh` 那样校验 Ed25519（系统没有），改为每个版本各发一个，里面写死已签名压缩包的 SHA-256。安装目录、配置目录和安装记录要属于本用户、别人不能写，安装脚本和更新器都查（`win_acl::only_mine_to_write`）。
+- **代价**：多一个要编译、要测的平台（CI 多一个 `windows` 任务）；新代码用到 `std::os::unix` 时要走上面两层。只对 Unix 有意义的测试（权限位、符号链接、systemd/launchd、socket 缓冲区）标了 `#[cfg(unix)]`。
+- **重新评估**：iPad 和 iOS 26 及更早版本也验证过、用的人多了，去掉「实验性」；没人维护、又拖累别的平台时，去掉它。
+- **本分支（2026-12-26）**：本分支不编译、不发布 Windows 版：Android 守护进程（控制 socket、租约文件、信号）只能在 Unix 上编译，而程序是一个二进制，所以 iPhone 部分也带不上。CI 去掉 `windows` 任务，release.yml 去掉 Windows 的编译、上传和签名；README 只写 macOS 和 Linux。代码里上游的 Windows 部分照样保留，跟上游合并时不起冲突。要支持时，先把 Android 守护进程改用 `ictl_protocol::ipc` 和 `ictl-fs` 的跨平台接口，再恢复这两处

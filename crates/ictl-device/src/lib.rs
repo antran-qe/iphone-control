@@ -15,6 +15,7 @@ pub mod apps;
 pub mod ax;
 pub mod ddi;
 pub mod discovery;
+pub mod display;
 mod endpoint;
 pub mod hid;
 mod kept;
@@ -103,16 +104,30 @@ pub const LABEL: &str = "iphone-control";
 
 /// Why `remoteAXService` looks stuck and may warrant restarting `axauditd` on the phone.
 ///
-/// Distinguished by type so the daemon can apply different cooldown rules without string matching:
-/// - [`Self::Unanswered`]: `remoteAXService` timed out without replying; once a subsequent AX call succeeds, a
-///   fresh timeout may restart `axauditd` again without waiting out the 60 s cooldown.
-/// - [`Self::EmptyTree`]: `remoteAXService` replied with an empty element tree (`nothing_read`); because iOS's
-///   "every app reads empty while SpringBoard/frontmost_app still succeed" failure mode keeps producing successful
-///   reads between empty trees, empty-tree restarts always obey the full 60 s cooldown.
+/// Distinguished by type so the daemon can apply different retry and cooldown rules without string matching:
+/// - [`Self::Unanswered`]: `remoteAXService` timed out on a live request (`frontmost_app`, `attributes`, …) while a
+///   session was open; because a busy foreground app's main thread can block `axauditd` for several seconds, the
+///   daemon retries once on a fresh session before killing `axauditd` ([`Self::confirm_before_restart`]). Once a
+///   subsequent AX call succeeds, a fresh timeout may restart `axauditd` again without waiting out the 60 s cooldown.
+/// - [`Self::HandshakeUnanswered`]: `remoteAXService` timed out during the initial handshake (`deviceAPIVersion`),
+///   having already waited the full connect budget (`CONNECT_WAIT`); restarts `axauditd` directly without a second
+///   handshake wait, using the same post-success cooldown rule as [`Self::Unanswered`].
+/// - [`Self::EmptyTree`]: `remoteAXService` replied with an empty element tree (`nothing_read`, already retried once on
+///   a fresh session); because iOS's "every app reads empty while SpringBoard/frontmost_app still succeed" failure mode
+///   keeps producing successful reads between empty trees, empty-tree restarts always obey the full 60 s cooldown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxStuckKind {
     Unanswered,
+    HandshakeUnanswered,
     EmptyTree,
+}
+
+impl AxStuckKind {
+    /// Whether a single timeout of this kind should be confirmed with one fresh-session retry before killing
+    /// `axauditd` on the phone.
+    pub fn confirm_before_restart(self) -> bool {
+        matches!(self, Self::Unanswered)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -149,8 +164,12 @@ pub enum DeviceError {
     TunnelClosed(String),
     /// 无障碍服务（remoteAXService）没在限定时间内应答：连接、握手或请求超时。读出来和 [`Self::Timeout`] 一样。
     /// 手机上的 axauditd 卡住时就是这样，重连、重建隧道都没用，要结束它（[`Tunnel::restart_ax_daemon`]）
-    #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
-    AxUnanswered(ictl_l10n::Text),
+    #[error("{}", ictl_l10n::trf!("超时：{why}", "Timed out: {why}"))]
+    AxUnanswered {
+        why: ictl_l10n::Text,
+        /// `true` when the timeout happened during the session handshake (`deviceAPIVersion`) rather than a live request.
+        handshake: bool,
+    },
     /// 无障碍服务有应答但始终读不到前台 App 的任何界面元素（空树），对外文案与 [`Self::Timeout`] 保持一致。
     /// 与 [`Self::AxUnanswered`] 用独立变体区分，避免中间成功的 `frontmost_app` / SpringBoard 读树冲掉空树 60 秒重启冷却
     #[error("{}", ictl_l10n::trf!("超时：{0}", "Timed out: {0}", .0))]
@@ -188,7 +207,8 @@ impl DeviceError {
     /// ([`Self::AxUnanswered`] or [`Self::AxEmpty`]), or `None` for tunnel timeouts and other errors.
     pub fn ax_stuck(&self) -> Option<(AxStuckKind, &ictl_l10n::Text)> {
         match self {
-            Self::AxUnanswered(why) => Some((AxStuckKind::Unanswered, why)),
+            Self::AxUnanswered { why, handshake: true } => Some((AxStuckKind::HandshakeUnanswered, why)),
+            Self::AxUnanswered { why, handshake: false } => Some((AxStuckKind::Unanswered, why)),
             Self::AxEmpty(why) => Some((AxStuckKind::EmptyTree, why)),
             _ => None,
         }
@@ -367,6 +387,8 @@ pub struct Device {
     pub udid: String,
     provider: Arc<Transport>,
     link: Link,
+    display_wish: display::DisplayWish,
+    ax_request_timeout: Duration,
 }
 
 impl Device {
@@ -434,7 +456,24 @@ impl Device {
             udid: dev.udid.clone(),
             provider: Arc::new(Transport { mux: provider, pairing, kept: Default::default() }),
             link: dev.link,
+            display_wish: display::DisplayWish::Auto,
+            ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
         }
+    }
+
+    /// Sets which display tunnels opened from this handle target (`IPHONE_CONTROL_DISPLAY`).
+    pub fn with_display_wish(mut self, wish: display::DisplayWish) -> Self {
+        self.display_wish = wish;
+        self
+    }
+
+    /// Sets the per-request reply timeout for native `remoteAXService` sessions opened from this handle
+    /// (`IPHONE_CONTROL_AX_TIMEOUT_MS`). Zero durations are ignored.
+    pub fn with_ax_request_timeout(mut self, timeout: Duration) -> Self {
+        if !timeout.is_zero() {
+            self.ax_request_timeout = timeout;
+        }
+        self
     }
 
     /// Lockdown's heartbeat to the phone, on a connection of its own ([`discovery`])
@@ -501,7 +540,7 @@ impl Device {
             return Ok(true);
         }
         limit(ictl_l10n::text!("查配对记录", "check the pairing record"), QUERY, async {
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, 0).await?;
             match mux.get_pair_record(&self.udid).await {
                 Ok(_) => Ok(true),
                 // 没有记录时 usbmuxd 的应答里没有 PairRecordData；记录损坏同样需要重新配对
@@ -517,19 +556,19 @@ impl Device {
     pub async fn pair(&self, host_name: &str) -> Result<()> {
         self.usb_provider()?;
         limit(ictl_l10n::text!("配对", "pair"), Duration::from_secs(30), async {
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, 0).await?;
             let buid = mux.get_buid().await?;
             let mut lockdown = LockdownClient::connect(&*self.provider).await?;
             let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let record = lockdown.pair_once(host_id, buid, Some(host_name)).await?;
-            let mut mux = self.provider.mux.addr.connect(0).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, 0).await?;
             mux.save_pair_record(&self.udid, record.serialize()?).await?;
             Ok(())
         })
         .await
     }
 
-    /// iOS 17–18: whether the classic personalized image is mounted (by us, Xcode or `devicectl`). A locked phone
+    /// iOS 17–26: whether the classic personalized image is mounted (by us, Xcode or `devicectl`). A locked phone
     /// or a dropped connection is an error, not «not mounted»
     pub async fn legacy_ddi_mounted(&self) -> Result<bool> {
         limit(ictl_l10n::text!("查询开发者镜像", "query the developer disk image"), QUERY, async {
@@ -543,7 +582,7 @@ impl Device {
         .await
     }
 
-    /// iOS 17–18: mounts the classic personalized image from `dir` ([`ddi::PERSONALIZED_FILES`], checked by the
+    /// iOS 17–26: mounts the classic personalized image from `dir` ([`ddi::PERSONALIZED_FILES`], checked by the
     /// caller) through lockdown's `mobile_image_mounter` (cryptexd stalls there)
     pub async fn mount_legacy_ddi(&self, dir: &std::path::Path) -> Result<()> {
         let (image, trustcache, manifest) = (
@@ -680,6 +719,10 @@ impl Device {
                 screenshots: None,
                 app_service: None,
                 pasteboard: pasteboard::PasteboardPool::default(),
+                display_info: None,
+                display: display::DisplayState::default(),
+                display_wish: self.display_wish.clone(),
+                ax_request_timeout: self.ax_request_timeout,
             })
         })
         .await
@@ -706,7 +749,7 @@ impl Device {
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
         self.usb_provider()?;
         let dev = limit(ictl_l10n::text!("连接手机端口", "connect to a port on the phone"), QUERY, async {
-            let mut mux = self.provider.mux.addr.connect(self.device_id()).await?;
+            let mut mux = endpoint::connect_mux(&self.provider.mux.addr, self.device_id()).await?;
             // Use the same mux connection for the lookup and dial. A daemon restart between
             // them closes this socket, so its replacement cannot reinterpret the old number.
             if !mux.get_devices().await?.iter().any(|d| {
@@ -968,6 +1011,14 @@ pub struct Tunnel {
     app_service: Option<kept::Held<AppServiceClient<Box<dyn idevice::ReadWrite>>>>,
     /// 剪贴板服务的读写复用连接（[`Tunnel::paste_text`]、[`Tunnel::restore_pasteboard`]）
     pasteboard: pasteboard::PasteboardPool,
+    /// The `getdisplayinfo` connection, kept for reuse ([`Tunnel::target_display`]); `take()`n before each call
+    display_info: Option<kept::Held<idevice::core_device::CoreDeviceServiceClient<Box<dyn idevice::ReadWrite>>>>,
+    /// Which display screenshots and HID go to ([`display`])
+    display: display::DisplayState,
+    /// Configured `IPHONE_CONTROL_DISPLAY` selection for this tunnel
+    display_wish: display::DisplayWish,
+    /// Per-request reply timeout for `remoteAXService` sessions on this tunnel (`IPHONE_CONTROL_AX_TIMEOUT_MS`)
+    ax_request_timeout: Duration,
 }
 
 /// TCP to the phone's side of one authenticated tunnel: how WDA is reached over Wi-Fi, listening on that address only
@@ -1021,8 +1072,24 @@ impl Tunnel {
             screenshots: None,
             app_service: None,
             pasteboard: pasteboard::PasteboardPool::default(),
+            display_info: None,
+            display: display::DisplayState::default(),
+            display_wish: display::DisplayWish::Auto,
+            ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
         };
         (tunnel, theirs)
+    }
+
+    /// Sets which display this tunnel targets (`IPHONE_CONTROL_DISPLAY`).
+    pub fn set_display_wish(&mut self, wish: display::DisplayWish) {
+        self.display_wish = wish;
+    }
+
+    /// Test-only helper to seed the tunnel's cached display listing without a live CoreDevice peer.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn seed_displays_for_test(&mut self, list: &[display::DeviceDisplay]) {
+        self.display.listed(std::time::Instant::now(), list, &self.display_wish);
     }
 
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
@@ -1084,9 +1151,12 @@ impl Tunnel {
     /// Cancellation safety: the kept connection is `take()`n out *before* awaiting and only restored after a complete
     /// `Ok` round-trip, so an outer timeout never leaves a half-read RemoteXPC stream in the pool.
     pub async fn screenshot_png(&mut self) -> Result<Vec<u8>> {
+        // the display in use on a phone with more than one (a foldable); None: the primary one, as before
+        let target = self.target_display().await.map(|d| d.unique_id);
+        let target = target.as_deref();
         limit(ictl_l10n::text!("截图", "screenshot"), Duration::from_secs(30), async {
             if let Some(mut h) = self.screenshots.take().filter(kept::Held::fresh) {
-                match h.client.take_screenshot(None, ImageFormat::Png).await {
+                match h.client.take_screenshot(target, ImageFormat::Png).await {
                     Ok(png) => {
                         self.screenshots = Some(kept::Held::new(h.client));
                         return Ok(png);
@@ -1097,7 +1167,7 @@ impl Tunnel {
                 }
             }
             let mut c = ScreenCaptureServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
-            let png = c.take_screenshot(None, ImageFormat::Png).await?;
+            let png = c.take_screenshot(target, ImageFormat::Png).await?;
             self.screenshots = Some(kept::Held::new(c));
             Ok(png)
         })
@@ -1108,8 +1178,10 @@ impl Tunnel {
     /// universalhidservice 和 indigo。已经开着就照旧用，不管它的码率上限
     pub async fn hid(&mut self, screen: ScreenSize, max_bitrate: u32) -> Result<&mut HidSession> {
         if self.hid.is_none() {
+            // the HID gate's screen stream must be for the display in use, or touches go nowhere (a foldable)
+            let display = self.target_display().await;
             // 各步自带时限（见 HidSession::open）：不能在这里整体取消，否则起来一半的媒体流没人停
-            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate).await?;
+            let h = HidSession::open(&mut self.adapter, &mut self.handshake, screen, max_bitrate, display).await?;
             self.hid = Some(h);
         }
         let h = self.hid.as_mut().expect("刚建好");
@@ -1119,6 +1191,115 @@ impl Tunnel {
 
     pub fn hid_open(&self) -> bool {
         self.hid.is_some()
+    }
+
+    /// The display screenshots and HID go to on a phone with more than one ([`display`]): the active one, or the one
+    /// `IPHONE_CONTROL_DISPLAY` names. Asked at most every 1.5 s (`DISPLAY_TTL`); `None` on a phone with one display (old behaviour)
+    pub async fn target_display(&mut self) -> Option<display::DeviceDisplay> {
+        let wish = self.display_wish.clone();
+        if let display::Next::Known(d) = self.display.next(std::time::Instant::now(), &wish) {
+            return d;
+        }
+        if self.display_info_port().is_none() {
+            if self.display.no_service(std::time::Instant::now()) {
+                tracing::info!("The phone offers no {}: using its primary display", display::DISPLAY_INFO_FEATURE);
+            }
+            return None;
+        }
+        match self.list_displays().await {
+            Ok(list) => match self.display.listed(std::time::Instant::now(), &list, &wish) {
+                Some((summary, true)) => tracing::warn!("Displays: {summary}"),
+                Some((summary, false)) => tracing::info!("Displays: {summary}"),
+                None => {}
+            },
+            Err(e) => {
+                if self.display.failed(std::time::Instant::now(), &wish) {
+                    tracing::warn!(
+                        "Listing the phone's displays failed (keeping the last choice, asking less often): {e}"
+                    );
+                }
+            }
+        }
+        self.display.chosen().cloned()
+    }
+
+    /// The size of each of the phone's own displays (portrait points), from the last listing; empty before one
+    pub fn display_sizes(&self) -> &[ScreenSize] {
+        self.display.sizes()
+    }
+
+    /// The display [`Self::target_display`] chose last, without asking the phone
+    pub fn current_display(&self) -> Option<&display::DeviceDisplay> {
+        self.display.chosen()
+    }
+
+    /// The port of the RSD service that offers [`display::DISPLAY_INFO_FEATURE`]
+    fn display_info_port(&self) -> Option<u16> {
+        self.handshake
+            .services
+            .values()
+            .find(|s| s.features.as_ref().is_some_and(|f| f.iter().any(|x| x == display::DISPLAY_INFO_FEATURE)))
+            .map(|s| s.port)
+    }
+
+    /// The phone's displays (CoreDevice `getdisplayinfo`), on the connection kept from the last time
+    pub async fn list_displays(&mut self) -> Result<Vec<display::DeviceDisplay>> {
+        let started = std::time::Instant::now();
+        let mut kept_connection = false;
+        let raw = limit(ictl_l10n::text!("查询显示屏", "list the displays"), Duration::from_secs(5), async {
+            if let Some(mut h) = self.display_info.take().filter(kept::Held::fresh) {
+                match h
+                    .client
+                    .invoke_with_plist_action(
+                        display::DISPLAY_INFO_FEATURE,
+                        plist::Dictionary::new(),
+                        display::DISPLAY_INFO_ACTION,
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        self.display_info = Some(kept::Held::new(h.client));
+                        kept_connection = true;
+                        return Ok(v);
+                    }
+                    Err(e) => tracing::debug!("display info on the kept connection failed, connecting again: {e}"),
+                }
+            }
+            let port = self
+                .display_info_port()
+                .ok_or_else(|| DeviceError::Idevice("the phone offers no display info service".into()))?;
+            let stream: Box<dyn idevice::ReadWrite> = Box::new(self.adapter.connect(port).await?);
+            let mut c = idevice::core_device::CoreDeviceServiceClient::new(stream).await?;
+            let v = c
+                .invoke_with_plist_action(
+                    display::DISPLAY_INFO_FEATURE,
+                    plist::Dictionary::new(),
+                    display::DISPLAY_INFO_ACTION,
+                )
+                .await?;
+            self.display_info = Some(kept::Held::new(c));
+            Ok(v)
+        })
+        .await?;
+        tracing::debug!(
+            "display info in {} ms ({} connection)",
+            started.elapsed().as_millis(),
+            if kept_connection { "kept" } else { "new" }
+        );
+        let list = display::parse_displays(&raw);
+        if list.is_empty() {
+            let text = format!("{raw:?}");
+            let text = truncate_utf8(&text, 2000);
+            // an iPad (iPadOS 27.2.1) lists its one display without IDs: nothing to choose, so no warning there
+            if display::listed_entries(&raw) > 1 {
+                tracing::warn!("The phone's display info lists several displays but names none: {text}");
+            } else {
+                tracing::debug!("The phone's display info names no display (one display): {text}");
+            }
+        } else {
+            tracing::debug!("display info: {raw:?}");
+        }
+        Ok(list)
     }
 
     /// Where the open HID session has a finger down (HID coordinates), if it has
@@ -1224,6 +1405,9 @@ impl Tunnel {
         }
         if self.app_service.as_ref().is_some_and(|h| !h.fresh_at(now)) {
             self.app_service = None;
+        }
+        if self.display_info.as_ref().is_some_and(|h| !h.fresh_at(now)) {
+            self.display_info = None;
         }
     }
 
@@ -1550,6 +1734,15 @@ fn browse_apps_options(include_system: bool) -> plist::Value {
     plist::Value::Dictionary(opts)
 }
 
+/// Prefix of `s` at most `max_bytes` long, stopping on a UTF-8 character boundary.
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// Extracts [`DeviceInfo`] from a single root lockdown dictionary (`get_value(None, None)`).
 fn device_info_from_dict(udid: &str, dict: &plist::Dictionary) -> DeviceInfo {
     let get = |k: &str| dict.get(k).and_then(plist::Value::as_string).map(str::to_owned).unwrap_or_default();
@@ -1705,6 +1898,7 @@ mod tests {
         assert_eq!(rotation_from_interface(Unknown), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn ios_usb_count_counts_iphones_and_ipads_only() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1848,6 +2042,20 @@ mod tests {
         let completed = close_adapter_bounded(std::future::pending::<()>(), Duration::from_millis(40)).await;
         assert!(!completed, "stalled adapter close must time out instead of blocking forever");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn truncate_utf8_stops_on_char_boundary() {
+        assert_eq!(truncate_utf8("abc", 10), "abc");
+        assert_eq!(truncate_utf8("abc", 2), "ab");
+        // "中" is 3 UTF-8 bytes, "😀" is 4 UTF-8 bytes
+        assert_eq!(truncate_utf8("a中文", 0), "");
+        assert_eq!(truncate_utf8("a中文", 1), "a");
+        assert_eq!(truncate_utf8("a中文", 2), "a");
+        assert_eq!(truncate_utf8("a中文", 3), "a");
+        assert_eq!(truncate_utf8("a中文", 4), "a中");
+        assert_eq!(truncate_utf8("😀x", 3), "");
+        assert_eq!(truncate_utf8("😀x", 4), "😀");
     }
 
     #[test]

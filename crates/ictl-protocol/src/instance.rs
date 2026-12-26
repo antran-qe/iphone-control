@@ -79,7 +79,7 @@ pub fn write_anchor(a: &Anchor) -> io::Result<()> {
 /// `registry.lock` in the registry directory, waited for up to `wait` (an error of kind `WouldBlock` then). Taken by
 /// every command that changes the registry or the services, and by an update for its whole run; never by a daemon
 pub fn lock_registry(dir: &Path, wait: std::time::Duration) -> io::Result<ictl_fs::FileLock> {
-    use std::os::unix::fs::DirBuilderExt;
+    use ictl_fs::unixfs::DirBuilderExt;
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let mut f = ictl_fs::open_lock_file(&dir.join("registry.lock"), 0o600)?;
     let deadline = std::time::Instant::now() + wait;
@@ -105,7 +105,7 @@ pub fn lock_path(root: &Path, name: &str) -> PathBuf {
 /// The instance `name`'s lifecycle lock, if no one holds it: held by its daemon for as long as it runs, and by
 /// `instance remove` while it removes the instance. Never waits
 pub fn try_lock(root: &Path, name: &str) -> io::Result<Option<ictl_fs::FileLock>> {
-    use std::os::unix::fs::DirBuilderExt;
+    use ictl_fs::unixfs::DirBuilderExt;
     if !valid_name(name) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not an instance name: {name:?}")));
     }
@@ -353,6 +353,9 @@ pub struct Invocation {
     /// the shared settings into their environment, and an `IPHONE_CONTROL_INSTANCE` there must not turn them into
     /// another instance)
     pub service: bool,
+    /// `service run`, which only starts a service: the settings are for that one to load. Read here, they would be its
+    /// environment, and win over the file when it is started again after an edit
+    pub supervisor: bool,
 }
 
 /// The settings `mcp --local` never takes, from the files or the environment: they would send it elsewhere
@@ -604,6 +607,7 @@ mod tests {
 
     /// The managed keys come out as they went in; other settings follow; missing managed keys or relative paths are
     /// refused
+    #[cfg(unix)]
     #[test]
     fn a_registration_reads_back_what_was_written() {
         let r = Registered {
@@ -643,6 +647,7 @@ mod tests {
         assert!(scan(&dir).is_err());
     }
 
+    #[cfg(unix)]
     fn registry_with(name: &str, settings: &[(&str, &str)]) -> (tempfile::TempDir, Registered) {
         let dir = tempfile::tempdir().unwrap();
         let r = Registered {
@@ -667,6 +672,7 @@ mod tests {
         resolve(inv, &shared, &|k| real.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()), &move || Ok(dir.clone()))
     }
 
+    #[cfg(unix)]
     fn get<'a>(r: &'a Resolved, k: &str) -> Option<&'a str> {
         r.set.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str())
     }
@@ -692,6 +698,7 @@ mod tests {
 
     /// A named instance: the shared file, its own keys over it (empty clears), the environment over both, then its
     /// managed keys; the instance comes from the command line, else the environment, else the shared file
+    #[cfg(unix)]
     #[test]
     fn a_named_instance_layers_its_settings() {
         let (dir, r) = registry_with("ipad", &[(env::BARK_KEY, "ipad-key"), (env::TG_CHAT_ID, "")]);
@@ -721,6 +728,7 @@ mod tests {
 
     /// A managed key from anywhere else must agree: the command line, the environment, the shared file. A UDID is
     /// the same in either case; an empty one in the shared file is cleared, not a conflict
+    #[cfg(unix)]
     #[test]
     fn a_managed_key_from_elsewhere_must_agree() {
         let (dir, r) = registry_with("ipad", &[]);
@@ -756,6 +764,7 @@ mod tests {
 
     /// A service's `daemon` or `viewer` is a named instance only by `--instance`: the default instance's unit reads
     /// the shared settings into its environment, and an instance named there doesn't turn it into another
+    #[cfg(unix)]
     #[test]
     fn a_service_is_an_instance_by_its_command_line_only() {
         let (dir, _) = registry_with("ipad", &[]);
@@ -769,6 +778,7 @@ mod tests {
 
     /// An explicit `--socket` wins over an instance named in the environment or the settings file; `--local` ignores
     /// the settings that would send it elsewhere, wherever they come from
+    #[cfg(unix)]
     #[test]
     fn an_explicit_socket_and_local_mcp_keep_to_their_socket() {
         let (dir, _) = registry_with("ipad", &[]);
@@ -790,6 +800,7 @@ mod tests {
         assert!(r.unset.contains(&env::URL.to_string()));
     }
 
+    #[cfg(unix)]
     /// `registry_with`'s instance under `<tmp>/instances-android`, beside an (empty) iOS registry `<tmp>/instances`;
     /// returns the iOS registry
     fn android_registry_with(name: &str, settings: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, Registered) {
@@ -804,6 +815,7 @@ mod tests {
         (tmp, ios, r)
     }
 
+    #[cfg(unix)]
     /// A name is found in the iOS registry or the Android one beside it, with the platform of where it was
     #[test]
     fn find_looks_in_both_registries() {
@@ -815,6 +827,7 @@ mod tests {
         assert_eq!(find(&ios, "ipad").unwrap(), None);
     }
 
+    #[cfg(unix)]
     /// A name registered on both sides is an error naming both files, never one of them picked
     #[test]
     fn a_name_in_both_registries_is_an_error() {
@@ -884,6 +897,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     /// A named Android instance resolves from its registration like an iOS one, and is Android whatever the shared
     /// settings say
     #[test]
@@ -904,6 +918,7 @@ mod tests {
         assert!(pending.unwrap_err().contains("tab.pending"), "a reservation on the Android side is still being added");
     }
 
+    #[cfg(unix)]
     /// The shared settings file making the default instance Android doesn't make a named iOS instance Android
     #[test]
     fn a_named_ios_instance_stays_ios_when_the_default_is_android() {

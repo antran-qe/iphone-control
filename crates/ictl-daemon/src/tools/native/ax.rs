@@ -2,8 +2,9 @@
 
 use super::super::*;
 
-/// A read of the screen waits at most this long for a tree (the first one of a session comes in about a second)
-pub(crate) const AX_WAIT: Duration = Duration::from_secs(5);
+/// Minimum frontmost-app poll wait for a screen read (the first one of a session comes in about a second);
+/// expanded by [`Daemon::ax_wait`] whenever `IPHONE_CONTROL_AX_TIMEOUT_MS` is configured larger.
+const AX_WAIT: Duration = Duration::from_secs(5);
 /// 无障碍服务不应答时，同一台设备这么久内最多重启一次 axauditd：重启了还不行就照常报错，不反复结束它
 pub(crate) const AX_RESTART_EVERY: Duration = Duration::from_secs(60);
 /// After an action, the screen is first read this long after it started: an app reacts to a tap within about
@@ -52,9 +53,15 @@ impl AxRetryErr {
 pub(super) trait AxRetryOps<Out> {
     fn attempt(
         &mut self,
+        confirming: bool,
     ) -> impl std::future::Future<Output = std::result::Result<ictl_device::Result<Out>, ictl_device::DeviceError>>;
     fn record_ax_success(&mut self);
     fn drop_tunnel(&mut self) -> impl std::future::Future<Output = ()>;
+    /// Whether a request-level `AxUnanswered` timeout should be confirmed with one fresh-session retry before killing
+    /// `axauditd` (disabled for background polls that don't restart `axauditd` anyway).
+    fn may_confirm_unanswered(&self) -> bool {
+        true
+    }
     fn restart_stuck_ax(
         &mut self,
         kind: ictl_device::AxStuckKind,
@@ -67,17 +74,22 @@ pub(super) trait AxRetryOps<Out> {
 ///   answered since the previous restart.
 /// - Dead tunnels (`DeviceError::is_tunnel_closed`) and tunnel/write timeouts (`super::tunnel_needs_rebuild`) drop and
 ///   rebuild the tunnel once without restarting `axauditd`.
-/// - Stuck service errors (`DeviceError::AxUnanswered` / `DeviceError::AxEmpty`) restart `axauditd` once when
-///   `restart_stuck` is true, passing the typed [`ictl_device::AxStuckKind`] for cooldown policy.
+/// - Live request timeouts (`AxStuckKind::Unanswered`) retry once on a fresh AX session before restarting `axauditd`
+///   so a busy foreground app's main thread stalling for a few seconds does not kill a healthy `axauditd` (#416).
+/// - Confirmed unanswered timeouts, full handshake timeouts (`AxStuckKind::HandshakeUnanswered`), and empty-tree
+///   errors (`AxStuckKind::EmptyTree`) restart `axauditd` once when `restart_stuck` is true, passing the typed
+///   [`ictl_device::AxStuckKind`] for cooldown policy.
 /// - All other errors (including single-stream peer resets) return immediately without dropping the tunnel or
 ///   restarting `axauditd`.
 pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
     restart_stuck: bool,
     mut ops: Ops,
 ) -> std::result::Result<Out, AxRetryErr> {
-    let (mut restarted, mut rebuilt) = (false, false);
+    let (mut restarted, mut rebuilt, mut confirmed_unanswered) = (false, false, false);
+    let mut confirming_next = false;
     loop {
-        let r = match ops.attempt().await {
+        let confirming = std::mem::take(&mut confirming_next);
+        let r = match ops.attempt(confirming).await {
             Ok(r) => r,
             Err(e) => return Err(AxRetryErr::Tunnel(e)),
         };
@@ -101,10 +113,23 @@ pub(super) async fn run_ax_retry<Out, Ops: AxRetryOps<Out>>(
             && let Some((kind, why)) = e.ax_stuck()
             && restart_stuck
             && !restarted
-            && ops.restart_stuck_ax(kind, &why.to_string()).await
         {
-            restarted = true;
-            continue;
+            if kind.confirm_before_restart() && !confirmed_unanswered && ops.may_confirm_unanswered() {
+                confirmed_unanswered = true;
+                confirming_next = true;
+                tracing::info!(
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "无障碍服务请求超时（{why}），重连后再试一次（暂不重启 axauditd）",
+                        "Accessibility request timed out ({why}), reconnecting and trying once more before restarting axauditd"
+                    )
+                );
+                continue;
+            }
+            if ops.restart_stuck_ax(kind, &why.to_string()).await {
+                restarted = true;
+                continue;
+            }
         }
         return match r {
             Ok(out) => {
@@ -125,7 +150,11 @@ pub(super) fn ax_restart_log_message(why: &str) -> String {
 
 trait AxCall {
     type Out;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't;
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't;
 }
 
 struct DaemonAxRetryOps<'a, C> {
@@ -136,9 +165,13 @@ struct DaemonAxRetryOps<'a, C> {
 }
 
 impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
-    async fn attempt(&mut self) -> std::result::Result<ictl_device::Result<C::Out>, ictl_device::DeviceError> {
+    async fn attempt(
+        &mut self,
+        confirming: bool,
+    ) -> std::result::Result<ictl_device::Result<C::Out>, ictl_device::DeviceError> {
         let t = self.daemon.ensure_tunnel(self.g, &self.device).await?;
-        let r = self.call.run(t).await;
+        let connect_wait = confirming.then(|| t.ax_request_timeout());
+        let r = self.call.run(t, connect_wait).await;
         if r.is_err() {
             t.close_ax().await;
         }
@@ -154,6 +187,10 @@ impl<C: AxCall> AxRetryOps<C::Out> for DaemonAxRetryOps<'_, C> {
         self.daemon.drop_tunnel(self.g).await;
     }
 
+    fn may_confirm_unanswered(&self) -> bool {
+        !crate::core::in_background()
+    }
+
     async fn restart_stuck_ax(&mut self, kind: ictl_device::AxStuckKind, why: &str) -> bool {
         Box::pin(self.daemon.restart_stuck_ax(self.g, &self.device, kind, why)).await
     }
@@ -166,8 +203,18 @@ struct AxScreenCall {
 
 impl AxCall for AxScreenCall {
     type Out = ictl_device::ax::AxScreen;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
-        t.ax_screen(self.wait, self.overlays)
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let (wait, overlays) = (self.wait, self.overlays);
+        async move {
+            match connect_wait {
+                Some(cw) => t.ax_screen_with_connect(wait, overlays, cw).await,
+                None => t.ax_screen(wait, overlays).await,
+            }
+        }
     }
 }
 
@@ -175,8 +222,18 @@ struct AxAlertCall(Duration);
 
 impl AxCall for AxAlertCall {
     type Out = ictl_device::ax::AxScreen;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
-        t.ax_system_alert(self.0)
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let wait = self.0;
+        async move {
+            match connect_wait {
+                Some(cw) => t.ax_system_alert_with_connect(wait, cw).await,
+                None => t.ax_system_alert(wait).await,
+            }
+        }
     }
 }
 
@@ -184,15 +241,42 @@ struct AxFrontmostPidCall(Duration);
 
 impl AxCall for AxFrontmostPidCall {
     type Out = i64;
-    fn run<'t>(&mut self, t: &'t mut Tunnel) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
-        t.ax_frontmost_pid(self.0)
+    fn run<'t>(
+        &mut self,
+        t: &'t mut Tunnel,
+        connect_wait: Option<Duration>,
+    ) -> impl std::future::Future<Output = ictl_device::Result<Self::Out>> + 't {
+        let wait = self.0;
+        async move {
+            match connect_wait {
+                Some(cw) => t.ax_frontmost_pid_with_connect(wait, cw).await,
+                None => t.ax_frontmost_pid(wait).await,
+            }
+        }
     }
 }
 
+/// How [`Daemon::ax_render_with_rotation`] obtains SpringBoard's rotation when turning SpringBoard elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpringBoardRotation {
+    /// Measure (or use the short cache) via [`Daemon::springboard_rotation`]
+    Measure,
+    /// Reuse a live rotation already measured for this read (avoids a second lockdown query and keeps the rendered
+    /// tree and [`super::unlock::RotationPin`] in lockstep)
+    Measured(Option<Rotation>),
+}
+
 impl Daemon {
+    /// Frontmost-app poll wait for native AX reads: at least [`AX_WAIT`] (5 s), and at least
+    /// `ax_request_timeout + 1 s` so raising `IPHONE_CONTROL_AX_TIMEOUT_MS` is not clamped here.
+    pub(crate) fn ax_wait(&self) -> Duration {
+        AX_WAIT.max(self.cfg.ax_request_timeout + Duration::from_secs(1))
+    }
+
     /// Runs one remoteAXService call on the device tunnel with unified recovery: closes the AX session on any
-    /// error, drops and rebuilds the tunnel once on a tunnel-level timeout, and restarts `axauditd` once (when
-    /// `restart_stuck` is true) on [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`].
+    /// error, drops and rebuilds the tunnel once on a tunnel-level timeout, retries once on a fresh AX session before
+    /// killing `axauditd` on a live request timeout (`AxStuckKind::Unanswered`), and restarts `axauditd` once (when
+    /// `restart_stuck` is true) on persistent [`ictl_device::DeviceError::AxUnanswered`] or [`ictl_device::DeviceError::AxEmpty`].
     async fn with_ax_retry<C: AxCall>(
         &self,
         g: &mut Inner,
@@ -317,37 +401,76 @@ impl Daemon {
     }
 
     /// A read as an element tree like WDA's, the screen (as turned now) and the frontmost app's process
-    async fn ax_render(
+    pub(super) async fn ax_render(
         &self,
         g: &mut Inner,
         s: &ictl_device::ax::AxScreen,
+    ) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
+        self.ax_render_with_rotation(g, s, SpringBoardRotation::Measure).await
+    }
+
+    /// Like [`Self::ax_render`], with caller-supplied SpringBoard rotation control ([`SpringBoardRotation`]) so
+    /// lock-screen reads measure rotation once and apply the same value to rendering and tap pinning.
+    pub(super) async fn ax_render_with_rotation(
+        &self,
+        g: &mut Inner,
+        s: &ictl_device::ax::AxScreen,
+        springboard_rotation: SpringBoardRotation,
     ) -> crate::error::Result<(elements::Source, ScreenSize, i64)> {
         // On an iPad that isn't held upright, SpringBoard (home screen, lock screen, Touch ID prompt) gives its
         // elements in the panel's own portrait coordinates, while the app element and every other app give screen
         // coordinates. The flat native tree has no Window for `Tree::of` to see that from, so its frames are turned
         // to the screen below. The rotation is read before the size: `screen()` below takes it from
         // `last_rotation` when the app element has no frame. Only iPads were seen to do this; an iPhone that turns
-        // its home screen (the Max sizes) is left as it was, as not tested
+        // its home screen (the Max sizes) is left as it was, as not tested. A foldable's inner display does it too
+        // ([`turns_like_an_ipad`])
         // the application element covers the screen: its frame is the screen in points, as turned now
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
-        let turned = root.filter(|r| r.width > 1.0 && r.height > 1.0).map(|r| r.width > r.height);
         let has_overlays = s.overlays.iter().any(|e| e.traits & ictl_ax::tree::trait_bit::STATUS_BAR == 0);
         let is_ipad = g.conn.info.as_ref().is_some_and(|i| i.product_type.starts_with("iPad"));
-        let springboard_turn = if is_ipad && (s.springboard_front || has_overlays) {
-            self.springboard_rotation(g, turned).await
+        // a phone with more than one display (a foldable): SpringBoard's application element keeps the cover
+        // display's size while the inner one is lit, so the size comes from the display in use (asked at most every
+        // 1.5 s; a phone with one display answers None at once after its first read)
+        let (display, sizes) = match g.session.tunnel.as_mut() {
+            Some(t) => {
+                let display = t.target_display().await.and_then(|d| d.points);
+                (display, t.display_sizes().to_vec())
+            }
+            None => (None, Vec::new()),
+        };
+        let inner = !is_ipad && turns_like_an_ipad(display, &sizes);
+        let frame = read_screen_size(root, display, &sizes);
+        let turned = frame.map(|r| r.width > r.height);
+        let springboard_turn = if turns_springboard(is_ipad, inner, s.springboard_front, has_overlays) {
+            match springboard_rotation {
+                SpringBoardRotation::Measure => match rotation_check(inner, s.springboard_front, turned) {
+                    Some(landscape) => self.springboard_rotation(g, landscape).await,
+                    None => self.live_springboard_rotation(g).await,
+                },
+                SpringBoardRotation::Measured(r) => r,
+            }
         } else {
             None
         };
-        let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
+        let size = match frame.map(|r| springboard_screen(r, springboard_turn, inner && s.springboard_front)) {
             Some(r) => {
                 if let Some(udid) = g.conn.device().map(|d| d.udid.clone())
                     && g.persisted.record_screen(&udid, r.portrait())
                 {
                     g.persisted.save_async(self.cfg.state_file()).await;
+                    self.update_display(g, None).await;
+                    if let Some(hid) = g.session.tunnel.as_mut().and_then(Tunnel::open_hid) {
+                        hid.screen = r.portrait();
+                    }
                 }
                 r
             }
-            None => self.screen(g).await?,
+            None => {
+                // no frame, or a floating window's: the size recorded for the phone, the display in use's if none
+                // is recorded yet or it is another display's (a fold since)
+                self.record_display_size(g).await;
+                self.screen(g).await?
+            }
         };
         tracing::debug!(
             "native read: app pid {} with {} elements, {} over it, app frame {:?}, screen {}x{}",
@@ -429,7 +552,7 @@ impl Daemon {
 
     /// Single-RTT frontmost app PID query with the unified tunnel/axauditd retry logic.
     pub(super) async fn native_frontmost_pid(&self, g: &mut Inner) -> crate::error::Result<i64> {
-        match self.with_ax_retry(g, true, AxFrontmostPidCall(AX_WAIT)).await {
+        match self.with_ax_retry(g, true, AxFrontmostPidCall(self.ax_wait())).await {
             Ok(pid) => Ok(pid),
             Err(AxRetryErr::NotConnected) => Err(ictl_l10n::tr!("手机未连接", "Phone not connected").into()),
             Err(AxRetryErr::Tunnel(e)) => Err(e.into()),
@@ -524,6 +647,11 @@ impl Daemon {
         if let Some(r) = recorded_rotation(recorded, landscape) {
             return Some(r);
         }
+        self.live_springboard_rotation(g).await
+    }
+
+    /// SpringBoard's rotation read from the phone now, and recorded
+    async fn live_springboard_rotation(&self, g: &mut Inner) -> Option<Rotation> {
         let r = self.native_rotation(g).await?;
         self.observe_rotation(g, r, crate::core::RotationSource::SpringBoard).await;
         Some(r)
@@ -555,7 +683,7 @@ impl Daemon {
         }
         let mut snap = match seed {
             Some(s) => s,
-            None => self.ax_snapshot(g, AX_WAIT, false).await?,
+            None => self.ax_snapshot(g, self.ax_wait(), false).await?,
         };
         let mut prev = self.snapshot_tree(g, &snap).await?;
         let now = Instant::now();
@@ -581,7 +709,7 @@ impl Daemon {
             // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
             // fewer while it slides in)
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let again = self.ax_snapshot(g, AX_WAIT, false).await?;
+            let again = self.ax_snapshot(g, self.ax_wait(), false).await?;
             let cur = self.snapshot_tree(g, &again).await?;
             let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
             (snap, prev) = (again, cur);
@@ -627,7 +755,7 @@ impl Daemon {
                 };
                 return Ok((msg, false, self.with_overlays_or(g, snap, prev).await?));
             }
-            snap = self.ax_snapshot(g, AX_WAIT, false).await?;
+            snap = self.ax_snapshot(g, self.ax_wait(), false).await?;
             let cur = self.snapshot_tree(g, &snap).await?;
             let same = cur.close_to(&prev, STILL_TOLERANCE);
             prev = cur;
@@ -648,9 +776,9 @@ impl Daemon {
         let (src, size, _) = self.ax_render(g, s).await?;
         let mut tree = Tree::of(&src, size);
         apply_ax_completeness(&mut tree, s);
-        // what a tap by text may go by (`IPHONE_CONTROL_TAP_KNOWN`); the alert check reads no app elements and leaves
-        // the last read as it was
-        if self.cfg.tap_known && !s.app.is_empty() {
+        // what a tap by text may go by (`IPHONE_CONTROL_TAP_KNOWN`), and typing as keys finds its field among
+        // (`IPHONE_CONTROL_TYPE_KEYS`); the alert check reads no app elements and leaves the last read as it was
+        if (self.cfg.tap_known || self.cfg.type_keys.is_some()) && !s.app.is_empty() {
             let refs = ictl_ax::node::element_refs(&s.app);
             g.cache.read = Some(LastRead { at: Instant::now(), tree: tree.clone(), refs, pid: s.app_pid });
         }
@@ -659,20 +787,43 @@ impl Daemon {
 
     /// One element as it is now, in a single request ([`ictl_device::Tunnel::ax_element`]). None when it is gone or
     /// wasn't answered; the caller then reads the screen
-    pub(in crate::tools) async fn ax_element(
-        &self,
-        g: &mut Inner,
-        object: ictl_ax::ObjectRef,
-    ) -> Option<ictl_ax::Element> {
+    pub(crate) async fn ax_element(&self, g: &mut Inner, object: ictl_ax::ObjectRef) -> Option<ictl_ax::Element> {
         let t = g.session.tunnel.as_mut()?;
         let e = t.ax_element(object, Duration::from_millis(600)).await.ok().flatten();
         g.session.ax_used = Some(Instant::now());
         e
     }
 
+    /// One text field as it is now, including selection range/text ([`ictl_device::Tunnel::ax_typing_element`])
+    pub(in crate::tools) async fn ax_typing_element(
+        &self,
+        g: &mut Inner,
+        object: ictl_ax::ObjectRef,
+    ) -> Option<ictl_ax::Element> {
+        let t = g.session.tunnel.as_mut()?;
+        let e = t.ax_typing_element(object, Duration::from_millis(600)).await.ok().flatten();
+        g.session.ax_used = Some(Instant::now());
+        e
+    }
+
+    /// The on-screen keyboard's `space` and return/submit keys under `app` ([`ictl_device::Tunnel::ax_keyboard_keys`]).
+    /// Best-effort: returns empty keys if unavailable or timed out
+    pub(in crate::tools) async fn ax_keyboard_keys(
+        &self,
+        g: &mut Inner,
+        app: ictl_ax::ObjectRef,
+    ) -> ictl_ax::KeyboardKeys {
+        let Some(t) = g.session.tunnel.as_mut() else {
+            return ictl_ax::KeyboardKeys::default();
+        };
+        let keys = t.ax_keyboard_keys(app, Duration::from_millis(600)).await.unwrap_or_default();
+        g.session.ax_used = Some(Instant::now());
+        keys
+    }
+
     /// The element on top at a point of the screen, in one request ([`ictl_device::Tunnel::ax_element_at`]). None
     /// when nothing is there or it wasn't answered
-    pub(in crate::tools) async fn ax_element_at(&self, g: &mut Inner, x: f64, y: f64) -> Option<ictl_ax::ObjectRef> {
+    pub(crate) async fn ax_element_at(&self, g: &mut Inner, x: f64, y: f64) -> Option<ictl_ax::ObjectRef> {
         let t = g.session.tunnel.as_mut()?;
         let o = t.ax_element_at(x, y, Duration::from_millis(600)).await.ok().flatten();
         g.session.ax_used = Some(Instant::now());
@@ -709,7 +860,7 @@ impl Daemon {
 
     /// The frontmost app's elements alone, as a read and as a tree
     async fn ax_app_read(&self, g: &mut Inner) -> crate::error::Result<(ictl_device::ax::AxScreen, Tree)> {
-        let s = self.ax_snapshot(g, AX_WAIT, false).await?;
+        let s = self.ax_snapshot(g, self.ax_wait(), false).await?;
         let (src, size, _) = self.ax_render(g, &s).await?;
         Ok((s, Tree::of(&src, size)))
     }
@@ -777,7 +928,7 @@ impl Daemon {
         // lockdown's last answer, and when (None: it failed)
         let mut lock: Option<(Instant, Option<bool>)> = None;
         loop {
-            let screen = self.ax_snapshot(g, AX_WAIT, true).await?;
+            let screen = self.ax_snapshot(g, self.ax_wait(), true).await?;
             let (src, size, _) = self.ax_render(g, &screen).await?;
             let mut tree = Tree::of(&src, size);
             apply_ax_completeness(&mut tree, &screen);
@@ -824,7 +975,7 @@ impl Daemon {
     /// elements walked) or SpringBoard itself when SpringBoard is in front. Reports system alerts only; app-owned
     /// `UIAlertController` dialogs are reported by settle's `alert_note(&tree)`.
     pub(crate) async fn native_alert(&self, g: &mut Inner) -> crate::error::Result<(String, Option<String>)> {
-        let screen = self.ax_alert_snapshot(g, AX_WAIT).await?;
+        let screen = self.ax_alert_snapshot(g, self.ax_wait()).await?;
         let tree = self.snapshot_tree(g, &screen).await?;
         Ok(match tree.alert().map(|a| a.label.clone()).filter(|l| !l.is_empty()) {
             Some(text) => (alert_msg(&text), Some(text)),
@@ -1063,7 +1214,101 @@ fn turn_overlay_elements(overlays: &[ictl_ax::Element], rot: Rotation, screen: S
         .collect()
 }
 
-/// SpringBoard's tree on an iPad turned `rot` (its elements in the panel's portrait coordinates) put in screen
+/// How far apart two sizes' height-to-width ratios may be and still be one screen's shape: a zoomed display keeps its
+/// panel's shape within rounding. Close to the margin: the DUO's cover (1.455) and inner display (1.422) are 2.3%
+/// apart, but a frame of another display's size is matched by size first. A floating window of the screen's own
+/// shape would still be taken for the screen
+const SAME_SHAPE: f64 = 0.02;
+
+/// The screen a native read is on, as turned now: the application element's frame `root`, unless the phone has more
+/// than one display and the frame is another of its displays' size (`sizes`, portrait points) than the one in use
+/// (`display`): then the display in use, turned like the frame. A foldable's SpringBoard keeps the cover display's
+/// frame (466x678) while the inner one (669x951) is lit, and taps mapped with it missed. A frame of another shape
+/// than the display in use is a window, not the screen (Spotlight in "Siri AI" floats at 551x352 over the inner
+/// display, its elements in screen points): `None`, so the read keeps the size recorded before. Any other frame is
+/// kept (a phone with one display, a zoomed display: its points aren't its `bounds / pointScale`, its shape is)
+pub(super) fn read_screen_size(
+    root: Option<ScreenSize>,
+    display: Option<ScreenSize>,
+    sizes: &[ScreenSize],
+) -> Option<ScreenSize> {
+    let root = root.filter(|r| r.width > 1.0 && r.height > 1.0)?;
+    let same = |a: ScreenSize, b: ScreenSize| (a.width - b.width).abs() < 1.0 && (a.height - b.height).abs() < 1.0;
+    let Some(d) = display.map(ScreenSize::portrait) else {
+        return Some(root);
+    };
+    let framed = root.portrait();
+    if same(framed, d) {
+        return Some(root);
+    }
+    if !sizes.iter().any(|s| same(s.portrait(), framed)) {
+        let shape = |s: ScreenSize| s.height / s.width;
+        return ((shape(framed) / shape(d) - 1.0).abs() < SAME_SHAPE).then_some(root);
+    }
+    Some(if root.width > root.height { ScreenSize { width: d.height, height: d.width } } else { d })
+}
+
+/// Whether SpringBoard gives its elements in the panel's upright points on the display in use, as an iPad's does
+/// ([`Daemon::ax_render`] turns them then): a foldable iPhone's inner display, the largest of the phone's displays
+/// (`sizes`) while it is in use (`display`). Measured on iPhone19,4, iOS 27.3, unfolded: the home screen's Phone icon
+/// listed at (284,48) in the panel's points was at (903,284) on the screen held top to the right, and at (448,67) for
+/// (221,884) held upside down (computed; the screenshot had it at about (218,882)); the cover display and a phone with
+/// one display give screen points
+pub(super) fn turns_like_an_ipad(display: Option<ScreenSize>, sizes: &[ScreenSize]) -> bool {
+    let area = |s: ScreenSize| s.width * s.height;
+    match display {
+        Some(d) if sizes.len() > 1 => {
+            sizes.iter().all(|s| area(*s) <= area(d) + 1.0) && sizes.iter().any(|s| area(*s) + 1.0 < area(d))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a read turns SpringBoard's elements to the screen: on an iPad or a foldable's inner display (`inner`), with
+/// SpringBoard in front or over the app in front
+pub(super) fn turns_springboard(is_ipad: bool, inner: bool, springboard_front: bool, has_overlays: bool) -> bool {
+    (is_ipad || inner) && (springboard_front || has_overlays)
+}
+
+/// How a read finds SpringBoard's rotation: `Some(landscape)`, a rotation recorded in the last second may be used if
+/// it agrees with the app element's filtered screen-shaped frame (`landscape`: wider than high, if known); `None`,
+/// read live from the phone. On a foldable's inner display SpringBoard's own frame stays upright (the cover's), and a
+/// floating window (such as Spotlight's "Siri AI") has no screen-shaped frame (`turned.is_none()`), so neither can
+/// confirm a recorded rotation; over a full-screen app, its frame confirms it as on an iPad
+pub(super) fn rotation_check(inner: bool, springboard_front: bool, turned: Option<bool>) -> Option<Option<bool>> {
+    if inner && (springboard_front || turned.is_none()) { None } else { Some(turned) }
+}
+
+/// The screen a SpringBoard read is on (`turn`: SpringBoard's rotation, `upright_frame`: its frame stays upright, as
+/// on a foldable's inner display): the size turned by the rotation there; elsewhere the read's own size
+pub(super) fn springboard_screen(size: ScreenSize, turn: Option<Rotation>, upright_frame: bool) -> ScreenSize {
+    match turn {
+        Some(r) if upright_frame => r.orient(size),
+        _ => size,
+    }
+}
+
+/// The size to record for the phone after a fold or unfold, before the next read: the display in use (`display`,
+/// portrait points) when nothing is recorded yet or the recorded size is another of the phone's displays' (`sizes`);
+/// `None` otherwise. A recorded size that is no display's (a zoomed display, a frame [`read_screen_size`] kept) is
+/// left as the read gave it, or this and the read would overwrite each other at every read and tap
+pub(crate) fn display_size_to_record(
+    saved: Option<ScreenSize>,
+    display: ScreenSize,
+    sizes: &[ScreenSize],
+) -> Option<ScreenSize> {
+    let same = |a: ScreenSize, b: ScreenSize| (a.width - b.width).abs() < 1.0 && (a.height - b.height).abs() < 1.0;
+    let d = display.portrait();
+    match saved.map(ScreenSize::portrait) {
+        None => Some(d),
+        Some(s) if same(s, d) => None,
+        Some(s) if sizes.iter().any(|x| same(x.portrait(), s)) => Some(d),
+        Some(_) => None,
+    }
+}
+
+/// SpringBoard's tree on an iPad turned `rot`, or an iPhone's lock screen held sideways
+/// ([`super::unlock::lock_screen_on_screen`]), its elements in the panel's portrait coordinates, put in screen
 /// coordinates. The application element is already in them, and so are other apps' trees.
 pub(super) fn turn_springboard(source: &mut elements::Source, rot: Rotation, screen: ScreenSize) {
     fn turn(n: &mut ictl_ui::Node, rot: Rotation, screen: ScreenSize) {

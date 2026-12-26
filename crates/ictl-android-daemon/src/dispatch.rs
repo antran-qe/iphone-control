@@ -439,6 +439,7 @@ impl Daemon {
             | Request::UnlockReset
             | Request::UnlockResetDevice { .. }
             | Request::Touch { .. }
+            | Request::Keys { .. }
             | Request::Doctor => {
                 Err(Failure::msg(ictl_l10n::tr!("这个请求不在这里处理", "This request isn't answered here")))
             }

@@ -220,7 +220,7 @@
       "source": "crates/ictl-daemon/src/tools/mod.rs",
       "item": "fn ui_selector",
       "copy": "src/selector.rs",
-      "sha256": "13c67f55885aeb38e0a535303112a3dac58dcef2350e90c2592df9998c71ec87"
+      "sha256": "f5d2ba96d52146fbf50ba156dd7b9a4703bf2d6e46ed45420e771ecc3b790db4"
     },
     {
       "source": "crates/ictl-daemon/src/tools/observe.rs",

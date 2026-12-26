@@ -56,6 +56,8 @@ pub(crate) fn config(root: &Path) -> Config {
 /// A Slack webhook on a local port nothing listens on: a channel set up, whose sends fail at once. reqwest has no TLS
 /// provider of its own (`rustls-no-provider`): the program installs one at startup, this for the tests
 pub(crate) fn closed_slack() -> String {
+    // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     format!("http://{}/services/T000/B000/XXXX", closed_port())
 }
@@ -240,7 +242,8 @@ async fn ios_only_request_says_not_on_android() {
     assert_eq!(message, "Not available on Android (resign)");
     assert_eq!(failure, PREFLIGHT);
     let touch = Request::Touch { phase: ictl_protocol::TouchPhase::Down, x: 1.0, y: 2.0 };
-    for req in [Request::ScreenStream, Request::WebTargets, touch] {
+    let keys = Request::Keys { keys: vec![ictl_protocol::KeyChord { key: 0x04, modifiers: vec![] }] };
+    for req in [Request::ScreenStream, Request::WebTargets, touch, keys] {
         let (message, failure) = error(r.call(req, CallCtx::default()).await);
         assert!(message.starts_with("Not available on Android ("), "{message}");
         assert_eq!(failure, PREFLIGHT);

@@ -22,11 +22,11 @@ openssl genpkey -algorithm ED25519 -out signing-key.pem
 openssl pkey -in signing-key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'
 ```
 
-The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.1`. The workflow checks the uploaded archives against the build output before signing the manifest bytes for each target: `linux-x86_64`, `linux-aarch64`, `macos-arm64` (Apple Silicon) and `macos-x86_64` (Intel). Linux and macOS have independent signing jobs. During a partial release, a platform can have an archive before its signed manifest appears.
+The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.1`. The workflow checks the uploaded archives against the build output before signing the manifest bytes for each target: `linux-x86_64`, `linux-aarch64`, `macos-arm64` (Apple Silicon), `macos-x86_64` (Intel) and `windows-x86_64`. Linux, macOS and Windows have independent signing jobs. During a partial release, a platform can have an archive before its signed manifest appears.
 
 ## Roll out a release
 
-Every stable release signs one manifest per archive and, on Linux, one per Debian package (`iphone-control_X.Y.Z_<arch>.deb.manifest.json` and `.sig`): `iphone-control update` installs a .deb through `sudo apt-get` only after its signature, name, size and SHA-256 match. Any newer signed stable release can be installed from any installed version; there is no rollback command and no per-release compatibility setting (the `ICTL_ROLLBACK_*` variables are gone and can be deleted from the repository settings). An upgrade whose new daemon fails its 60-second health check still puts the old executable back. Archive manifests keep `rollback_compatible: true` and `rollback_from: "0.2.2"` only because 0.2.2's updater refuses a manifest without them (`LEGACY_UPDATER` in `packaging/release.py`).
+Every stable release signs one manifest per archive and, on Linux, one per Debian package (`iphone-control_X.Y.Z_<arch>.deb.manifest.json` and `.sig`): `iphone-control update` installs a .deb through `sudo apt-get` only after its signature, name, size and SHA-256 match. Any newer signed stable release can be installed from any installed version; there is no rollback command and no per-release compatibility setting (the `ICTL_ROLLBACK_*` variables are gone and can be deleted from the repository settings). An upgrade whose new daemon fails its 60-second health check still puts the old executable back. Archive manifests keep `rollback_compatible: true` and `rollback_from: "0.2.2"` only because 0.2.2's updater refuses a manifest without them (`LEGACY_UPDATER` in `packaging/release.py`). `packaging/release.py sign` also copies each archive manifest and `.sig` to `iphone-control-vX.Y.Z-<target>.tar.gz.manifest.json{,.sig}` so 0.2.3–0.5.3 `install.sh` updaters (which asked for that name) can upgrade; those duplicate assets can be dropped once 0.2.3–0.5.3 are no longer supported.
 
 Set `ICTL_UNATTENDED_TAG` to the same destination tag only after validating patch replacement and recovery without a connected phone, with busy clients, and on the target service managers. Each new tag requires a separate decision.
 
@@ -43,6 +43,8 @@ curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/
 ```
 
 A custom prefix and an explicit version can be supplied using `sh iphone-control-install.sh --prefix "$HOME/tools" --version v0.2.1`. A version-selected installation records a pin. `--no-service` is available for a manually started daemon. The source-tree script carries no publisher keys.
+
+Windows has its own `install.ps1` release asset, which the Windows signing job generates with the version and the SHA-256 of the archive it has just signed: Windows can't check an Ed25519 signature itself. It installs its own version, also over an older one that has no service; an install with the service is updated through `iphone-control update`.
 
 The installer stores its receipt under `$XDG_CONFIG_HOME/iphone-control/install-receipt.json`, defaulting to `~/.config/iphone-control/install-receipt.json`. It checks the canonical executable path and binary digest before uninstall or delegation to the local updater. Re-running the signed installer on an existing receipted service delegates a normal upgrade to `iphone-control update apply`.
 

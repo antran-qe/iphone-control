@@ -244,7 +244,7 @@ async def main() -> int:
     a = ap.parse_args()
     pf = dev.platform_from(a.platform)
     steps = json.loads(a.steps) if a.steps else None
-    cmd = shlex.split(os.environ.get("MCP_CMD", "iphone-control mcp"))
+    cmd = dev.split_command(os.environ.get("MCP_CMD", "iphone-control mcp"))
     shots = os.environ.get("SHOTS_DIR", "shots")
     os.makedirs(shots, exist_ok=True)
     # the whole environment: the MCP SDK passes only a few variables by default, and without XDG_RUNTIME_DIR the

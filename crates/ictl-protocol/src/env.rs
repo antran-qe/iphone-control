@@ -44,9 +44,18 @@ pub const WIFI_HANDOFF_SECS: &str = "ICTL_WIFI_HANDOFF_SECS";
 pub const WIFI_DISCOVERY: &str = "ICTL_WIFI_DISCOVERY";
 /// Seconds without a touch before the daemon closes the idle HID session (screen media stream); default 120, range 10..=3600
 pub const HID_IDLE_SECS: &str = "IPHONE_CONTROL_HID_IDLE_SECS";
+/// Per-request reply timeout (ms) for iOS 27+ native `remoteAXService` calls; default 4000, range 1000..=60000
+pub const AX_TIMEOUT_MS: &str = "IPHONE_CONTROL_AX_TIMEOUT_MS";
 /// `1` (or true/yes/on): under native control, a tap by text whose target the last read had is checked with two
 /// requests (the target alone, the element on top at the tap point) instead of reading the screen again; off by default
 pub const TAP_KNOWN: &str = "IPHONE_CONTROL_TAP_KNOWN";
+/// `0` (or false/no/off): disable automatic human-confirmation prompts for sensitive payment/deletion/send targets
+/// during AI tasks; enabled by default
+pub const GUARD_SENSITIVE: &str = "IPHONE_CONTROL_GUARD_SENSITIVE";
+/// `us` or `de`: the hardware keyboard layout the active non-composing keyboard reads keys by. Under native control,
+/// text whose characters all have a key there (excluding straight quotes) is typed as keys and read back, falling back
+/// to a paste on composing keyboards or read-back mismatches; unset: all text is pasted
+pub const TYPE_KEYS: &str = "IPHONE_CONTROL_TYPE_KEYS";
 pub const OFFLINE_ALERT_MIN: &str = "OFFLINE_ALERT_MIN";
 pub const DATA_DIR: &str = "ICTL_DATA_DIR";
 pub const SOCKET: &str = "ICTL_SOCKET";
@@ -64,6 +73,9 @@ pub const PLATFORM: &str = "ICTL_PLATFORM";
 pub const U2_SERVER_APK: &str = "ICTL_U2_SERVER_APK";
 /// The Android agent's test APK, which runs the server; default `<data root>/android-agent/v<version>/test.apk`
 pub const U2_TEST_APK: &str = "ICTL_U2_TEST_APK";
+/// Which display native control screenshots and touches: `auto` (the default: the one in use, for a foldable
+/// iPhone), a `displayId` or a unique ID
+pub const DISPLAY: &str = "IPHONE_CONTROL_DISPLAY";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = ictl_l10n::ENV;
 pub const DEV_TOOLS: &str = "IPHONE_CONTROL_DEV_TOOLS";
@@ -125,7 +137,10 @@ pub const ALL: &[Var] = &[
     var(WIFI_HANDOFF_SECS, Kind::Setting, false),
     var(WIFI_DISCOVERY, Kind::Setting, false),
     var(HID_IDLE_SECS, Kind::Setting, true),
+    var(AX_TIMEOUT_MS, Kind::Setting, true),
     var(TAP_KNOWN, Kind::Setting, true),
+    var(GUARD_SENSITIVE, Kind::Setting, true),
+    var(TYPE_KEYS, Kind::Setting, true),
     var(OFFLINE_ALERT_MIN, Kind::Setting, true),
     var(DATA_DIR, Kind::Setting, true),
     var(SOCKET, Kind::Setting, true),
@@ -139,6 +154,7 @@ pub const ALL: &[Var] = &[
     var(PLATFORM, Kind::Setting, true),
     var(U2_SERVER_APK, Kind::Setting, false),
     var(U2_TEST_APK, Kind::Setting, false),
+    var(DISPLAY, Kind::Setting, true),
     var(LANG, Kind::Setting, true),
     var(DEV_TOOLS, Kind::Setting, true),
     var(TG_BOT_TOKEN, Kind::Notify, true),
@@ -357,7 +373,7 @@ mod tests {
         let this = Path::new(file!()).file_name().unwrap();
         let mut found = Vec::new();
         for f in files {
-            let rel = f.strip_prefix(root()).unwrap().display().to_string();
+            let rel = f.strip_prefix(root()).unwrap().display().to_string().replace('\\', "/");
             // ictl-l10n is below this crate: it keeps the language's name itself, and LANG is that one
             if f.file_name() == Some(this) && rel.contains("ictl-protocol")
                 || rel.contains("/tests/")

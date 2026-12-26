@@ -101,7 +101,7 @@ impl Kept {
         self.springboard = None;
     }
 
-    /// Drops only the kept lockdown session (e.g. before iOS 17–18 legacy `ImageMounter` connects).
+    /// Drops only the kept lockdown session (e.g. before iOS 17–26 legacy `ImageMounter` connects).
     pub(crate) fn clear_lockdown(&mut self) {
         self.lockdown = None;
     }
@@ -1063,6 +1063,7 @@ mod tests {
 
     // ---- Real wire-protocol + paired-TLS tests (mock usbmuxd USB & Wi-Fi NetworkSession) ----
 
+    #[cfg(unix)]
     mod wire_tests {
         use super::*;
         use std::collections::VecDeque;
@@ -1119,6 +1120,8 @@ mod tests {
         }
 
         fn make_acceptor(presented: CertificateDer<'static>, signing_key: &KeyPair) -> TlsAcceptor {
+            // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml
+            #[allow(deprecated)]
             let provider = Arc::new(ring::default_provider());
             let key = provider
                 .key_provider

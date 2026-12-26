@@ -40,7 +40,7 @@ The core is device control: a long-running daemon owns the phone and keeps servi
 
 | | |
 |---|---|
-| Host | Linux, x86_64 or arm64: one-command install, Homebrew or a .deb (Debian 12+, Ubuntu 22.04+), with the system usbmuxd; or build from source with Rust 1.89+<br>macOS 11+, Apple Silicon or Intel (Intel packages from 0.2.14): one-command install or Homebrew, or build from source, see [macOS](../deploy/macos)<br>No Windows |
+| Host | Linux, x86_64 or arm64: one-command install, Homebrew or a .deb (Debian 12+, Ubuntu 22.04+), with the system usbmuxd; or build from source with Rust 1.89+<br>macOS 11+, Apple Silicon or Intel (Intel packages from 0.2.14): one-command install or Homebrew, or build from source, see [macOS](../deploy/macos)<br>Windows 11, x86_64: experimental, one-command install or build from source, see [Windows](../deploy/windows) |
 | Phone | iPhone or iPad, iOS 17 or later. **iOS 27 or later recommended** (native control); iOS 17–26 through WebDriverAgent |
 | Verified on | iPhone 18 Pro Max, iOS 27.2.1, native control / WDA / Wi-Fi (macOS Darwin 27.2.0 / Apple Silicon, 2026-12)<br>iPhone 15 Pro Max, iOS 27.2.1, native control (Linux)<br>iPhone 15 Pro Max, iOS 27.0.1, WDA (Linux, macOS)<br>iPhone 12 mini, iOS 26.4.1 (Linux)<br>iPad mini 5, iOS 26.6.1 / 26.7.3 (Linux) |
 | Account | None on iOS 27 and later (native control); on iOS 26 and earlier a free Apple ID, a dedicated one recommended |
@@ -62,7 +62,7 @@ The CLI, `doctor` output and MCP tool results follow your system locale (`zh*` f
 
 - One daemon controls one iPhone or iPad at a time (see [Several devices](./multi-device)); to drive several devices concurrently, create a [named instance](./instances) for each device. Don't run two copies of iphone-control, or other usbmuxd-based tools, against the same device.
 - Games, maps and video have no element tree; agents work from screenshots and coordinates there.
-- Native control (iOS 27 and later): rows off the screen aren't listed, so a long list has to be scrolled to them first; text is always pasted, and the daemon taps *Allow Paste* itself and puts the pasteboard back afterwards.
+- Native control (iOS 27 and later): rows off the screen aren't listed, so a long list has to be scrolled to them first; text is pasted (or typed as keys with `IPHONE_CONTROL_TYPE_KEYS`), and the daemon taps *Allow Paste* itself and puts the pasteboard back afterwards.
 - On iOS 26 and earlier everything goes through WebDriverAgent, with no HID fallback, and actions fail while it restarts.
 - With WDA: free Apple ID profiles last 7 days. Re-signing is automatic, but an expired Apple ID session needs `login`.
 - With WDA, Apple ID logins use a public third-party anisette server by default; set `ICTL_ANISETTE_URL` to use your own, see [Configuration](./configuration).

@@ -361,6 +361,8 @@ mod tests {
 
     fn slack_at(port: u16) -> NotifyConfig {
         // reqwest has no provider of its own (`rustls-no-provider`): the program installs one at startup, the test here
+        // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         NotifyConfig {
             slack_webhook: Some(format!("http://127.0.0.1:{port}/services/T000/B000/XXXX")),
@@ -381,6 +383,8 @@ mod tests {
 
     #[tokio::test]
     async fn bark_uses_the_given_group() {
+        // rustls 0.23.48+ deprecated ring::default_provider (no PQ support); intentionally kept per Cargo.toml.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (port, got) = serve_once("200 OK").await;
         let cfg = NotifyConfig {

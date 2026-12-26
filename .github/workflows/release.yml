@@ -1,6 +1,6 @@
 name: Release
 
-# 推送 v* tag 时：Linux（x86_64、aarch64）和 macOS（Apple Silicon、Intel）的压缩包、Linux 的 .deb 及 sha256 附在 GitHub Release 上，
+# 推送 v* tag 时：Linux（x86_64、aarch64）、macOS（Apple Silicon、Intel）的压缩包、Linux 的 .deb 及 sha256 附在 GitHub Release 上，
 # 发布说明取自 CHANGELOG.md 和 CHANGELOG.zh-CN.md；稳定版按发布者配置签名并可选更新 tap。
 on:
   push:
@@ -295,7 +295,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 packaging/release.py upload dist/*.manifest.json*
 
-  # The configured tap is updated only after every supported target was signed.
+  # The configured tap is updated only after its targets (Linux and macOS) were signed.
   homebrew:
     needs: [sign-linux, sign-macos]
     if: ${{ !contains(github.ref_name, '-') && vars.ICTL_UPDATE_TAP != '' }}

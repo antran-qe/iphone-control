@@ -219,6 +219,7 @@ jobs:
           path: android-artifacts
           if-no-files-found: ignore
 
+
   # 安装方式能用：deb 打得出、装得上；用临时签名发行包校验 install.sh；Homebrew formula 能生成
   packages:
     needs: [changes]

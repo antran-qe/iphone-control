@@ -54,18 +54,59 @@ pub struct Config {
     pub wifi_handoff: Duration,
     /// How long an idle HID session (screen media stream) stays open after the last touch (`IPHONE_CONTROL_HID_IDLE_SECS`)
     pub hid_idle: Duration,
+    /// Per-request reply timeout for iOS 27+ native `remoteAXService` calls (`IPHONE_CONTROL_AX_TIMEOUT_MS`)
+    pub ax_request_timeout: Duration,
     /// Native control: a tap by text whose target the last read had goes by that read once the target, asked alone,
     /// and the element on top at the tap point check out (`IPHONE_CONTROL_TAP_KNOWN`, off by default)
     pub tap_known: bool,
+    /// AI task guard: pause for human confirmation before tapping, long-pressing, or starting a swipe/drag on a
+    /// sensitive payment, deletion, or send button (`IPHONE_CONTROL_GUARD_SENSITIVE`, on by default)
+    pub guard_sensitive: bool,
+    /// Native control: the layout text is typed in as keys, read back and pasted if it doesn't show as typed
+    /// (`IPHONE_CONTROL_TYPE_KEYS`); None: all text is pasted
+    pub type_keys: Option<KeyLayout>,
     /// Whether this daemon finds and keeps alive the Wi-Fi phones itself (`ICTL_WIFI_DISCOVERY`)
     pub own_wifi_discovery: bool,
     pub notify: NotifyConfig,
     /// iOS 27 及以上怎么控制（`ICTL_IOS_BACKEND`）
     pub ios_backend: IosBackend,
+    /// Which display native control screenshots and touches (`IPHONE_CONTROL_DISPLAY`): unset or `auto`, the one in use
+    pub display: Option<String>,
     /// When set by [`Config::for_test`], maintenance leases live inside the test's temporary directory instead of
     /// touching the host's `HOME/.local/share/iphone-control/maintenance.lock`.
     #[cfg(test)]
     pub(crate) maintenance_dir: Option<PathBuf>,
+}
+
+/// The layout the phone reads a hardware keyboard by (`IPHONE_CONTROL_TYPE_KEYS`): which key gives a character
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLayout {
+    Us,
+    De,
+}
+
+impl KeyLayout {
+    pub(crate) fn parse(v: Option<&str>) -> Option<Self> {
+        let v = v.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())?;
+        match v.as_str() {
+            "us" => Some(Self::Us),
+            "de" => Some(Self::De),
+            _ => {
+                tracing::warn!(
+                    "{}={v} is not a layout this knows (us, de): all text is pasted",
+                    crate::protocol::env::TYPE_KEYS
+                );
+                None
+            }
+        }
+    }
+
+    pub(crate) fn keys(self) -> ictl_device::hid::Layout {
+        match self {
+            Self::Us => ictl_device::hid::us_to_usage,
+            Self::De => ictl_device::hid::german_to_usage,
+        }
+    }
 }
 
 /// iOS 27 及以上的手机怎么控制（`ICTL_IOS_BACKEND`）。iOS 26 及以下没有 HID，总是 WDA
@@ -123,6 +164,11 @@ pub(crate) fn switched_on(v: Option<&str>) -> bool {
 
 pub use ictl_notify::NotifyConfig;
 
+/// An on-by-default setting turned off explicitly by `0`, `false`, `no` or `off` (any case)
+pub(crate) fn switched_off(v: Option<&str>) -> bool {
+    v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+}
+
 /// 读环境变量，去掉首尾空白，空值当作没设（配置文件里常留着 `KEY=`）
 pub fn env(k: &str) -> Option<String> {
     crate::protocol::env::get(k)
@@ -143,6 +189,8 @@ fn passcode_name(udid: &str) -> String {
 
 const MIN_HID_IDLE_SECS: u64 = 10;
 const MAX_HID_IDLE_SECS: u64 = 3600;
+const MIN_AX_TIMEOUT_MS: u64 = 1_000;
+const MAX_AX_TIMEOUT_MS: u64 = 60_000;
 const MAX_RESIGN_MIN_DAYS: u64 = 3650;
 const MIN_RESIGN_CHECK_HOURS: u64 = 1;
 const MAX_RESIGN_CHECK_HOURS: u64 = 24 * 365;
@@ -179,6 +227,35 @@ pub(crate) fn parse_hid_idle_secs(v: Option<&str>) -> Duration {
                 crate::supervise::HID_IDLE.as_secs()
             );
             crate::supervise::HID_IDLE
+        }
+    }
+}
+
+/// Parses `IPHONE_CONTROL_AX_TIMEOUT_MS`: defaults to [`ictl_ax::session::REQUEST_TIMEOUT`] (4000 ms) when unset or
+/// invalid, and clamps to `1000..=60000` ms (logging a warning on invalid or out-of-range values).
+pub fn parse_ax_timeout_ms(v: Option<&str>) -> Duration {
+    let default = ictl_ax::session::REQUEST_TIMEOUT;
+    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default;
+    };
+    match raw.parse::<u64>() {
+        Ok(n) => {
+            let clamped = n.clamp(MIN_AX_TIMEOUT_MS, MAX_AX_TIMEOUT_MS);
+            if clamped != n {
+                tracing::warn!(
+                    "{}={raw} out of range ({MIN_AX_TIMEOUT_MS}..={MAX_AX_TIMEOUT_MS}), clamped to {clamped}ms",
+                    crate::protocol::env::AX_TIMEOUT_MS
+                );
+            }
+            Duration::from_millis(clamped)
+        }
+        Err(_) => {
+            tracing::warn!(
+                "{}={raw} is not a valid integer, using default {}ms",
+                crate::protocol::env::AX_TIMEOUT_MS,
+                default.as_millis()
+            );
+            default
         }
     }
 }
@@ -232,7 +309,10 @@ impl Config {
                 MAX_WIFI_HANDOFF_SECS,
             ),
             hid_idle: parse_hid_idle_secs(env(crate::protocol::env::HID_IDLE_SECS).as_deref()),
+            ax_request_timeout: parse_ax_timeout_ms(env(crate::protocol::env::AX_TIMEOUT_MS).as_deref()),
             tap_known: switched_on(env(crate::protocol::env::TAP_KNOWN).as_deref()),
+            guard_sensitive: !switched_off(env(crate::protocol::env::GUARD_SENSITIVE).as_deref()),
+            type_keys: KeyLayout::parse(env(crate::protocol::env::TYPE_KEYS).as_deref()),
             // the daemon's own tests never browse the network nor hold a phone's heartbeat
             own_wifi_discovery: !cfg!(test) && own_wifi_discovery(env(crate::protocol::env::WIFI_DISCOVERY).as_deref()),
             offline_alert: scaled_duration(
@@ -243,6 +323,7 @@ impl Config {
             ),
             notify: NotifyConfig::from_env(env),
             ios_backend: IosBackend::parse(env(crate::protocol::env::IOS_BACKEND).as_deref()),
+            display: env(crate::protocol::env::DISPLAY),
             #[cfg(test)]
             maintenance_dir: None,
         }
@@ -272,11 +353,15 @@ impl Config {
             session_check: Duration::from_secs(24 * 3600),
             wifi_handoff: Duration::from_secs(30),
             hid_idle: crate::supervise::HID_IDLE,
+            ax_request_timeout: ictl_ax::session::REQUEST_TIMEOUT,
             tap_known: false,
+            guard_sensitive: true,
+            type_keys: None,
             own_wifi_discovery: false,
             offline_alert: Duration::from_secs(10 * 60),
             notify: NotifyConfig::default(),
             ios_backend: IosBackend::Auto,
+            display: None,
             maintenance_dir: Some(data_dir.join("maintenance")),
         }
     }
@@ -422,7 +507,7 @@ impl Config {
     pub fn ddi_cache(&self) -> PathBuf {
         self.data_dir.join("ddi")
     }
-    /// The cache of the image a phone takes: `ddi/personalized/` for the classic personalized image (iOS 17–18),
+    /// The cache of the image a phone takes: `ddi/personalized/` for the classic personalized image (iOS 17–26),
     /// `ddi/` for the cryptex one
     pub fn ddi_cache_for(&self, legacy: bool) -> PathBuf {
         if legacy { self.ddi_cache().join("personalized") } else { self.ddi_cache() }
@@ -437,10 +522,9 @@ impl Config {
     }
     /// 建好 [`Self::passcodes_dir`]，只有自己能进；新建的目录在上一级目录里也落盘（[`ictl_fs`]）
     pub fn ensure_passcodes_dir(&self) -> std::io::Result<PathBuf> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = self.passcodes_dir();
         ictl_fs::create_dir_all_from(&self.root, &dir)?;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        ictl_fs::restrict_dir(&dir)?;
         Ok(dir)
     }
     /// Canonical uppercase passcode file path for `udid`.
@@ -634,8 +718,9 @@ impl Config {
         }
         // an older version may have left it readable by others: private before it becomes this device's passcode
         {
-            use std::os::unix::fs::PermissionsExt;
-            let f = std::fs::File::open(dir.join(&mine))?;
+            use ictl_fs::unixfs::PermissionsExt;
+            // Windows syncs only a file open for writing
+            let f = std::fs::OpenOptions::new().read(true).write(cfg!(windows)).open(dir.join(&mine))?;
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.sync_all()?;
         }
@@ -678,7 +763,6 @@ impl Config {
 
     /// 建好数据目录并收紧权限：账号私钥、锁屏密码都在里面（配对记录归系统的 usbmuxd 管）
     pub fn prepare_dirs(&self) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         // first, before any plain create_dir_all: the data directory and every directory above it made now, then
         // secrets/ and logs/, each kept in its parent. Auto-unlock writes durably inside secrets/ (passcodes,
         // disabled records); a directory above them made by a plain call could be lost with a power cut,
@@ -694,7 +778,7 @@ impl Config {
         let private =
             [self.data_dir.clone(), self.data_dir.join("secrets"), self.root.clone(), self.root.join("secrets")];
         for d in private.iter().chain([&self.account_dir()]) {
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
+            ictl_fs::restrict_dir(d)?;
         }
         Ok(())
     }
@@ -702,11 +786,10 @@ impl Config {
 
 /// True when `a` and `b` refer to the exact same directory entry inode (`(dev, ino)`).
 fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) else {
+    let (Ok(a), Ok(b)) = (ictl_fs::unixfs::file_id(a), ictl_fs::unixfs::file_id(b)) else {
         return false;
     };
-    ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    a == b
 }
 
 #[cfg(test)]
@@ -770,6 +853,17 @@ mod tests {
     }
 
     #[test]
+    fn a_key_layout_is_us_or_de() {
+        assert_eq!(KeyLayout::parse(Some(" DE ")), Some(KeyLayout::De));
+        assert_eq!(KeyLayout::parse(Some("us")), Some(KeyLayout::Us));
+        for none in [None, Some(""), Some("fr"), Some("1")] {
+            assert_eq!(KeyLayout::parse(none), None, "{none:?}");
+        }
+        assert_eq!((KeyLayout::De.keys())('z'), Some((0x1C, None)));
+        assert_eq!((KeyLayout::Us.keys())('z'), Some((0x1D, None)));
+    }
+
+    #[test]
     fn hid_idle_secs_defaults_and_clamps() {
         assert_eq!(parse_hid_idle_secs(None), crate::supervise::HID_IDLE);
         assert_eq!(parse_hid_idle_secs(Some("")), crate::supervise::HID_IDLE);
@@ -779,6 +873,19 @@ mod tests {
         assert_eq!(parse_hid_idle_secs(Some("0")), Duration::from_secs(MIN_HID_IDLE_SECS));
         assert_eq!(parse_hid_idle_secs(Some("5")), Duration::from_secs(MIN_HID_IDLE_SECS));
         assert_eq!(parse_hid_idle_secs(Some("99999")), Duration::from_secs(MAX_HID_IDLE_SECS));
+    }
+
+    #[test]
+    fn ax_timeout_ms_defaults_and_clamps() {
+        let default = ictl_ax::session::REQUEST_TIMEOUT;
+        assert_eq!(default, Duration::from_secs(4));
+        assert_eq!(parse_ax_timeout_ms(None), default);
+        assert_eq!(parse_ax_timeout_ms(Some("")), default);
+        assert_eq!(parse_ax_timeout_ms(Some("not-a-number")), default);
+        assert_eq!(parse_ax_timeout_ms(Some(" 8500 ")), Duration::from_millis(8500));
+        assert_eq!(parse_ax_timeout_ms(Some("0")), Duration::from_millis(MIN_AX_TIMEOUT_MS));
+        assert_eq!(parse_ax_timeout_ms(Some("500")), Duration::from_millis(MIN_AX_TIMEOUT_MS));
+        assert_eq!(parse_ax_timeout_ms(Some("120000")), Duration::from_millis(MAX_AX_TIMEOUT_MS));
     }
 
     #[test]
@@ -808,7 +915,7 @@ mod tests {
     /// saved is given to a device only if it has none, and never written over one set meanwhile
     #[test]
     fn passcodes_are_written_whole_and_an_old_one_never_replaces_a_new_one() {
-        use std::os::unix::fs::PermissionsExt;
+        use ictl_fs::unixfs::PermissionsExt;
         let _tmp = tempfile::tempdir().unwrap();
         let dir = _tmp.path().to_path_buf();
         let cfg = Config::for_test(&dir);
@@ -914,7 +1021,7 @@ mod tests {
         cfg.ensure_passcodes_dir().unwrap();
         std::fs::write(cfg.legacy_passcode_file(), "1111").unwrap();
         {
-            use std::os::unix::fs::PermissionsExt;
+            use ictl_fs::unixfs::PermissionsExt;
             std::fs::set_permissions(cfg.legacy_passcode_file(), std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(cfg.adopt_legacy_passcode("A").unwrap());
             let mode = std::fs::metadata(cfg.passcode_file_for("A")).unwrap().permissions().mode() & 0o777;

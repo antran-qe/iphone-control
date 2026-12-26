@@ -103,8 +103,11 @@ enum Command {
         #[command(subcommand)]
         action: instance_cmd::InstanceAction,
     },
-    #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法", "Layer-by-layer health check with a fix for each failure"))]
-    Doctor,
+    #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法（默认隐去设备 ID、网络地址等隐私信息；加 --raw 显示原文）", "Layer-by-layer health check with a fix for each failure (redacts device IDs and network addresses by default; pass --raw for full output)"))]
+    Doctor {
+        #[arg(long, help = ictl_l10n::tr!("显示未脱敏的完整设备 ID、网络地址与路径", "Show unredacted device IDs, network addresses and paths"))]
+        raw: bool,
+    },
     #[command(about = ictl_l10n::tr!("设置引导：语言、代理、后台服务、配对、开发者模式、Apple ID、安装 WDA、自动解锁、通知、注册 MCP（可重复运行，做过的步骤跳过）", "Guided setup: language, proxy, background service, pairing, Developer Mode, Apple ID, WDA, auto-unlock, notifications, MCP registration (safe to re-run; done steps are skipped)"))]
     Setup {
         #[arg(help = ictl_l10n::tr!("重新设置：全部重走，或只改其中一项", "Set up again: all of it, or one part"))]
@@ -241,6 +244,12 @@ enum ServiceAction {
         #[command(subcommand)]
         action: ViewerServiceAction,
     },
+    /// What the service's scheduled task runs: the daemon or the viewer, started again when it fails
+    #[cfg(windows)]
+    #[command(hide = true)]
+    Run {
+        what: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -296,7 +305,8 @@ enum TokenAction {
 
 #[derive(Subcommand)]
 enum ViewerServiceAction {
-    #[command(about = ictl_l10n::tr!("装成登录后自动启动的服务并启动；会记下当前终端的 PATH（找 claude、codex 用），PATH 变了再装一次", "Set up the service that starts at login and start it; it keeps this shell's PATH (to find claude and codex), so install again if that changes"))]
+    #[cfg_attr(unix, command(about = ictl_l10n::tr!("装成登录后自动启动的服务并启动；会记下当前终端的 PATH（找 claude、codex 用），PATH 变了再装一次", "Set up the service that starts at login and start it; it keeps this shell's PATH (to find claude and codex), so install again if that changes")))]
+    #[cfg_attr(windows, command(about = ictl_l10n::tr!("装成登录后自动启动的服务并启动；用你的用户 PATH 找 claude、codex", "Set up the service that starts at login and start it; it finds claude and codex on your user's PATH")))]
     Install,
     Uninstall,
     Start,
@@ -335,7 +345,9 @@ fn main() -> anyhow::Result<()> {
     // 命名实例再叠上它自己的登记（instances/<名字>.env）。只连本机的 MCP 服务（`mcp --local`，控制台给它的 agent 起的
     // `mcp --task-token-file`）不读连别处用的地址和实例名：读了会连到别处，或者和这个参数冲突、服务起不来
     let named = envfile::load_into_process(&invocation(std::env::args_os().skip(1)))?;
-    // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic
+    // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic；
+    // rustls 0.23.48 起因不支持后量子算法废弃了 ring::default_provider，这里有意沿用 ring（见 Cargo.toml）
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
     // Parse CLI and restore SIGPIPE before spawning any Tokio worker threads (also matches restore_sigpipe's SAFETY).
@@ -403,7 +415,8 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon
             _ => inv.data_dir = Some(v.into()),
         }
     }
-    inv.service = command.as_ref().is_some_and(|c| c == "daemon" || c == "viewer");
+    inv.supervisor = command.as_ref().is_some_and(|c| c == "service") && args.next().is_some_and(|a| a == "run");
+    inv.service = inv.supervisor || command.as_ref().is_some_and(|c| c == "daemon" || c == "viewer");
     if command.is_none_or(|c| c != "mcp") {
         return inv;
     }
@@ -427,6 +440,11 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon
 /// `Command::Instance` is intentionally excluded because `instance add/remove` must lock `registry.lock` BEFORE
 /// `maintenance::shared()` (matching `ictl_update::fleet`'s `registry.lock -> maintenance::exclusive()` order).
 fn takes_startup_maintenance_lock(command: Option<&Command>) -> bool {
+    // a service's supervisor only starts the program, which takes its own
+    #[cfg(windows)]
+    if matches!(command, Some(Command::Service { action: ServiceAction::Run { .. } })) {
+        return false;
+    }
     !matches!(
         command,
         Some(
@@ -512,7 +530,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
         command,
         Some(
             Command::Status { .. }
-                | Command::Doctor
+                | Command::Doctor { .. }
                 | Command::Devices
                 | Command::Wifi { .. }
                 | Command::McpConfig
@@ -533,6 +551,8 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
 /// child's pipe whose other end closed would end the process instead of returning an error it handles
 fn restore_sigpipe() {
     // SAFETY: setting a signal's disposition back to its default, before any other thread exists that writes
+    // no SIGPIPE on Windows: a closed pipe is a write error there
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
@@ -634,7 +654,36 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             instance_cmd::run(&cli.socket, named.as_deref(), instance_cmd::InstanceAction::List).await
         }
         Command::Instance { action } => instance_cmd::run(&cli.socket, named.as_deref(), action).await,
-        Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
+        Command::Doctor { raw: true } => print_text(&cli.socket, Request::Doctor).await,
+        Command::Doctor { raw: false } => match client::ask(&cli.socket, Request::Doctor).await {
+            Ok(ictl_daemon::protocol::Response::Text { text, .. }) => {
+                let (redacted, changed) = ictl_daemon::doctor::redact_report(&text);
+                println!("{redacted}");
+                if changed {
+                    println!(
+                        "{}",
+                        ictl_l10n::tr!(
+                            "ℹ️ 已隐去设备 ID、网络地址等隐私信息（查看完整信息请加 --raw）",
+                            "ℹ️ Redacted device IDs and network addresses (pass --raw for full output)"
+                        )
+                    );
+                }
+                Ok(())
+            }
+            Ok(ictl_daemon::protocol::Response::Error { message, .. }) => {
+                let (redacted, _) = ictl_daemon::doctor::redact_report(&message);
+                bail!("{redacted}");
+            }
+            Ok(ictl_daemon::protocol::Response::Image { caption, .. }) => {
+                let (redacted, _) = ictl_daemon::doctor::redact_report(&caption);
+                println!("{redacted}");
+                Ok(())
+            }
+            Err(e) => {
+                let (redacted, _) = ictl_daemon::doctor::redact_report(&format!("{e:#}"));
+                bail!("{redacted}");
+            }
+        },
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
         Command::Setup { .. } if named.is_some() => match cli_platform() {
@@ -645,6 +694,8 @@ async fn run(mut cli: Cli, named: Option<String>) -> anyhow::Result<()> {
             }
         },
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
+        #[cfg(windows)]
+        Command::Service { action: ServiceAction::Run { what } } => service::run_task(named.as_deref(), &what),
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;
             service_cmd(&cli.socket, &cli.data_dir, action).await
@@ -949,7 +1000,7 @@ mod tests {
     #[test]
     fn doctor_is_not_refused_on_android() {
         use super::{Command, ios_only_name};
-        assert_eq!(ios_only_name(Some(&Command::Doctor)), None);
+        assert_eq!(ios_only_name(Some(&Command::Doctor { raw: false })), None);
         assert_eq!(ios_only_name(Some(&Command::Sign)), Some("sign"));
         assert_eq!(ios_only_name(None), None);
     }
@@ -1088,6 +1139,7 @@ mod tests {
 
     /// `mcp`'s own `--local` or token file, in either form, after any root options; not a prompt that reads the
     /// same, and an argument that isn't UTF-8 doesn't stop it
+    #[cfg(unix)]
     #[test]
     fn local_mcp_is_found_only_for_mcp() {
         use std::ffi::OsString;
@@ -1119,6 +1171,9 @@ mod tests {
         assert_eq!(inv(&["--instance=phone", "devices"]).instance.as_deref(), Some("phone"));
         assert!(inv(&["daemon"]).service && inv(&["--data-dir", "/d", "viewer"]).service, "a service's role");
         assert!(!inv(&["status"]).service && !inv(&["mcp"]).service);
+        let run = inv(&["--instance", "ipad", "service", "run", "daemon"]);
+        assert!(run.service && run.supervisor && run.instance.as_deref() == Some("ipad"));
+        assert!(!inv(&["service", "install"]).supervisor && !inv(&["service", "status"]).service);
         let after = inv(&["task", "run", "--instance", "x"]);
         assert!(after.instance.is_none() && after.socket.is_none());
         use clap::Parser;
@@ -1167,22 +1222,23 @@ mod tests {
         if std::env::var_os("ICTL_TEST_CLI_ENV_CASE").is_none() {
             let tmp = tempfile::tempdir().unwrap();
             let home = tmp.path().to_str().unwrap();
+            const HOME: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 
             // 1) Default instance: explicit --data-dir can vary freely within one process (no OnceLock)
             run_isolated_cli_env_case(
                 "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                &[("HOME", home)],
+                &[(HOME, home)],
             );
             // 2) Named instance without anchor: lease dir resolves to shared host root (<root>/devices)
             run_isolated_cli_env_case(
                 "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
+                &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad")],
             );
             // 3) Named instance with host anchor: lease dir follows anchored root
             if !ictl_daemon::protocol::running_as_root() {
                 run_isolated_cli_env_case(
                     "tests::client_devices_dir_follows_explicit_data_dir_and_named_instance",
-                    &[("HOME", home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
+                    &[(HOME, home), (ictl_daemon::protocol::env::INSTANCE, "ipad"), ("ICTL_TEST_WRITE_ANCHOR", "1")],
                 );
             }
             return;
