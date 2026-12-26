@@ -23,7 +23,7 @@ openssl genpkey -algorithm ED25519 -out signing-key.pem
 openssl pkey -in signing-key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'
 ```
 
-The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.1`. The workflow checks the uploaded archives against the build output before signing the manifest bytes for each target: `linux-x86_64`, `linux-aarch64`, `macos-arm64` (Apple Silicon), `macos-x86_64` (Intel) and `windows-x86_64`. Linux, macOS and Windows have independent signing jobs. During a partial release, a platform can have an archive before its signed manifest appears.
+The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.1`. The workflow checks the uploaded archives against the build output before signing the manifest bytes for each target: `linux-x86_64`, `linux-aarch64`, `macos-arm64` (Apple Silicon) and `macos-x86_64` (Intel). Linux and macOS have independent signing jobs. This fork builds no Windows release (D34). During a partial release, a platform can have an archive before its signed manifest appears.
 
 ## The macOS build on the maintainer's Mac
 
@@ -52,15 +52,13 @@ For key rotation, publish a normally signed release with both the current and ne
 
 ## Bootstrap and migration
 
-Use the standalone `install.sh` **release asset** with Python 3 and OpenSSL 3 on PATH. It embeds the release publisher and its public keys. For a fork, select the fork's Releases page and check that its signing job published an installer and the target's manifest and signature. For example, after upstream publishes its first signed release, the install command is
+Use the standalone `install.sh` **release asset** with Python 3 and OpenSSL 3 on PATH. It embeds the release publisher and its public keys. For a fork, select the fork's Releases page and check that its signing job published an installer and the target's manifest and signature. For this fork, the install command is
 
 ```sh
-curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+curl -fsSLo iphone-control-install.sh https://github.com/antran-qe/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
 ```
 
 A custom prefix and an explicit version can be supplied using `sh iphone-control-install.sh --prefix "$HOME/tools" --version v0.2.1`. A version-selected installation records a pin. `--no-service` is available for a manually started daemon. The source-tree script carries no publisher keys.
-
-Windows has its own `install.ps1` release asset, which the Windows signing job generates with the version and the SHA-256 of the archive it has just signed: Windows can't check an Ed25519 signature itself. It installs its own version, also over an older one that has no service; an install with the service is updated through `iphone-control update`.
 
 The installer stores its receipt under `$XDG_CONFIG_HOME/iphone-control/install-receipt.json`, defaulting to `~/.config/iphone-control/install-receipt.json`. It checks the canonical executable path and binary digest before uninstall or delegation to the local updater. Re-running the signed installer on an existing receipted service delegates a normal upgrade to `iphone-control update apply`.
 
