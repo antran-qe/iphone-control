@@ -248,7 +248,7 @@ The changelog is the release notes, so write for someone deciding whether to upg
 
 ## Documentation site
 
-The user guide at [derrors.github.io/iphone-control](https://derrors.github.io/iphone-control/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests that change `website/` or `Cargo.toml` (dead links fail the build) and deploys it from `main` on changes to `website/` or `Cargo.toml` (which sets the displayed version). Changes elsewhere, including `docs/`, don't trigger it.
+The user guide at [derrors.github.io/iphone-control](https://derrors.github.io/iphone-control/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests that change `website/` or `Cargo.toml` (dead links fail the build) and deploys it from `main` on changes to `website/` or `Cargo.toml` (which sets the displayed version). Changes elsewhere, including `docs/`, don't trigger it. This fork publishes no site: the deploy runs only when the repository variable `ICTL_PAGES_DEPLOY` is `true`, so on `main` only the build runs.
 
 ## Releasing (maintainers)
 
