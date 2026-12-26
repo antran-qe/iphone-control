@@ -170,6 +170,9 @@ done
 cat "$ARTIFACT_DIR/status.txt" || true
 if [ "$ready" != 1 ]; then
   tail -n 40 "$ARTIFACT_DIR/daemon.log" >&2 || true
+  # the daemon names the emulator by its AVD name: show where this image keeps it
+  echo "AVD name properties:" >&2
+  adb shell getprop | grep -i 'avd_name' >&2 || echo "  (none)" >&2
   die "the daemon was not ready after ${READY_SECS} s"
 fi
 echo "ready after $((SECONDS - start)) s"

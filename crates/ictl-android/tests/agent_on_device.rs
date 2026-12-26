@@ -73,7 +73,8 @@ async fn ops_on_emulator() {
     let adb = Adb::default();
     let child = start_agent(&adb, &serial).await;
     let mut s = AndroidSurface::connect(adb.clone(), serial.clone().into()).await.unwrap();
-    assert!(s.device_props().contains_key("ro.boot.qemu.avd_name"));
+    let id = ictl_android::identity::device_id(s.device_props(), &serial);
+    assert!(matches!(id, Ok(ictl_android::identity::DeviceId::Emulator(_))), "{id:?}");
     assert_eq!(s.geometry().rotation, 0, "the emulator is upright");
 
     // Settings from its home page, not the page it was left on. Its search is another package's
