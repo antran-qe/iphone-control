@@ -23,7 +23,7 @@ openssl genpkey -algorithm ED25519 -out signing-key.pem
 openssl pkey -in signing-key.pem -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'
 ```
 
-The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.1`. The workflow checks the uploaded archives against the build output before signing the manifest bytes for each target: `linux-x86_64`, `linux-aarch64`, `macos-arm64` (Apple Silicon) and `macos-x86_64` (Intel). Linux and macOS have independent signing jobs. This fork builds no Windows release (D34). During a partial release, a platform can have an archive before its signed manifest appears.
+The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.1`. The workflow checks the uploaded archives against the build output before signing the manifest bytes for each target: `linux-x86_64`, `linux-aarch64` and `macos-arm64` (Apple Silicon). Linux and macOS have independent signing jobs. This fork builds no Windows release (D34) and no Intel Mac release. During a partial release, a platform can have an archive before its signed manifest appears.
 
 ## The macOS build on the maintainer's Mac
 
@@ -32,7 +32,7 @@ GitHub gives this fork no hosted macOS runner (the jobs stay queued), so the rel
 One-time setup:
 
 1. Create a separate standard macOS user for the runner, so a job can't reach your own files, keychain or the iphone-control service.
-2. As an administrator, install the Xcode Command Line Tools (`xcode-select --install`) and Rosetta (`softwareupdate --install-rosetta --agree-to-license`): the job runs the Intel build under Rosetta and can't use sudo.
+2. As an administrator, install the Xcode Command Line Tools (`xcode-select --install`): the job can't use sudo.
 3. As the runner user, install rustup (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none`).
 4. As the runner user, follow *Settings → Actions → Runners → New self-hosted runner* (macOS, ARM64) to download and configure the runner. Keep the default labels and don't install it as a service.
 5. In *Settings → Actions → General*, require approval for workflows from all outside contributors.

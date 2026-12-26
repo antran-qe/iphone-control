@@ -118,7 +118,7 @@ class InstallerTest(unittest.TestCase):
         never, always = (lambda: False), (lambda: True)
         self.assertEqual(installer.release_target("darwin", "arm64", never), "macos-arm64")
         self.assertEqual(installer.release_target("darwin", "x86_64", always), "macos-arm64", "Python under Rosetta")
-        self.assertEqual(installer.release_target("darwin", "x86_64", never), "macos-x86_64", "an Intel Mac")
+        self.assertIsNone(installer.release_target("darwin", "x86_64", never), "an Intel Mac: no fork build")
         self.assertEqual(installer.release_target("linux", "x86_64", always), "linux-x86_64")
         self.assertEqual(installer.release_target("linux", "aarch64", never), "linux-aarch64")
         self.assertIsNone(installer.release_target("linux", "armv7l", never))

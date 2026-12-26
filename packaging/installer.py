@@ -216,10 +216,10 @@ def run(*args):
 
 def release_target(system, machine, arm64_capable):
     """The release archive for this machine, or None. A Mac that can run arm64 code gets the Apple Silicon build
-    even when this Python runs under Rosetta (it then reports x86_64)."""
+    even when this Python runs under Rosetta (it then reports x86_64); this fork publishes no Intel Mac build."""
     machine = machine.lower()
     if system == "darwin":
-        return "macos-arm64" if machine == "arm64" or arm64_capable() else "macos-x86_64"
+        return "macos-arm64" if machine == "arm64" or arm64_capable() else None
     if system == "linux" and machine in ("x86_64", "aarch64"):
         return "linux-" + machine
     return None

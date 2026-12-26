@@ -80,7 +80,7 @@ A background daemon owns the phone. AI clients on the same machine connect over 
 
 ## Quick Start
 
-You need an iPhone or iPad on iOS 17 or later, or an Android phone or emulator ([Android](#android)), and a cable that carries **data**. You also need a Mac (macOS 11+) or a Linux machine (x86_64 or arm64). On iOS 26 and earlier you also need a free Apple ID; use one made just for this.
+You need an iPhone or iPad on iOS 17 or later, or an Android phone or emulator ([Android](#android)), and a cable that carries **data**. You also need a Mac with Apple silicon (macOS 11+) or a Linux machine (x86_64 or arm64). On iOS 26 and earlier you also need a free Apple ID; use one made just for this.
 
 **1. Install**
 
@@ -96,7 +96,7 @@ curl -fsSLo iphone-control-install.sh https://github.com/antran-qe/iphone-contro
 - It also puts the Android agent's two official APK files (unmodified) in `~/.local/share/iphone-control/android-agent/`.
 - Upgrade with `iphone-control update`, which installs this fork's signed releases. Uninstall with `sh iphone-control-install.sh --uninstall`; your data is kept.
 - Linux needs the system `usbmuxd` for iPhones (`sudo apt install usbmuxd`), and `adb` for Android (`sudo apt install adb`).
-- Intel Mac builds are cross-compiled and have been tested under Rosetta only.
+- There is no Intel Mac build.
 - Already have upstream's iphone-control installed (Homebrew or its `install.sh`)? Uninstall it first: both use the same command name and background service.
 
 </details>
