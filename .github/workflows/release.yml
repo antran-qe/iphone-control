@@ -151,7 +151,11 @@ jobs:
           - target: x86_64-apple-darwin
             arch: x86_64
     # 最低系统 macOS 11 由 .cargo/config.toml 定，下面 Check 核对
-    runs-on: macos-latest
+    # The fork gets no GitHub-hosted macOS runner: the repository variable ICTL_MACOS_RUNNER (JSON labels, e.g.
+    # ["self-hosted","macOS","ARM64"]) sends this job to the maintainer's own Mac; unset, it waits for macos-latest.
+    # Only this job runs there (tag pushes, which only the maintainer can make); it builds and never sees the signing key.
+    # See docs/dev/release-updates.md.
+    runs-on: ${{ fromJSON(vars.ICTL_MACOS_RUNNER || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -327,12 +331,3 @@ jobs:
           git diff --cached --quiet || { git commit -m "iphone-control ${GITHUB_REF_NAME#v}" && git push; }
         env:
           DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-
-  # Publish server.json to the official MCP Registry via GitHub OIDC once stable signing succeeds.
-  mcp-registry:
-    needs: [sign-linux, sign-macos]
-    if: ${{ !contains(github.ref_name, '-') }}
-    permissions:
-      id-token: write
-      contents: read
-    uses: ./.github/workflows/publish-mcp.yml

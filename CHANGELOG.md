@@ -6,10 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
 ### New
 
-- When an AI task waits for your confirmation and nobody answers for a while, a Bark / Telegram / Slack notification tells you which task is waiting and what it wants to do, without the details; nothing is sent while you have paused or taken over the task (#400).
-- `iphone_type_text` takes `secret: true` for passwords and verification codes: the phone gets the real text, while the task's log and the control page, view-only tokens included, show only `••••••` (#400).
 - iOS 27+: `IPHONE_CONTROL_TAP_KNOWN=1` (off by default) lets `iphone_tap_element` tap a target the last screen read had without reading the screen again, once the target asked alone and the element on top at the tap point check out: about 0.1 s a tap instead of 0.35 s. The result says when a tap went this way.
 - iOS 27+: with `IPHONE_CONTROL_TAP_KNOWN=1`, taps on UIKit's own list rows and buttons (Settings rows, back buttons) also skip the screen read. The phone answers with an element the read doesn't list there; it is asked alone and counts when it is a plain piece of the target.
 - Android instances: `iphone-control instance add <name> --platform android` gives an Android phone or emulator a daemon of its own, next to the iPhone ones (`instance list`, `remove`, `check` and `update` see both), and `setup` asks which platform you control and walks through an Android phone's steps.
@@ -24,10 +24,11 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - Android alerts, over Telegram, Bark or Slack, naming the phone by its model (an emulator by its AVD name) and never its serial: the device under test offline for `OFFLINE_ALERT_MIN` minutes (even if the daemon controls another device meanwhile, and the alert says which one) and back again; no Android device since the daemon started; auto-unlock turned off (unlock by hand, check the PIN with `passcode set`, then `unlock-reset`); adb waiting to be trusted (tap Allow, and turn on "Disable adb authorization timeout"); the UiAutomator2 agent not getting ready after 3 starts in a row, and back again; the daemon restarted after an unclean exit (at most one alert per 30 minutes); and an AI task waiting for your confirmation (title and action only). Without a channel they are only logged. `setup` has the Notify step on Android again. The home directory in an alert is shown as `~`, so a path in an error never carries your user name.
 - `iphone-control notify-test [event]` on an Android instance sends the Android alerts (`offline`, `online`, `unlock`, `trust`, `agent`, `agent-back`, `daemon`, `task-waiting`), each titled `[test]`, and `iphone-control status` shows whether notifications are configured there too.
 - Android over Wi-Fi: `iphone-control wifi on` (with the cable in) turns on `adb tcpip` on a real phone, connects to it and remembers the address, then you can unplug and the AI task or session carries on; `wifi off` closes port 5555 again and `wifi list` shows each phone. Each phone can have an instance of its own without a USB port each. After unplugging, actions are never sent twice and a read cut by the unplug is tried once more; a phone that rebooted or changed network is turned back on by itself when you plug it in once, and the offline alert says to do that. `adb tcpip` opens port 5555 on the LAN unencrypted, and `wifi on` says so; see [Android over Wi-Fi](docs/android-wifi.md).
-- Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (#433).
+- Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (upstream PR 433).
 
 ### Upgrade notes
 
+- This is the first release of the fork [antran-qe/iphone-control](https://github.com/antran-qe/iphone-control): everything in upstream 0.5.5, plus Android. `iphone-control update` installs only this fork's signed releases. If upstream's iphone-control is installed (Homebrew or its `install.sh`), uninstall it first: both use the same service name. The fork ships for macOS and Linux only, not Windows.
 - Android: the daemon now ignores a network connection that `iphone-control wifi on` didn't make, such as one from a manual `adb connect <ip>:5555`, until you run `iphone-control wifi on` once with the cable in; `iphone-control devices` says which address it ignored. Connections paired with Wireless debugging, and connections to this computer itself (`127.0.0.1`, `[::1]`, `localhost`: Windows Subsystem for Android, Genymotion, redroid), are used as before.
 
 ## [0.5.5] - 2026-12-24
@@ -764,7 +765,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.5.5...HEAD
+[Unreleased]: https://github.com/antran-qe/iphone-control/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/antran-qe/iphone-control/releases/tag/v0.6.0
 [0.5.5]: https://github.com/Derrors/iphone-control/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/Derrors/iphone-control/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/Derrors/iphone-control/compare/v0.5.2...v0.5.3
