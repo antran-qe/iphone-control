@@ -23,6 +23,10 @@ Object.assign(EN, {
 });
 Object.assign(EN, { '设备画面':'Device view' });
 Object.assign(EN, {
+  '手机屏幕熄了（手机锁着），这时它不发画面。': 'The phone’s screen is off (it’s locked), so it sends no picture.',
+  '唤醒屏幕': 'Wake the screen', '屏幕熄了 · 手机锁着': 'Screen off · phone locked'
+});
+Object.assign(EN, {
   '让 AI 操作你的 Android 设备': 'Let AI operate your Android device',
   '用 USB 连上手机并打开 USB 调试，或者启动模拟器。': 'Connect the phone over USB with USB debugging on, or start an emulator.',
   '允许 USB 调试': 'Allow USB debugging',

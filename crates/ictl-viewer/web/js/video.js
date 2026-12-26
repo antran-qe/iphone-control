@@ -1,4 +1,6 @@
 let firstFrameTimer = 0;
+// what the first-frame timer does when it runs out, for the connection it was set for (set again after a dark screen)
+let firstFrameCheck = null;
 function feedError() {
   if (S.stream === 'error') return;
   if (V.noDevice && V.devRetries > 0 && !V.devTimer) V.noDevice = false;
@@ -57,7 +59,7 @@ function connect() {
   feedId = newFeedId();
   S.stream = 'connecting'; frameWidth = frameHeight = 0;
   applyZoom();
-  stageMsg.textContent = tr('正在连接画面…'); delete stageMsg.dataset.note; stageMsg.hidden = false;
+  stageMsg.textContent = tr('正在连接画面…'); delete stageMsg.dataset.note; delete stageMsg.dataset.screenOff; stageMsg.hidden = false;
   const next = live.cloneNode(false); next.removeAttribute('src'); next.hidden = false; next.style.visibility = 'hidden';
   live.replaceWith(next); live.removeAttribute('src'); live = next;
   if (S.handoff) {
@@ -75,12 +77,36 @@ function connect() {
     next.onerror = () => { if (epoch === feedEpoch) feedError(); };
     next.src = '/stream?' + q;
   }
-  firstFrameTimer = setTimeout(() => {
+  firstFrameCheck = () => {
     if (epoch !== feedEpoch) return;
     if (V.on && !V.got) { giveUpVideo(dev, false); connect(); }
     else feedError();
-  }, 9000);
+  };
+  firstFrameTimer = setTimeout(firstFrameCheck, 9000);
   renderFeed(); renderChips();
+}
+/* 手机的屏幕熄了：锁着的手机亮屏几秒后就熄屏，这时它不发画面，也不理关键帧请求（守护进程发 `screen: off`）。
+ * 不再等第一帧、不重试（不然一直「画面断开」），留着最后一帧，说一声，给个唤醒按钮；画面回来（`on`，或来了一帧）就收起 */
+function screenSays(off) {
+  if (off === !!V.screenOff) return;
+  V.screenOff = off;
+  if (off) {
+    clearTimeout(firstFrameTimer);
+    const html = `${esc(tr('手机屏幕熄了（手机锁着），这时它不发画面。'))}<br><button type="button" class="btn btn-primary btn-sm" data-action="wake-screen">${esc(tr('唤醒屏幕'))}</button>`;
+    stageMsg.innerHTML = html; stageMsg.dataset.note = html; stageMsg.dataset.screenOff = ''; stageMsg.hidden = false;
+  } else if ('screenOff' in stageMsg.dataset) {
+    delete stageMsg.dataset.screenOff; delete stageMsg.dataset.note;
+    if (V.got) stageMsg.hidden = true;
+    else {
+      stageMsg.textContent = tr('正在连接画面…');
+      clearTimeout(firstFrameTimer); if (firstFrameCheck) firstFrameTimer = setTimeout(firstFrameCheck, 9000);
+    }
+  }
+  renderFeed();
+}
+/* 唤醒：重新连接。守护进程给连上来的页面重开没有画面的媒体流，新的媒体流让手机亮屏 */
+function wakeScreen() {
+  connect();
 }
 /* ---------- H.264 画面：服务端用 ffmpeg 编码（硬件优先），这里用 WebCodecs 解码（浏览器自己选硬件）画到 canvas。
  * 消息：1 字节类型 + 4 字节长度 + 内容。0 是解码配置（JSON），1 关键帧，2 其他帧。
@@ -119,7 +145,7 @@ function videoEnded(dev, got, refused) {
 function stopVideo() {
   if (V.ctrl) V.ctrl.abort();
   V.ctrl = null; V.on = false; V.got = false; V.rate = null; V.stream = ''; V.recv = 0; V.acked = 0; V.acking = 0; V.reported = 0;
-  V.device = false; V.crop = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = '';
+  V.device = false; V.crop = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = ''; V.screenOff = false;
   if (V.dec && V.dec.state !== 'closed') { try { V.dec.close(); } catch { /* 已经关了 */ } }
   V.dec = null;
 }
@@ -134,6 +160,7 @@ async function startVideo(q, dev) {
   };
   const onFrame = f => {
     if (V.ctrl !== ctrl) { f.close(); return; }
+    if (V.screenOff) screenSays(false);   // a frame: the screen is on
     // 手机的视频是竖放的帧缓冲，宽高补到 16 的倍数（1320×2868 编成 1328×2896）：裁掉补的边，再按界面方向转正
     let sw = f.displayWidth, sh = f.displayHeight;
     if (V.crop && S.size) {
@@ -184,7 +211,12 @@ async function startVideo(q, dev) {
           V.dec.configure(config); V.label = c.encoder || ''; V.stream = c.stream || '';
         } else if (kind === 3) {
           // 手机的视频：界面转了多少度（竖放的顶边顺时针转过去的角度），下一帧按它转正
-          try { const i = JSON.parse(td.decode(body)); if (typeof i.rotation === 'number') V.rot = i.rotation; } catch { /* 忽略 */ }
+          // 或者手机的屏幕熄了、又亮了（`screen`）
+          try {
+            const i = JSON.parse(td.decode(body));
+            if (typeof i.rotation === 'number') V.rot = i.rotation;
+            if (i.screen === 'off' || i.screen === 'on') screenSays(i.screen === 'off');
+          } catch { /* 忽略 */ }
         } else if (V.dec && V.dec.state === 'configured') {
           V.dec.decode(new EncodedVideoChunk({ type: kind === 1 ? 'key' : 'delta', timestamp: V.ts += 40000, data: body }));
         }
@@ -213,6 +245,7 @@ function renderFeed() {
   dot.className = 'feed-dot';
   if (S.mode === 'demo') { txt.textContent = tr('演示画面 · 本地模拟'); return; }
   if (S.handoff) { dot.classList.add('wait'); txt.textContent = handoffLabel(S.handoff); return; }
+  if (V.on && V.screenOff) { dot.classList.add('wait'); txt.textContent = tr('屏幕熄了 · 手机锁着'); return; }
   if (S.mode === 'detecting' || S.stream === 'connecting') { dot.classList.add('wait'); txt.textContent = tr('正在连接画面…'); return; }
   if (frame.hasAttribute('data-absent')) { dot.classList.add('wait'); txt.textContent = tr('等待设备连接'); return; }
   if (S.stream === 'error') { dot.classList.add('off'); txt.textContent = tr('画面断开 · 自动重试中'); return; }
