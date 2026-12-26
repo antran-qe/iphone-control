@@ -257,7 +257,7 @@ jobs:
       - name: Homebrew formula
         run: |
           shellcheck -s sh packaging/homebrew/formula.sh
-          ICTL_UPDATE_PUBLISHER="$GITHUB_REPOSITORY" sh packaging/homebrew/formula.sh v0.0.0 aaa bbb ccc ddd > iphone-control.rb
+          ICTL_UPDATE_PUBLISHER="$GITHUB_REPOSITORY" sh packaging/homebrew/formula.sh v0.0.0 aaa bbb ccc > iphone-control.rb
           grep -F "https://github.com/$GITHUB_REPOSITORY/releases/" iphone-control.rb
           grep -F 'pkgshare/"android-agent"' iphone-control.rb
           ruby -c iphone-control.rb
