@@ -28,7 +28,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Upgrade notes
 
-- This is the first release of the fork [antran-qe/iphone-control](https://github.com/antran-qe/iphone-control): everything in upstream 0.5.5, plus Android. `iphone-control update` installs only this fork's signed releases. If upstream's iphone-control is installed (Homebrew or its `install.sh`), uninstall it first: both use the same service name. The fork ships for macOS and Linux only, not Windows.
+- This is the first release of the fork [antran-qe/iphone-control](https://github.com/antran-qe/iphone-control): everything in upstream 0.5.5, plus Android. `iphone-control update` installs only this fork's signed releases. If upstream's iphone-control is installed (Homebrew or its `install.sh`), uninstall it first: both use the same service name. The fork ships for Macs with Apple silicon and for Linux only, not for Intel Macs or Windows.
 - Android: the daemon now ignores a network connection that `iphone-control wifi on` didn't make, such as one from a manual `adb connect <ip>:5555`, until you run `iphone-control wifi on` once with the cable in; `iphone-control devices` says which address it ignored. Connections paired with Wireless debugging, and connections to this computer itself (`127.0.0.1`, `[::1]`, `localhost`: Windows Subsystem for Android, Genymotion, redroid), are used as before.
 
 ## [0.5.5] - 2026-12-24

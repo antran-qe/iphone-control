@@ -28,7 +28,7 @@
 
 ### 升级注意事项
 
-- 这是分支 [antran-qe/iphone-control](https://github.com/antran-qe/iphone-control) 的第一个版本：包含上游 0.5.5 的全部内容，另外支持 Android。`iphone-control update` 只安装本分支签名的版本。如果装过上游的 iphone-control（Homebrew 或它的 `install.sh`），先卸载：两者的服务名相同。本分支只发布 macOS 和 Linux 版，不发布 Windows 版。
+- 这是分支 [antran-qe/iphone-control](https://github.com/antran-qe/iphone-control) 的第一个版本：包含上游 0.5.5 的全部内容，另外支持 Android。`iphone-control update` 只安装本分支签名的版本。如果装过上游的 iphone-control（Homebrew 或它的 `install.sh`），先卸载：两者的服务名相同。本分支只发布 Apple 芯片 Mac 和 Linux 版，不发布 Intel Mac 和 Windows 版。
 - Android：守护进程现在会忽略不是 `iphone-control wifi on` 建立的网络连接，例如手动 `adb connect <ip>:5555` 的那种，直到接着数据线运行一次 `iphone-control wifi on`；`iphone-control devices` 会说忽略了哪个地址。用无线调试配对的连接，以及连到这台电脑本身的连接（`127.0.0.1`、`[::1]`、`localhost`：Windows 安卓子系统、Genymotion、redroid），照旧可用。
 
 ## [0.5.5] - 2026-12-24

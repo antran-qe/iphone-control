@@ -80,7 +80,7 @@ https://github.com/user-attachments/assets/c30c1eff-f016-4837-b8bc-9b90bc41b01a
 
 ## 快速开始
 
-需要一部 iOS 17 及以上的 iPhone 或 iPad，或者一部 Android 手机或模拟器（见 [Android](#android)），一根能**传数据**的线，以及一台 Mac（macOS 11+）或 Linux 机器（x86_64 或 arm64）。iOS 26 及以下还要一个免费 Apple ID，建议专门注册一个。
+需要一部 iOS 17 及以上的 iPhone 或 iPad，或者一部 Android 手机或模拟器（见 [Android](#android)），一根能**传数据**的线，以及一台 Apple 芯片的 Mac（macOS 11+）或 Linux 机器（x86_64 或 arm64）。iOS 26 及以下还要一个免费 Apple ID，建议专门注册一个。
 
 **1. 安装**
 
@@ -97,7 +97,7 @@ curl -fsSLo iphone-control-install.sh https://github.com/antran-qe/iphone-contro
 - 升级运行 `iphone-control update`，装的是本分支签名的版本；卸载运行 `sh iphone-control-install.sh --uninstall`，数据会保留。
 - 国内网络下载 Release 慢的话，先在终端里设好 `HTTPS_PROXY` 再运行。
 - Linux 控制 iPhone 需要系统的 `usbmuxd`（`sudo apt install usbmuxd`），控制 Android 需要 `adb`（`sudo apt install adb`）。
-- Intel Mac 的包是交叉编译的，只在 Rosetta 下测过。
+- 不提供 Intel Mac 版。
 - 已经装了上游的 iphone-control（Homebrew 或它的 `install.sh`）？先卸载：两者的命令名和后台服务相同。
 
 </details>
