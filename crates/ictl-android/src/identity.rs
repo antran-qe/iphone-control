@@ -1,7 +1,7 @@
 //! Which device is which: an id that survives a change of cable, port or address.
 //!
 //! A phone is its `ro.serialno`, whether it is on USB or on Wi-Fi. An emulator is its AVD name
-//! (`ro.boot.qemu.avd_name`), never its serial: every emulator reports the same `ro.serialno`,
+//! (`ro.boot.qemu.avd_name`, or `ro.kernel.qemu.avd_name` on Android 11 and older), never its serial: every emulator reports the same `ro.serialno`,
 //! and `emulator-5554` is only the port it happened to get. Two emulators that run the same AVD
 //! cannot be told apart, so neither is offered.
 
@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 const AVD_PROP: &str = "ro.boot.qemu.avd_name";
+/// Where Android 11 (API 30) and older emulator images put the AVD name: their emulator passes it on the kernel
+/// command line, not as a boot property.
+const KERNEL_AVD_PROP: &str = "ro.kernel.qemu.avd_name";
 const SERIALNO_PROP: &str = "ro.serialno";
 const EMULATOR_PREFIX: &str = "emulator:";
 
@@ -54,7 +57,7 @@ fn prop<'a>(props: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
 /// An emulator is told by its `emulator-` serial or by an AVD name in the properties. A value
 /// that is needed and missing is an error, never a guess.
 pub fn device_id(props: &BTreeMap<String, String>, serial: &str) -> Result<DeviceId, String> {
-    let avd = prop(props, AVD_PROP);
+    let avd = prop(props, AVD_PROP).or_else(|| prop(props, KERNEL_AVD_PROP));
     if serial.starts_with("emulator-") || avd.is_some() {
         return match avd {
             Some(avd) => Ok(DeviceId::Emulator(avd.to_string())),
@@ -172,6 +175,20 @@ mod tests {
     fn avd_name_alone_makes_an_emulator_even_on_a_network_serial() {
         let p = props(&[("ro.serialno", "X"), (AVD_PROP, "Pixel_9a")]);
         assert_eq!(device_id(&p, "192.0.2.10:5555").unwrap(), DeviceId::Emulator("Pixel_9a".into()));
+    }
+
+    #[test]
+    fn android_11_emulators_are_named_by_the_kernel_property() {
+        let p = props(&[("ro.serialno", "EMULATOR30X0X26X0"), ("ro.kernel.qemu.avd_name", "ictl-ci")]);
+        assert_eq!(device_id(&p, "emulator-5554").unwrap(), DeviceId::Emulator("ictl-ci".into()));
+    }
+
+    #[test]
+    fn the_boot_property_wins_over_the_kernel_one() {
+        let p = props(&[(AVD_PROP, "Pixel_9a"), ("ro.kernel.qemu.avd_name", "other"), ("ro.serialno", "X")]);
+        assert_eq!(device_id(&p, "emulator-5554").unwrap(), DeviceId::Emulator("Pixel_9a".into()));
+        let blank_boot = props(&[(AVD_PROP, " "), ("ro.kernel.qemu.avd_name", "ictl-ci")]);
+        assert_eq!(device_id(&blank_boot, "emulator-5554").unwrap(), DeviceId::Emulator("ictl-ci".into()));
     }
 
     #[test]
