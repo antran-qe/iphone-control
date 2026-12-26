@@ -422,3 +422,4 @@
   - 安装：`install.ps1` 不能像 `install.sh` 那样校验 Ed25519（系统没有），改为每个版本各发一个，里面写死已签名压缩包的 SHA-256。安装目录、配置目录和安装记录要属于本用户、别人不能写，安装脚本和更新器都查（`win_acl::only_mine_to_write`）。
 - **代价**：多一个要编译、要测的平台（CI 多一个 `windows` 任务）；新代码用到 `std::os::unix` 时要走上面两层。只对 Unix 有意义的测试（权限位、符号链接、systemd/launchd、socket 缓冲区）标了 `#[cfg(unix)]`。
 - **重新评估**：iPad 和 iOS 26 及更早版本也验证过、用的人多了，去掉「实验性」；没人维护、又拖累别的平台时，去掉它。
+- **本分支（2026-12-26）**：本分支不编译、不发布 Windows 版：Android 守护进程（控制 socket、租约文件、信号）只能在 Unix 上编译，而程序是一个二进制，所以 iPhone 部分也带不上。CI 去掉 `windows` 任务，release.yml 去掉 Windows 的编译、上传和签名；README 只写 macOS 和 Linux。代码里上游的 Windows 部分照样保留，跟上游合并时不起冲突。要支持时，先把 Android 守护进程改用 `ictl_protocol::ipc` 和 `ictl-fs` 的跨平台接口，再恢复这两处
