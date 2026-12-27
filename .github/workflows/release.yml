@@ -156,9 +156,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.target }}
+      # On macOS, rust-cache's save step runs `sudo purge`. GitHub's runners allow that without a password; the
+      # maintainer's self-hosted runner has no sudo, so the job stopped at a Password: prompt. Restore only there.
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+          save-if: ${{ vars.ICTL_MACOS_RUNNER == '' }}
       - run: cargo build --release --locked -p iphone-control --target ${{ matrix.target }}
       # 第三方 Rust 组件许可证清单（cargo-about，按 Cargo.lock 生成）；白名单（packaging/licenses/about.toml）以外的许可证让发布失败
       - uses: taiki-e/install-action@v2
