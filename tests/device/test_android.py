@@ -148,9 +148,14 @@ class AndroidTests(unittest.TestCase):
         self.assertEqual(dev.front_app("守护进程: 就绪\n前台 App: com.android.settings\n屏幕: 1x1 点"), "com.android.settings")
         self.assertEqual(dev.front_app("Daemon: Starting the UiAutomator2 agent"), "")
 
-    def run_search(self, front: str, launch_error: bool = False, listed: str = SETTINGS_HOME):
-        """open_settings_search against a fake MCP client: the calls it made, and what it returned"""
+    FIELD_CAME = 'Appeared: TextField "Search settings" id="open_search_view_edit_text" @(156,56) 216x48 (0.4 s)'
+    NO_FIELD = 'No element matching kind=TextField appeared within 10 s; take a screenshot to look at the screen'
+
+    def run_search(self, front: str, launch_error: bool = False, listed: str = SETTINGS_HOME, waits=None):
+        """open_settings_search against a fake MCP client: the calls it made, and what it returned. `waits`: what
+        each iphone_wait_for answers, in turn (the field comes at once if left out)"""
         calls = []
+        waits = list(waits if waits is not None else [(False, self.FIELD_CAME)])
 
         async def call(name, args):
             calls.append((name, args))
@@ -160,6 +165,8 @@ class AndroidTests(unittest.TestCase):
                 return False, ANDROID_STATUS.replace("com.google.android.apps.nexuslauncher", front)
             if name == "iphone_list_elements":
                 return False, listed
+            if name == "iphone_wait_for":
+                return waits.pop(0)
             return False, "ok"
 
         why = asyncio.run(dev.open_settings_search(call, dev.PLATFORMS["android"]))
@@ -170,8 +177,11 @@ class AndroidTests(unittest.TestCase):
         for front in ("com.android.settings", "com.google.android.settings.intelligence"):
             names, calls, why = self.run_search(front)
             self.assertIsNone(why, front)
-            self.assertEqual(names, ["iphone_launch_app", "iphone_status", "iphone_list_elements", "iphone_tap"])
-            self.assertEqual(calls[-1][1], {"x": 146.0, "y": 98.0, "then": "elements"})
+            self.assertEqual(
+                names, ["iphone_launch_app", "iphone_status", "iphone_list_elements", "iphone_tap", "iphone_wait_for"]
+            )
+            self.assertEqual(calls[3][1], {"x": 146.0, "y": 98.0, "then": "elements"})
+            self.assertEqual(calls[4][1], {"text": "", "kind": "TextField", "timeout": dev.SEARCH_FIELD_WAIT})
         # the launcher in front (its own search bar says "search" too): no tap, no typing, Home
         launcher_search = 'Button "Google search" id="search_container_hotseat" @(206,850) 343x63'
         names, _, why = self.run_search("com.google.android.apps.nexuslauncher", listed=launcher_search)
@@ -188,6 +198,18 @@ class AndroidTests(unittest.TestCase):
         self.assertIsNotNone(why)
         for name in names:
             self.assertNotIn(name, ("iphone_tap", "iphone_type_text"))
+
+    def test_settings_search_waits_for_its_field_and_taps_once_more(self):
+        # CI's emulator: the search page comes late, or the first tap lands while Settings is still coming up. Nobody
+        # types before the field is there: the search is tapped once more, then it is given up with Home
+        tapped = ["iphone_list_elements", "iphone_tap", "iphone_wait_for"]
+        names, _, why = self.run_search("com.android.settings", waits=[(True, self.NO_FIELD), (False, self.FIELD_CAME)])
+        self.assertIsNone(why)
+        self.assertEqual(names, ["iphone_launch_app", "iphone_status"] + tapped * 2)
+        names, _, why = self.run_search("com.android.settings", waits=[(True, self.NO_FIELD), (True, self.NO_FIELD)])
+        self.assertEqual(names, ["iphone_launch_app", "iphone_status"] + tapped * 2 + ["iphone_press_button"])
+        self.assertIn("no search field came", why)
+        self.assertNotIn("iphone_type_text", names)
 
     def test_compare_targets_flag_over_and_ok(self):
         def step(tool, args, seconds):

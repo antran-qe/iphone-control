@@ -203,8 +203,10 @@ class Phone:
 
     async def results(self) -> tuple[bool, str, float]:
         """Waits for Settings' search results: not for the typed text, which a field's own text never counts as (as
-        on iOS), and the results say Wi-Fi in the phone's language. The search page has no scroll area before"""
-        err, text, dt, _ = await self.call("iphone_wait_for", {"text": "", "kind": "ScrollView", "timeout": 5})
+        on iOS), and the results say Wi-Fi in the phone's language. The search page has no scroll area before. They
+        come within about 1.5 s on a phone or a local emulator, but CI's emulator (drawn without a GPU) has taken more
+        than 5 s: the wait ends as soon as they are there"""
+        err, text, dt, _ = await self.call("iphone_wait_for", {"text": "", "kind": "ScrollView", "timeout": 15})
         return not err and says(text, dev.APPEARED), text, dt
 
 

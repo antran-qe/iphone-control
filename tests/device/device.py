@@ -73,6 +73,8 @@ PLATFORMS: dict[str, Platform] = {
 # the apps Settings' search runs in on Android: Settings, and on Google's images the search page, which is another
 # package's. Typing for Settings' search is only done with one of them in front
 SETTINGS_SEARCH_APPS = ("com.android.settings", "com.google.android.settings.intelligence")
+# seconds to wait for Settings' search field after tapping its search (its page slides in; slow on CI's emulator)
+SEARCH_FIELD_WAIT = 10
 
 
 def platform_arg(ap) -> None:
@@ -216,14 +218,24 @@ async def open_settings_search(call, pf: Platform) -> str | None:
         if err or front not in SETTINGS_SEARCH_APPS:
             why = f"Settings isn't in front ({front or 'unknown'})"
         else:
-            err, listed = await call("iphone_list_elements", {})
-            search = None if err else search_element(listed)
-            if search is None:
-                why = "Settings shows nothing whose label or id says search"
-            else:
-                # then=elements: the search page slides in, and its field has the focus once the screen has settled
+            why = None
+            for _ in range(2):
+                err, listed = await call("iphone_list_elements", {})
+                search = None if err else search_element(listed)
+                if search is None:
+                    why = why or "Settings shows nothing whose label or id says search"
+                    break
+                # The search page slides in and its field takes the focus. On a slow emulator (CI's, drawn without a
+                # GPU) that can take longer than the tap's settling, or the tap can land while Settings is still
+                # coming up: wait for the field, which Settings' own page doesn't have, and tap once more if it
+                # doesn't come
                 await call("iphone_tap", {"x": search.x, "y": search.y, "then": "elements"})
-                return None
+                err, waited = await call(
+                    "iphone_wait_for", {"text": "", "kind": pf.search_kind, "timeout": SEARCH_FIELD_WAIT}
+                )
+                if not err and any(w in waited for w in APPEARED):
+                    return None
+                why = f"tapped {search.label or search.name!r}, but no search field came: {waited}"
     await call("iphone_press_button", {"button": "home"})
     return why
 

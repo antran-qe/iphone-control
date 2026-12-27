@@ -1337,6 +1337,17 @@ mod tests {
             let p = dir.path().join(name);
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Linux: a test on another thread that starts a process while the script is still open for writing hands
+            // that open file to its child until the child runs its own program, and the script can't run till then
+            // ("Text file busy"); check_codex would take that for a Codex without a version. Wait it out
+            for _ in 0..200 {
+                match std::process::Command::new(&p).output() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(10))
+                    }
+                    _ => break,
+                }
+            }
             p
         };
         let (a, b, c) = CODEX_MIN;
