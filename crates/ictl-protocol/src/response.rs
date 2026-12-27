@@ -447,7 +447,8 @@ pub enum ScreenMsg {
     /// Any other frame, Annex-B
     Delta = 2,
     /// JSON: `rotation` in degrees (0, 90, 180, 270: how far the portrait top edge has turned clockwise), when it
-    /// becomes known or changes. The video itself is always portrait
+    /// becomes known or changes. The video itself is always portrait. Or `screen`: `"off"` when the phone stopped
+    /// sending video while the session lives (a locked phone's display went dark), `"on"` when it is back
     Info = 3,
 }
 

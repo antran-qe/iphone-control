@@ -26,7 +26,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use ictl_device::Tunnel;
+use ictl_device::{Tunnel, VideoFlow};
 use ictl_protocol::ipc::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast::error::RecvError;
@@ -296,6 +296,13 @@ where
 
 trait FeedHandle<R: AsyncRead + Unpin> {
     fn request_keyframe(&self);
+    /// Whether the phone sends video now (see [`VideoFlow`]); `None` when that isn't known
+    fn flow(&self) -> Option<tokio::sync::watch::Receiver<VideoFlow>> {
+        None
+    }
+    /// Lights the display up: a new media stream if the open one sends no video. Frames then end with `Closed` and
+    /// [`Self::reopen`] takes the new stream
+    async fn wake(&self) {}
     async fn reopen<F: Future<Output = ()>>(
         &mut self,
         reader: &mut R,
@@ -314,6 +321,18 @@ struct DaemonFeed {
 impl<R: AsyncRead + Unpin> FeedHandle<R> for DaemonFeed {
     fn request_keyframe(&self) {
         self.feed.request_keyframe();
+    }
+
+    fn flow(&self) -> Option<tokio::sync::watch::Receiver<VideoFlow>> {
+        Some(self.feed.flow())
+    }
+
+    async fn wake(&self) {
+        let mut g = self.daemon.inner.lock().await;
+        if restart_for_page(true, open_flow(&mut g)) {
+            close_hid(&mut g).await;
+            log_restarted();
+        }
     }
 
     async fn reopen<F: Future<Output = ()>>(
@@ -360,6 +379,12 @@ async fn run_screen_stream<R, W, S, Rot>(
     };
     source.request_keyframe();
     let mut rotations = watch_rotation();
+    // the phone's display, as told to the page: on until the video pauses (see `VideoFlow::Paused`)
+    let mut flow = source.flow();
+    let mut screen_off = false;
+    // a keyframe reached the page (it has a picture); the screen was woken for it once (`FeedHandle::wake`)
+    let mut pictured = false;
+    let mut woke = false;
     // media streams that closed one after the other without a frame in between
     let mut reopened = 0;
     // nothing decodes before a keyframe (and the config message it brings)
@@ -380,6 +405,7 @@ async fn run_screen_stream<R, W, S, Rot>(
                     let Some(out) = out else {
                         continue;
                     };
+                    pictured |= f.key;
                     out
                 }
                 // this connection fell more than the feed's buffer behind: go on from the next keyframe
@@ -399,6 +425,11 @@ async fn run_screen_stream<R, W, S, Rot>(
                         return;
                     };
                     frames = sub;
+                    // the new stream's own state, compared with what the page was told
+                    flow = source.flow();
+                    if let Some(f) = flow.as_mut() {
+                        f.mark_changed();
+                    }
                     need_key = true;
                     source.request_keyframe();
                     continue;
@@ -422,6 +453,33 @@ async fn run_screen_stream<R, W, S, Rot>(
                     source.request_keyframe();
                 }
                 continue;
+            }
+            // the display went dark (no video while the session lives) or the video is back: the page says so instead
+            // of waiting for a picture that doesn't come. A stream that goes silent altogether isn't a dark screen
+            r = async { flow.as_mut().expect("guarded").changed().await }, if flow.is_some() => {
+                if r.is_err() {
+                    // the stream ended; its frames say so too
+                    flow = None;
+                    continue;
+                }
+                let state = *flow.as_mut().expect("guarded").borrow_and_update();
+                let off = match state {
+                    // the page came as the display went dark (too late for `restart_for_page`) and has no picture
+                    // yet: lit up once for it
+                    VideoFlow::Paused if !pictured && !woke && pass.current() && !pass.is_revoked() => {
+                        woke = true;
+                        source.wake().await;
+                        continue;
+                    }
+                    VideoFlow::Paused => true,
+                    VideoFlow::Flowing => false,
+                    VideoFlow::Silent => continue,
+                };
+                if off == screen_off {
+                    continue;
+                }
+                screen_off = off;
+                ScreenMsg::Info.frame(serde_json::json!({ "screen": if off { "off" } else { "on" } }).to_string().as_bytes())
             }
             r = rotations.changed() => {
                 if r.is_err() {
@@ -543,7 +601,7 @@ impl Daemon {
         if !pass.current() || pass.is_revoked() {
             return None;
         }
-        let feed = self.open_feed(&mut g, expect_udid, low_bandwidth).await.ok()?;
+        let feed = self.open_feed(&mut g, expect_udid, low_bandwidth, false).await.ok()?;
         g.session.hid.used = Some(Instant::now());
         let frames = feed.subscribe()?;
         Some((feed, frames))
@@ -562,7 +620,7 @@ impl Daemon {
             return Err(crate::admission::switching().into());
         }
         let g = &mut *g;
-        let feed = self.open_feed(g, expect_udid, low_bandwidth).await?;
+        let feed = self.open_feed(g, expect_udid, low_bandwidth, true).await?;
         g.session.screen_viewers += 1;
         if low_bandwidth {
             g.session.low_bandwidth_viewers += 1;
@@ -571,12 +629,14 @@ impl Daemon {
         Ok((feed, Viewer(self.clone(), low_bandwidth)))
     }
 
-    /// [`Self::screen_feed`] without counting the page
+    /// [`Self::screen_feed`] without counting the page. `new_page`: a page that comes to watch, which gets a new media
+    /// stream if the open one has sent no video lately ([`restart_for_page`])
     async fn open_feed(
         &self,
         g: &mut crate::core::Inner,
         expect_udid: Option<&str>,
         low_bandwidth: bool,
+        new_page: bool,
     ) -> crate::error::Result<ictl_device::ScreenFeed> {
         self.gate.check_open()?;
         self.route_valid(g)?;
@@ -592,6 +652,10 @@ impl Daemon {
             return Err(
                 ictl_l10n::tr!("屏幕媒体流要 iOS 27 及以上", "The screen media stream needs iOS 27 or later").into()
             );
+        }
+        if restart_for_page(new_page, open_flow(g)) {
+            close_hid(g).await;
+            log_restarted();
         }
         let rate = if low_bandwidth { ictl_device::LOW_BANDWIDTH_BITRATE } else { video_bitrate(g) };
         if g.session.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() != rate) {
@@ -617,6 +681,29 @@ impl Daemon {
             .screen_feed()
             .ok_or(ictl_l10n::tr!("屏幕媒体流已停止", "The screen media stream stopped"))?)
     }
+}
+
+/// [`VideoFlow`] of the open HID session's media stream, `None` when none is open
+fn open_flow(g: &mut crate::core::Inner) -> Option<VideoFlow> {
+    g.session.tunnel.as_mut().and_then(Tunnel::open_hid).and_then(|h| h.screen_feed()).map(|f| f.video_flow())
+}
+
+fn log_restarted() {
+    tracing::info!(
+        "{}",
+        ictl_l10n::log_tr!(
+            "屏幕媒体流一阵没有画面了（手机锁着、屏幕熄了）：给控制页面重新开始，好让屏幕亮起来",
+            "The screen media stream had no picture for a while (the phone is locked with its display off): started it again for a control page, which lights the display up"
+        )
+    );
+}
+
+/// Whether a page coming to watch gets a new media stream: the open one (`open`: its [`VideoFlow`], `None` when there
+/// is none) has sent no video for [`ictl_device::PAUSE_AFTER`]. A locked phone's dark display sends nothing and answers
+/// no keyframe request, but a new stream lights it up. Only for a new page (`new_page`), never for a page waiting for
+/// the next stream: a page that sees the display go dark again later says so and lets its user wake it
+fn restart_for_page(new_page: bool, open: Option<VideoFlow>) -> bool {
+    new_page && matches!(open, Some(VideoFlow::Paused | VideoFlow::Silent))
 }
 
 /// Encodes one [`ictl_device::ScreenFrame`] for a streaming client, emitting a `Config` message whenever the codec
@@ -1191,6 +1278,166 @@ mod tests {
         ) -> Option<tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>> {
             None
         }
+    }
+
+    /// A feed whose [`VideoFlow`] the test sets
+    struct FlowFeed(tokio::sync::watch::Receiver<VideoFlow>, std::rc::Rc<std::cell::Cell<u32>>);
+
+    impl<R: AsyncRead + Unpin> FeedHandle<R> for FlowFeed {
+        fn request_keyframe(&self) {}
+
+        fn flow(&self) -> Option<tokio::sync::watch::Receiver<VideoFlow>> {
+            Some(self.0.clone())
+        }
+
+        async fn wake(&self) {
+            self.1.set(self.1.get() + 1);
+        }
+
+        async fn reopen<F: Future<Output = ()>>(
+            &mut self,
+            _reader: &mut R,
+            _pass: &crate::admission::Pass,
+            _revoked: Pin<&mut F>,
+        ) -> Option<tokio::sync::broadcast::Receiver<ictl_device::ScreenFrame>> {
+            None
+        }
+    }
+
+    /// The next message after the handshake line: its type and body
+    async fn next_message<R: AsyncRead + Unpin>(peer: &mut R) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(2), peer.read_exact(&mut head)).await.expect("a message").unwrap();
+        let mut body = vec![0u8; u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize];
+        peer.read_exact(&mut body).await.unwrap();
+        (head[0], body)
+    }
+
+    /// The page hears when the phone's display goes dark (no video while the session lives) and when the video is back,
+    /// once each; a stream that goes silent altogether isn't called a dark screen
+    #[tokio::test]
+    async fn the_page_hears_when_the_screen_goes_off_and_on() {
+        use tokio::io::AsyncBufReadExt;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let d = test_daemon("screen-off-on");
+                d.inner.lock().await.session.screen_viewers = 1;
+                let pass = d.gate.admit(None).unwrap();
+                let (frame_tx, frame_rx) = tokio::sync::broadcast::channel::<ictl_device::ScreenFrame>(8);
+                let (_rot_tx, rot_rx) = tokio::sync::watch::channel(None);
+                let (flow_tx, flow_rx) = tokio::sync::watch::channel(VideoFlow::Flowing);
+                let wakes = std::rc::Rc::new(std::cell::Cell::new(0));
+                let (server_io, peer_io) = tokio::io::duplex(4096);
+                let (server_r, server_w) = tokio::io::split(server_io);
+                let _task = tokio::task::spawn_local(run_screen_stream(
+                    server_r,
+                    server_w,
+                    FlowFeed(flow_rx, wakes.clone()),
+                    Some(frame_rx),
+                    Viewer(d.clone(), false),
+                    pass,
+                    move || rot_rx,
+                    Duration::from_secs(5),
+                ));
+                let mut peer = tokio::io::BufReader::new(peer_io);
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                // the page has its picture
+                frame_tx.send(decodable_keyframe(0)).unwrap();
+                assert_eq!(next_message(&mut peer).await.0, ScreenMsg::Config as u8);
+                assert_eq!(next_message(&mut peer).await.0, ScreenMsg::Key as u8);
+
+                flow_tx.send_replace(VideoFlow::Paused);
+                let (kind, body) = next_message(&mut peer).await;
+                assert_eq!(wakes.get(), 0, "a page that had its picture isn't woken for");
+                assert_eq!(kind, ScreenMsg::Info as u8);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"screen": "off"})
+                );
+
+                flow_tx.send_replace(VideoFlow::Silent);
+                flow_tx.send_replace(VideoFlow::Paused);
+                flow_tx.send_replace(VideoFlow::Flowing);
+                let (kind, body) = next_message(&mut peer).await;
+                assert_eq!(kind, ScreenMsg::Info as u8);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"screen": "on"})
+                );
+
+                flow_tx.send_replace(VideoFlow::Silent);
+                let mut b = [0u8; 1];
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), peer.read(&mut b)).await.is_err(),
+                    "silent altogether: no word about the screen"
+                );
+            })
+            .await;
+    }
+
+    /// A page that came just as the display went dark (before the stream counted as quiet) and has no picture yet gets
+    /// the screen woken once; if it goes dark again before a picture, the page hears it's off
+    #[tokio::test]
+    async fn a_page_without_a_picture_yet_wakes_the_screen_once() {
+        use tokio::io::AsyncBufReadExt;
+
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let d = test_daemon("screen-wake-once");
+                d.inner.lock().await.session.screen_viewers = 1;
+                let pass = d.gate.admit(None).unwrap();
+                let (_frame_tx, frame_rx) = tokio::sync::broadcast::channel::<ictl_device::ScreenFrame>(8);
+                let (_rot_tx, rot_rx) = tokio::sync::watch::channel(None);
+                let (flow_tx, flow_rx) = tokio::sync::watch::channel(VideoFlow::Flowing);
+                let wakes = std::rc::Rc::new(std::cell::Cell::new(0));
+                let (server_io, peer_io) = tokio::io::duplex(4096);
+                let (server_r, server_w) = tokio::io::split(server_io);
+                let _task = tokio::task::spawn_local(run_screen_stream(
+                    server_r,
+                    server_w,
+                    FlowFeed(flow_rx, wakes.clone()),
+                    Some(frame_rx),
+                    Viewer(d.clone(), false),
+                    pass,
+                    move || rot_rx,
+                    Duration::from_secs(5),
+                ));
+                let mut peer = tokio::io::BufReader::new(peer_io);
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+
+                flow_tx.send_replace(VideoFlow::Paused);
+                let mut b = [0u8; 1];
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(150), peer.read(&mut b)).await.is_err(),
+                    "woken instead of told"
+                );
+                assert_eq!(wakes.get(), 1);
+
+                flow_tx.send_replace(VideoFlow::Flowing);
+                flow_tx.send_replace(VideoFlow::Paused);
+                let (kind, body) = next_message(&mut peer).await;
+                assert_eq!(kind, ScreenMsg::Info as u8);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({"screen": "off"})
+                );
+                assert_eq!(wakes.get(), 1, "once");
+            })
+            .await;
+    }
+
+    /// A page that comes to a media stream with no video lately gets a new one (which lights the display up); one with
+    /// video, or a page waiting for the stream after it closed under it, keeps what there is
+    #[test]
+    fn only_a_page_coming_to_a_quiet_stream_restarts_it() {
+        assert!(restart_for_page(true, Some(VideoFlow::Paused)));
+        assert!(restart_for_page(true, Some(VideoFlow::Silent)));
+        assert!(!restart_for_page(true, Some(VideoFlow::Flowing)));
+        assert!(!restart_for_page(true, None), "no stream open: one starts anyway");
+        assert!(!restart_for_page(false, Some(VideoFlow::Paused)), "waiting for the next stream, not a new page");
     }
 
     fn decodable_keyframe(extra_bytes: usize) -> ictl_device::ScreenFrame {

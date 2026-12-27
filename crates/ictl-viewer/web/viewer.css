@@ -406,6 +406,9 @@ body.resizing .stage, body.resizing iframe { pointer-events: none; }
 .stage-msg { place-self: center; padding: var(--sp-6); color: #d4d7dc; text-align: center; font-size: var(--fs-sm); max-width: 34ch; }
 .stage-msg code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.92em; color: #fff; overflow-wrap: anywhere; }
 .stage-msg .btn { margin-top: var(--sp-3); }
+/* over the last picture of a screen that went dark: readable whatever that picture was */
+/* … and above the system alert's cards (a dark lock screen's date can read as one), so its button can be pressed */
+.stage-msg[data-screen-off] { position: relative; z-index: 1; background: rgba(16, 18, 22, 0.78); border-radius: 12px; color: #e6e8eb; }
 .stage-msg .stage-err { display: inline-block; margin-top: var(--sp-2); font-size: var(--fs-xs); color: #f2b8b5; overflow-wrap: anywhere; }
 .marks { width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 /* 操作结果：画面下方淡入淡出的小提示，不占布局 */

@@ -73,9 +73,86 @@ pub struct ScreenFrame {
 pub struct ScreenFeed {
     frames: broadcast::WeakSender<ScreenFrame>,
     keyframe: mpsc::UnboundedSender<()>,
+    flow: tokio::sync::watch::Receiver<VideoFlow>,
+}
+
+/// Whether the phone sends video, as the packets show ([`ScreenFeed::flow`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFlow {
+    /// Video comes (a still, unlocked screen too: the phone keeps sending frames)
+    Flowing,
+    /// No video for [`PAUSE_AFTER`] while the session's audio still comes: the display is off. A locked phone turns it
+    /// off some seconds after it lit up and then sends no video and answers no keyframe request until it lights up
+    /// again by itself (iPhone 15, iOS 27.2.1); a new media stream lights it up at once
+    Paused,
+    /// Neither video nor audio for [`PAUSE_AFTER`]
+    Silent,
+}
+
+/// How long without video before the stream counts as paused. A locked phone whose display is still on sends about a
+/// frame a second (gaps up to 1.04 s seen), which is still flowing
+pub const PAUSE_AFTER: Duration = Duration::from_secs(2);
+
+/// [`VideoFlow`] from when the last video packet and the last other packet (audio, RTCP) came
+struct FlowTracker {
+    last_video: Instant,
+    last_other: Option<Instant>,
+    state: VideoFlow,
+}
+
+impl FlowTracker {
+    /// A stream that starts gets [`PAUSE_AFTER`] for its first packet
+    fn new(start: Instant) -> Self {
+        Self { last_video: start, last_other: None, state: VideoFlow::Flowing }
+    }
+
+    #[cfg(test)]
+    fn state(&self) -> VideoFlow {
+        self.state
+    }
+
+    /// A video packet came: the new state if it changed
+    fn video(&mut self, now: Instant) -> Option<VideoFlow> {
+        self.last_video = now;
+        self.set(VideoFlow::Flowing)
+    }
+
+    fn other(&mut self, now: Instant) {
+        self.last_other = Some(now);
+    }
+
+    /// The state at `now`, if it changed
+    fn tick(&mut self, now: Instant) -> Option<VideoFlow> {
+        let recent = |t: Instant| now.saturating_duration_since(t) < PAUSE_AFTER;
+        let state = if recent(self.last_video) {
+            VideoFlow::Flowing
+        } else if self.last_other.is_some_and(recent) {
+            VideoFlow::Paused
+        } else {
+            VideoFlow::Silent
+        };
+        self.set(state)
+    }
+
+    fn set(&mut self, state: VideoFlow) -> Option<VideoFlow> {
+        (self.state != state).then(|| {
+            self.state = state;
+            state
+        })
+    }
 }
 
 impl ScreenFeed {
+    /// Whether video comes, and when that changes. Holding it doesn't keep the stream going
+    pub fn flow(&self) -> tokio::sync::watch::Receiver<VideoFlow> {
+        self.flow.clone()
+    }
+
+    /// [`Self::flow`] now
+    pub fn video_flow(&self) -> VideoFlow {
+        *self.flow.borrow()
+    }
+
     /// `None`: the media stream has stopped
     pub fn subscribe(&self) -> Option<broadcast::Receiver<ScreenFrame>> {
         self.frames.upgrade().map(|f| f.subscribe())
@@ -99,6 +176,7 @@ fn receive(
     our_ssrc: u32,
     frames: broadcast::Sender<ScreenFrame>,
     mut keyframe: mpsc::UnboundedReceiver<()>,
+    flow_tx: tokio::sync::watch::Sender<VideoFlow>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut pipe = VideoPipeline::new();
@@ -109,18 +187,28 @@ fn receive(
         let mut last_keyframe_ask = None::<Instant>;
         let mut keyframe_wanted = false;
         let start = Instant::now();
+        let mut flow = FlowTracker::new(start);
         let mut rctl = tokio::time::interval(Duration::from_millis(50));
         let mut report = tokio::time::interval(Duration::from_secs(1));
         loop {
             // mpsc 的接收可以安全取消：没收完的包留在队列里，下一轮照样读到
             tokio::select! {
-                r = audio.recv() => if r.is_err() { return },
+                r = audio.recv() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    flow.other(Instant::now());
+                }
                 r = video.recv() => {
                     let Ok(dg) = r else { return };
                     if is_rtcp(&dg.data) {
+                        flow.other(Instant::now());
                         continue;
                     }
                     let Some(p) = RtpPacket::parse(&dg.data) else { continue };
+                    if let Some(state) = flow.video(Instant::now()) {
+                        flow_tx.send_replace(state);
+                    }
                     device_port = dg.source_port;
                     media_ssrc = p.ssrc;
                     if first_seq.is_none() {
@@ -151,6 +239,9 @@ fn receive(
                     keyframe_wanted = true;
                 }
                 _ = rctl.tick() => {
+                    if let Some(state) = flow.tick(Instant::now()) {
+                        flow_tx.send_replace(state);
+                    }
                     for done in pipe.flush_expired(Instant::now()) {
                         if let Some(ts) = done.ack_ts {
                             received = received.wrapping_add(1);
@@ -1405,8 +1496,9 @@ pub(crate) async fn start(
 
     let (frames, _) = broadcast::channel(FEED_CAPACITY);
     let (keyframe, keyframe_rx) = mpsc::unbounded_channel();
-    let feed = ScreenFeed { frames: frames.downgrade(), keyframe };
-    Ok(ScreenMediaStream { client, receive: receive(audio_udp, video_udp, ssrc, frames, keyframe_rx), feed })
+    let (flow_tx, flow) = tokio::sync::watch::channel(VideoFlow::Flowing);
+    let feed = ScreenFeed { frames: frames.downgrade(), keyframe, flow };
+    Ok(ScreenMediaStream { client, receive: receive(audio_udp, video_udp, ssrc, frames, keyframe_rx, flow_tx), feed })
 }
 
 /// What the screen video may use (bit/s), matching idevice's default offer: about 3 Mbit/s while swiping on an
@@ -1434,6 +1526,46 @@ async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A locked phone whose display went dark sends no video and answers no keyframe request, while its audio goes on
+    /// (iPhone 15, iOS 27.2.1): that is `Paused`. Nothing at all is `Silent`. A just-started stream gets the same
+    /// time as a gap before it counts as either, and one video packet makes it `Flowing` again at once
+    #[test]
+    fn video_flow_follows_the_packets() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut f = FlowTracker::new(t0);
+        assert_eq!(f.state(), VideoFlow::Flowing);
+        f.other(ms(100));
+        assert_eq!(f.tick(ms(1900)), None, "no video yet, but not for PAUSE_AFTER");
+        f.video(ms(1950));
+        f.other(ms(3900));
+        assert_eq!(f.tick(ms(3900)), None, "one frame a second (locked, display still on) is not a pause");
+        assert_eq!(f.tick(ms(3950)), Some(VideoFlow::Paused), "no video for PAUSE_AFTER, audio still coming");
+        assert_eq!(f.tick(ms(4000)), None, "said once");
+        assert_eq!(f.video(ms(4100)), Some(VideoFlow::Flowing), "the next video packet ends it");
+        assert_eq!(f.video(ms(4120)), None);
+        assert_eq!(f.tick(ms(6120)), Some(VideoFlow::Silent), "no video and no audio either: nothing comes");
+        f.other(ms(6200));
+        assert_eq!(f.tick(ms(6200)), Some(VideoFlow::Paused), "audio again, video still not");
+    }
+
+    /// The stream's state reaches the feed's holders; a feed whose stream ended reads the last state
+    #[tokio::test]
+    async fn the_feed_tells_its_flow() {
+        let (frames, _) = broadcast::channel::<ScreenFrame>(4);
+        let (keyframe, _keyframe_rx) = mpsc::unbounded_channel();
+        let (flow_tx, flow_rx) = tokio::sync::watch::channel(VideoFlow::Flowing);
+        let feed = ScreenFeed { frames: frames.downgrade(), keyframe, flow: flow_rx };
+        let mut seen = feed.flow();
+        assert_eq!(*seen.borrow(), VideoFlow::Flowing);
+        flow_tx.send_replace(VideoFlow::Paused);
+        seen.changed().await.unwrap();
+        assert_eq!(*seen.borrow_and_update(), VideoFlow::Paused);
+        assert_eq!(feed.video_flow(), VideoFlow::Paused);
+        drop(flow_tx);
+        assert_eq!(feed.video_flow(), VideoFlow::Paused);
+    }
 
     /// 手机按请求补发的关键帧只有 IDR 切片：前面补上开头那一帧带的参数集；没有画面数据的不算一帧
     #[test]
@@ -1509,7 +1641,8 @@ mod tests {
     async fn subscribers_hear_when_the_stream_stops() {
         let (frames, _) = broadcast::channel::<ScreenFrame>(4);
         let (keyframe, _rx) = mpsc::unbounded_channel();
-        let feed = ScreenFeed { frames: frames.downgrade(), keyframe };
+        let (_flow_tx, flow) = tokio::sync::watch::channel(VideoFlow::Flowing);
+        let feed = ScreenFeed { frames: frames.downgrade(), keyframe, flow };
         let mut sub = feed.subscribe().expect("running");
         drop(frames);
         assert!(matches!(sub.recv().await, Err(broadcast::error::RecvError::Closed)));

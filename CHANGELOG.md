@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- iOS 27+: the phone's live picture on the control page no longer stays at "Connecting…" or breaks off into "Picture lost · retrying" while the phone is locked. A locked phone turns its display off about 10 s after it lit up and then sends no picture, and only a new screen stream lights it again. The daemon now starts the stream again for a page that opens while it is quiet, and otherwise tells the page, which keeps the last picture and shows "The phone's screen is off (it's locked)" with a **Wake the screen** button. Browsers that get the phone's picture as H.264 (no HEVC) don't show that note yet.
+
 ## [0.6.0] - 2026-12-26
 
 ### New
