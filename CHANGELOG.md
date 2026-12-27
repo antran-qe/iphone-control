@@ -6,10 +6,6 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
-### Fixes
-
-- iOS 27+: the phone's live picture on the control page no longer stays at "Connecting…" or breaks off into "Picture lost · retrying" while the phone is locked. A locked phone turns its display off about 10 s after it lit up and then sends no picture, and only a new screen stream lights it again. The daemon now starts the stream again for a page that opens while it is quiet, and otherwise tells the page, which keeps the last picture and shows "The phone's screen is off (it's locked)" with a **Wake the screen** button. Browsers that get the phone's picture as H.264 (no HEVC) don't show that note yet.
-
 ## [0.6.0] - 2026-12-27
 
 ### New
@@ -29,6 +25,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 - `iphone-control notify-test [event]` on an Android instance sends the Android alerts (`offline`, `online`, `unlock`, `trust`, `agent`, `agent-back`, `daemon`, `task-waiting`), each titled `[test]`, and `iphone-control status` shows whether notifications are configured there too.
 - Android over Wi-Fi: `iphone-control wifi on` (with the cable in) turns on `adb tcpip` on a real phone, connects to it and remembers the address, then you can unplug and the AI task or session carries on; `wifi off` closes port 5555 again and `wifi list` shows each phone. Each phone can have an instance of its own without a USB port each. After unplugging, actions are never sent twice and a read cut by the unplug is tried once more; a phone that rebooted or changed network is turned back on by itself when you plug it in once, and the offline alert says to do that. `adb tcpip` opens port 5555 on the LAN unencrypted, and `wifi on` says so; see [Android over Wi-Fi](docs/android-wifi.md).
 - Programs that show the phone in a window can now pass on what you type key by key, shortcuts included, through the control socket's new `keys` request (iOS 27 and later) (upstream PR 433).
+
+### Fixes
+
+- iOS 27+: the phone's live picture on the control page no longer stays at "Connecting…" or breaks off into "Picture lost · retrying" while the phone is locked. A locked phone turns its display off about 10 s after it lit up and then sends no picture, and only a new screen stream lights it again. The daemon now starts the stream again for a page that opens while it is quiet, and otherwise tells the page, which keeps the last picture and shows "The phone's screen is off (it's locked)" with a **Wake the screen** button. Browsers that get the phone's picture as H.264 (no HEVC) don't show that note yet.
 
 ### Upgrade notes
 

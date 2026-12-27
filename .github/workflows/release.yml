@@ -183,7 +183,22 @@ jobs:
           cp THIRD_PARTY_LICENSES.html "dist/$name/"
           # the Android agent's official APKs, unmodified and flat beside the binary (hash-checked against agent.rs)
           python3 packaging/android_agent.py fetch "dist/$name"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          # On a Mac whose files carry extended attributes (com.apple.provenance on the self-hosted runner), bsdtar adds
+          # AppleDouble "._*" entries and xattr headers, which install.sh and the updater refuse ("invalid entry in
+          # release archive"): the first v0.6.0 macOS archive shipped that way. Leave them out, then check every entry is the
+          # top directory or a plain file directly in it, as packaging/installer.py requires.
+          COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -C dist -czf "dist/$name.tar.gz" "$name"
+          python3 - "dist/$name.tar.gz" "$name" <<'PY'
+          import sys, tarfile
+          archive, name = sys.argv[1:]
+          with tarfile.open(archive) as tar:
+              for item in tar:
+                  parent, _, leaf = item.name.rpartition("/")
+                  top = item.isdir() and item.name == name
+                  plain = item.isreg() and parent == name and leaf and not leaf.startswith("._")
+                  if not (top or plain) or item.pax_headers.keys() - {"mtime", "path", "size"}:
+                      sys.exit(f"unexpected entry in {archive}: {item.name} {sorted(item.pax_headers)}")
+          PY
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
       - uses: actions/upload-artifact@v7
         with:
