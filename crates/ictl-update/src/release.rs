@@ -38,9 +38,11 @@ pub(super) struct ReleaseNotes {
 
 impl ReleaseNotes {
     fn from_body(body: &str) -> Self {
-        // Both release workflows end the changelog with a shared download/installation footer.
-        let body = body
-            .split_once("\n**Binaries / 二进制:**")
+        // Both release workflows end the changelog with a shared download/installation footer: "**Binaries:**" in
+        // the fork's English-only notes, "**Binaries / 二进制:**" in upstream's and earlier bilingual ones.
+        let body = ["\n**Binaries:**", "\n**Binaries / 二进制:**"]
+            .iter()
+            .find_map(|marker| body.split_once(marker))
             .and_then(|(before, _)| before.trim_end().strip_suffix("\n---"))
             .unwrap_or(body);
         let mut en = String::new();
@@ -300,6 +302,14 @@ mod tests {
         let notes = ReleaseNotes::from_body("## English\n## What's new\n- New video\n## 中文\n## 更新内容\n- 新画面");
         assert_eq!(notes.for_lang(Lang::En).as_deref(), Some("## What's new\n- New video"));
         assert_eq!(notes.for_lang(Lang::Zh).as_deref(), Some("## 更新内容\n- 新画面"));
+    }
+
+    #[test]
+    fn english_only_release_notes_drop_the_fork_footer_and_serve_both_languages() {
+        let body = "## English\n\n### Added\n- Android\n\n---\n\n**Binaries:** packages\n- **Script:** command\n";
+        let notes = ReleaseNotes::from_body(body);
+        assert_eq!(notes.for_lang(Lang::En).as_deref(), Some("### Added\n- Android"));
+        assert_eq!(notes.for_lang(Lang::Zh).as_deref(), Some("### Added\n- Android"));
     }
 
     #[test]
